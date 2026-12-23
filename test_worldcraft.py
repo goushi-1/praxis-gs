@@ -13,10 +13,12 @@ import worldcraft as wc
 class Checks(unittest.TestCase):
     def test_links(self):
         root=wc.ROOT/"skills/worldcraft"
-        body=(root/"SKILL.md").read_text(encoding="utf-8")
-        for rel in re.findall(r"\]\(([^)]+)\)",body):
-            p=(root/rel).resolve()
-            self.assertTrue(p.is_relative_to(root.resolve()) and p.is_file())
+        for doc in root.rglob("*.md"):
+            for rel in re.findall(r"\]\(([^)]+)\)",doc.read_text(encoding="utf-8")):
+                if rel.startswith(("https://","http://","#")):
+                    continue
+                p=(doc.parent/rel.split("#")[0]).resolve()
+                self.assertTrue(p.is_relative_to(root.resolve()) and p.is_file(),(doc,rel))
 
     def test_existing(self):
         source=b'[mcp_servers.unreal-mcp]\r\nurl = "http://127.0.0.1:8000/mcp"\r\nenabled = true\r\n[mcp_servers.other]\r\ncommand = "abc"\r\n'
@@ -38,6 +40,21 @@ class Checks(unittest.TestCase):
             f.write_bytes(b"local changes")
             self.assertNotEqual(subprocess.run(cmd,env=env,capture_output=True).returncode,0)
             self.assertEqual(f.read_bytes(),b"local changes")
+
+    def test_skill_only_payload(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home=Path(folder).resolve()
+            config=home/"config.toml"
+            existing=b'[mcp_servers.example]\nenabled = false\n'
+            config.write_bytes(existing)
+            subprocess.run([sys.executable,"-B",str(wc.ROOT/"worldcraft.py"),"skill-only"],
+                           env=dict(os.environ,CODEX_HOME=str(home)),check=True,capture_output=True)
+            self.assertEqual(config.read_bytes(),existing)
+            self.assertFalse((home/"mcp").exists())
+            for rel in ("SKILL.md","agents/openai.yaml","references/threejs.md",
+                        "references/shaders.md","references/live.md"):
+                path=Path("skills/worldcraft")/rel
+                self.assertEqual((home/path).read_bytes(),(wc.ROOT/path).read_bytes())
 
     def test_release_fallback(self):
         from urllib.error import HTTPError

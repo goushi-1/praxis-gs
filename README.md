@@ -2,6 +2,10 @@
 
 面向 Codex 的写实 3D 环境制作 Skill，附 Windows 版 Blender MCP 安装入口和 Unreal Engine 原生 MCP 按需连接器。可以从一个材质、建筑节点、一束光或整个世界开始。创作者决定题材、场所、尺度、风格和制作过程。
 
+## 制作方式
+
+可以指定 Blender 直接制作、Blender + UE 联合制作，或独立使用 Three.js。没有指定时优先沿用现有项目，根据目标交付物选择。程序纹理和着色算法可在三条路线中按需使用。
+
 ## 用法
 
 在 Codex 中调用 `$worldcraft`。也可以在识别到相关环境制作需求时由 Codex 自动选择。
@@ -9,8 +13,12 @@
 - `$worldcraft 保持这个空间的洁净和冷白色调，查清为什么金属看起来像塑料。先给诊断，不修改。`
 - `$worldcraft 这是一个没有大气的低重力环境。在 Blender 里按已有模型验证接触、散布和尺度，保留可编辑控制。`
 - `$worldcraft 在 UE 中检查这段移动视角的高光闪烁，区分材质、反射和采样原因。`
+- `$worldcraft 用 Blender 制作可编辑的模块化展厅，在 UE 中检查移动视角下的反射和接缝。`
+- `$worldcraft 仅用 Three.js 生成可在浏览器中自由探索的空间。提供可重复的随机种子，并检查窄屏画幅与材质细节。`
 
 [Skill 入口](skills/worldcraft/SKILL.md) · [现场制作](skills/worldcraft/references/live.md) · [尺度与表面](skills/worldcraft/references/form.md) · [环境分布与光](skills/worldcraft/references/fields.md) · [镜头与交付](skills/worldcraft/references/view.md)
+
+[Three.js 制作与验收](skills/worldcraft/references/threejs.md) · [着色器迁移](skills/worldcraft/references/shaders.md)
 
 ## 安装
 
@@ -22,6 +30,7 @@ Set-Location worldcraft
 py -3.13 worldcraft.py install --blender "C:\Apps\Blender\blender.exe" --ue "C:\Apps\UE_5.8"
 ```
 
+- Three.js 路线只需安装 Skill。按项目选用浏览器、Three.js 和构建工具，安装器不捆绑这些依赖。已有所需 MCP 的用户也可只更新 Skill。
 - 只装技法可用 `py -3.13 worldcraft.py skill-only`，不会更改 MCP。Skill 位于 CODEX_HOME 下的 skills/worldcraft，默认使用用户目录下的 .codex。
 - 完整安装复用已注册的 Blender MCP。新装指定 Blender 时，脚本从 [newo-ether/blender-mcp](https://github.com/newo-ether/blender-mcp) 克隆指定发布标签并执行其官方安装器，默认固定 v1.16.1。安装范围包括选定的 Blender 扩展、Python 服务和 Codex 注册，跳过 Claude 及上游 Skill。安装前检查上游来源和脚本。未指定 Blender 路径时只报告检测结果。已有服务时按输出检查相应 Blender 版本是否也有已启用的扩展。
 - UE 连接器使用 Python 标准库。检查给定引擎目录中的 ModelContextProtocol、EditorToolset 和编辑器程序，注册用户级 unreal-mcp。不会下载引擎、分发 Epic 插件或修改项目描述文件。遇到缺失请在 Epic 官方安装渠道核对引擎组件。
