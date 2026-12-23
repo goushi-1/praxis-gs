@@ -1,0 +1,4 @@
+interface:
+  display_name: "造境 · 写实环境制作"
+  short_description: "按创作意图组合空间、材质、光照、散布与摄影技法，联动 Blender 和虚幻引擎"
+  default_prompt: "用 $worldcraft 改善当前 3D 环境的可信度，保留我的创意方向，按需调用相关 MCP 并验证效果。"
