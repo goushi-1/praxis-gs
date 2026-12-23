@@ -1,9 +1,9 @@
 ---
 name: artifex
-description: Artifex · 造艺。面向数字艺术与视觉创作的通用制作技能。涵盖二维设计、三维建模、环境构建、动画、动态影像、程序化生成、着色器与交互体验。根据创作目标灵活选择工具和技术路线，支持多元艺术风格。 Use for creating, critiquing or refining 2D and 3D art, motion graphics, generative visuals, shaders and interactive experiences.
+description: Artifex GS。面向数字艺术与视觉创作的通用制作技能。涵盖二维设计、三维建模、环境构建、动画、动态影像、程序化生成、着色器与交互体验。根据创作目标灵活选择工具和技术路线，支持多元艺术风格。 Use for creating, critiquing or refining 2D and 3D art, motion graphics, generative visuals, shaders and interactive experiences.
 ---
 
-# Artifex · 造艺
+# Artifex GS
 
 从创作者想表达的内容和观众最终看到的画面出发。尊重已有的视觉语言，包括夸张、简化、留白和非常规物理。只有目标是写实时，才以真实世界的尺度、光学与物性为判断依据。风格化创作按作品自身的规则判断形、色、光与动作能否相互呼应。
 

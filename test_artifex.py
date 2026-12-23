@@ -12,13 +12,71 @@ import artifex as wc
 
 class Checks(unittest.TestCase):
     def test_links(self):
-        root=wc.ROOT/"skills/artifex"
+        packages=list(wc.catalog())
+        self.assertIn("artifex",[root.name for root,_ in packages])
+        for root,_ in packages:
+            with self.subTest(skill=root.name):
+                self.check_links(root)
+
+    def check_links(self,root):
         for doc in root.rglob("*.md"):
             for rel in re.findall(r"\]\(([^)]+)\)",doc.read_text(encoding="utf-8")):
                 if rel.startswith(("https://","http://","#")):
                     continue
                 p=(doc.parent/rel.split("#")[0]).resolve()
                 self.assertTrue(p.is_relative_to(root.resolve()) and p.is_file(),(doc,rel))
+
+    def test_library_isolation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder).resolve()
+            home=root/"home"
+            script=root/"artifex.py"
+            script.write_bytes((wc.ROOT/"artifex.py").read_bytes())
+            env=dict(os.environ,CODEX_HOME=str(home),USERPROFILE=str(home),HOME=str(home))
+            def run(*args, ok=True):
+                proc=subprocess.run([sys.executable,"-B",str(script),*args],
+                                    env=env,capture_output=True,text=True)
+                self.assertEqual(proc.returncode==0,ok,(proc.stdout,proc.stderr))
+                return proc.stdout
+            for name in ["artifex","demo-two"]:
+                src=root/"skills"/name
+                (src/"references").mkdir(parents=True)
+                (src/"SKILL.md").write_text(f"---\nname: {name}\ndescription: Test\n---\n")
+                (src/"references/example.txt").write_bytes(name.encode())
+            self.assertEqual([line.split()[0] for line in run("list").splitlines()],
+                             ["artifex","demo-two"])
+            self.assertFalse(home.exists())
+            run("skill-only","--skill","demo-two")
+            target=home/"skills/demo-two"
+            self.assertEqual(wc.manifest(src),wc.manifest(target))
+            self.assertFalse((home/"skills/artifex").exists())
+            run("skill-only")
+            original=wc.manifest(home/"skills/artifex")
+            (src/"references/example.txt").write_bytes(b"revision")
+            run("audit","--skill","demo-two",ok=False)
+            run("skill-only","--skill","demo-two")
+            run("audit","--skill","demo-two")
+            self.assertEqual(original,wc.manifest(home/"skills/artifex"))
+            self.assertFalse((home/"config.toml").exists())
+            self.assertFalse((home/"mcp").exists())
+            for invalid in ("../artifex","unknown","DEMO-TWO","con",""):
+                run("skill-only","--skill",invalid,ok=False)
+            (home/".cc-switch/skills/demo-two").mkdir(parents=True)
+            run("skill-only","--skill","demo-two",ok=False)
+            (src/"SKILL.md").write_text("---\nname: other\ndescription: Test\n---\n")
+            run("list",ok=False)
+
+    def test_archive_separates_skills(self):
+        import io, zipfile
+        rev="c"*40
+        data=io.BytesIO()
+        with zipfile.ZipFile(data,"w") as z:
+            for name in ["artifex","demo","demo-two"]:
+                z.writestr(f"artifex-{rev}/skills/{name}/SKILL.md",name.encode())
+        data.seek(0)
+        with patch("subprocess.check_output",return_value=rev+"\trefs/heads/main"), \
+             patch("urllib.request.urlopen",return_value=data):
+            self.assertEqual(wc.github_manifest("demo"),{"SKILL.md":wc.sha(b"demo")})
 
     def test_existing(self):
         source=b'[mcp_servers.unreal-mcp]\r\nurl = "http://127.0.0.1:8000/mcp"\r\nenabled = true\r\n[mcp_servers.other]\r\ncommand = "abc"\r\n'

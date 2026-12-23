@@ -1,6 +1,14 @@
-# Artifex · 造艺
+# Artifex GS
 
-面向数字艺术与视觉创作的通用制作技能。涵盖二维设计、三维建模、环境构建、动画、动态影像、程序化生成、着色器与交互体验。根据创作目标灵活选择工具和技术路线，支持多元艺术风格。
+面向数字艺术与视觉创作的 Skill 库。涵盖二维设计、三维建模、环境构建、动画、动态影像、程序化生成、着色器与交互体验。根据创作目标灵活选择工具和技术路线，支持多元艺术风格。
+
+## 技能目录
+
+| 已发布 Skill | 调用 | 适用范围 |
+| --- | --- | --- |
+| [Artifex GS](skills/artifex/SKILL.md) | `$artifex` | 跨媒介创作、工具选择、画面诊断、制作与交付检查 |
+
+每个 Skill 在 `skills/<名称>/` 下独立发布。当前只有通用技能。已有安装继续使用 `artifex` 这个标识。GS 用于展示名，仓库地址保持不变。
 
 ## 制作方式
 
@@ -8,7 +16,7 @@
 
 ## 用法
 
-在支持 Skill 的客户端选择 Artifex，在 Codex 中可用 `$artifex` 调用。
+在支持 Skill 的客户端选择 Artifex GS，在 Codex 中可用 `$artifex` 调用。
 
 - `$artifex 为这张双色海报调整图形与文字的层次，保留粗糙的套印效果，给出可编辑的 SVG。`
 - `$artifex 让这组抽象图形按音乐重拍聚散，保留手绘抖动，检查循环衔接。`
@@ -24,7 +32,7 @@
 
 ## 使用 CC Switch 管理多个客户端
 
-在 CC Switch 的 Skills → 仓库管理中添加 `https://github.com/goushi-1/artifex`，分支选 `main`。从「仓库」找到 artifex，在「安装到」选择需要的应用。核对「已安装」里的来源为 `goushi-1/artifex`。后续使用「检查更新」并只更新造艺，保留既有应用开关。每台电脑分别检查。CC Switch 不会执行仓库根目录的安装脚本。
+在 CC Switch 的 Skills → 仓库管理中添加 `https://github.com/goushi-1/artifex`，分支选 `main`。从「仓库」选择要安装的 Skill，在「安装到」选择需要的应用。核对「已安装」里的来源为 `goushi-1/artifex`。后续使用「检查更新」并按需更新各项技能，保留既有应用开关。每台电脑分别检查。CC Switch 不会执行仓库根目录的安装脚本。
 
 从 Worldcraft 迁移时，先保存本地改动。新目录为 `skills/artifex`。在所需客户端启用 Artifex，确认新入口可用后停用旧版 `worldcraft`，避免两个版本重复触发。原有 MCP 可继续使用。已有 Git 工作区可用 `git remote set-url origin https://github.com/goushi-1/artifex.git` 更新地址，核对本地改动后执行 `git pull --ff-only origin main`。后续使用 `artifex.py`。
 
@@ -43,15 +51,19 @@ py -3.13 artifex.py mcp-only --blender "C:\Apps\Blender\blender.exe" --ue "C:\Ap
 py -3.13 artifex.py update --cc-switch --ue "C:\Apps\UE_5.8"
 ```
 
-审计按 SHA-256 比较，换行、额外文件和缺件都会报告。自定义位置用 `--cc-root` 指定主副本的 artifex 目录，用可重复的 `--agent-dir` 指定额外或应当存在的客户端 artifex 目录。未发现的可选客户端不会自动判为缺件。文件一致仅证明内容匹配，注册来源、启用状态与实际加载需在 CC Switch 和对应应用中另验。工具不会直接修改 CC Switch 数据库。
+审计按 SHA-256 比较，换行、额外文件和缺件都会报告。自定义位置用 `--cc-root` 指定主副本中对应技能的目录，用可重复的 `--agent-dir` 指定额外或应当存在的客户端技能目录。未发现的可选客户端不会自动判为缺件。文件一致仅证明内容匹配，注册来源、启用状态与实际加载需在 CC Switch 和对应应用中另验。工具不会直接修改 CC Switch 数据库。
 
-检测到默认的 CC Switch 或通用目录下已有造艺、或 Codex 技能目录被重定向时，独立安装会停止。自定义存储路径请明确使用 `mcp-only` 或 `--cc-switch`。连接器仍会按原有规则维护 Codex 的 MCP 注册和受管清单。要在其他应用中使用 MCP，在 CC Switch 的 MCP 面板按本机路径单独检查、导入并启用，确保每个条目只有一个配置来源。
+检测到默认的 CC Switch 或通用目录下已有同名技能、或 Codex 技能目录被重定向时，独立安装会停止。自定义存储路径请明确使用 `mcp-only` 或 `--cc-switch`。连接器仍会按原有规则维护 Codex 的 MCP 注册和受管清单。要在其他应用中使用 MCP，在 CC Switch 的 MCP 面板按本机路径单独检查、导入并启用，确保每个条目只有一个配置来源。
 
 ## 开发与发布
 
-在独立 Git 工作区编辑 `skills/artifex/`，不要直接编辑 CC Switch 主目录或客户端副本。检查测试与差异后，按授权发布到 GitHub，再由每台电脑的 CC Switch 拉取。只改仓库根目录的脚本和文档不会让 Skill 显示可更新。跨设备请重新识别宿主路径与权限，勿复制个人配置或登录信息。
+当一个方向有可独立使用的技法和真实案例时，在 `skills/` 下新增目录。目录名使用小写英文、数字和连字符，入口 `SKILL.md` 的 `name` 与目录名一致，`description` 用一行说明适用请求。各技能自带运行所需的参考资料和脚本，避免跨目录依赖。只把可分发内容放入技能目录。共享 MCP 和仓库维护工具放在技能目录外。新增技能时同步上面的目录，运行 `py -3.13 -B -m unittest discover -v`，检查单独安装、链接和既有技能的兼容性。
+
+在独立 Git 工作区编辑 `skills/<名称>/`，不要直接编辑 CC Switch 主目录或客户端副本。检查测试与差异后，按授权发布到 GitHub，再由每台电脑的 CC Switch 拉取。只改仓库根目录的脚本和文档不会让 Skill 显示可更新。跨设备请重新识别宿主路径与权限，勿复制个人配置或登录信息。
 
 ## 独立安装（未使用 CC Switch 托管时）
+
+先用 `py -3.13 artifex.py list` 列出当前检出版本的技能。用 `py -3.13 artifex.py skill-only --skill artifex` 单独安装或刷新指定技能，再用 `py -3.13 artifex.py audit --skill artifex` 核对。将 `artifex` 参数替换为列表中的名称即可选择其他技能。省略名称时默认选择Artifex GS。以上操作不安装 MCP。使用 CC Switch 的用户直接在客户端选择技能，跳过独立安装。
 
 仅安装 Skill 需要 Python 3.11 或更新版本。完整连接环境面向 Windows、Codex、Git、PowerShell、已安装的 Blender 与 UE 5.8。以下示例在 PowerShell 中执行，按本机实际位置修改软件路径。没有 py 命令时可改用 Python 解释器绝对路径。
 
@@ -86,7 +98,7 @@ Blender 扩展文件存在不代表已经连接。UE 编辑器就绪不代表游
 # 查看本地版本、Blender MCP 最新稳定版与 Artifex 远程提交
 py -3.13 artifex.py check --online --ue "C:\Apps\UE_5.8"
 
-# 从官方 main 快进拉取造艺及 UE 连接器，重装受管文件
+# 从官方 main 快进拉取Artifex GS及 UE 连接器，重装受管文件
 py -3.13 artifex.py update --ue "C:\Apps\UE_5.8"
 
 # 明确选择同时跟进 Blender MCP 最新稳定版，也可将 latest 换为指定 vX.Y.Z

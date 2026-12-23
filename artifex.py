@@ -1,4 +1,4 @@
-"""Windows setup and diagnostics for Artifex. Python 3.11+, standard library."""
+"""Artifex GS Skill library and optional Windows MCP setup. Python 3.11+, standard library."""
 import argparse
 import hashlib
 import json
@@ -90,23 +90,60 @@ def native_config(original):
         raise ValueError("Unexpected config change, stopped")
     return out
 
-# Keep the installer out of client directories managed by a distributor.
-def skill_roots():
-    user=Path.home()
-    return [user/".cc-switch/skills/artifex", user/".agents/skills/artifex"]
+DEFAULT_SKILL = "artifex"
 
-def require_standalone():
-    for d in [*skill_roots(), SKILL]:
-        previous = d.with_name("worldcraft")
-        if os.path.lexists(previous):
-            raise ValueError(f"Previous Worldcraft installation preserved at {previous}. "
-                             "Migrate through CC Switch or back up and retire the old Skill first.")
-    for p in [*skill_roots(), SKILL.parent, SKILL]:
+def skill_source(name):
+    """Select an exact local package, never a path passed by the caller."""
+    if (not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*",name) or len(name)>63
+            or name in {"con","prn","aux","nul"} or re.fullmatch(r"(?:com|lpt)[0-9]",name)):
+        raise ValueError(f"Invalid Skill name: {name}")
+    folder=ROOT/"skills"/name
+    if not folder.is_dir() or folder.resolve()!=folder or folder.is_symlink():
+        raise ValueError(f"Unknown or redirected Skill: {name}")
+    return folder
+
+def skill_description(source):
+    entry=source/"SKILL.md"
+    if not entry.is_file() or entry.resolve()!=entry:
+        raise ValueError(f"Missing or redirected entry: {entry}")
+    lines=entry.read_text(encoding="utf-8-sig").splitlines()
+    if not lines or lines[0]!="---" or "---" not in lines[1:]:
+        raise ValueError(f"Missing metadata in {entry}")
+    fields=lines[1:lines.index("---",1)]
+    def value(key):
+        vals=[x.split(":",1)[1].strip().strip("\"'") for x in fields if x.startswith(key+":")]
+        if len(vals)!=1 or not vals[0]:
+            raise ValueError(f"Missing or duplicate {key} in {entry}")
+        return vals[0]
+    if value("name")!=source.name:
+        raise ValueError(f"Skill name must match the directory: {entry}")
+    return value("description")
+
+def catalog():
+    for path in sorted((ROOT/"skills").iterdir()):
+        if path.is_dir() and not path.name.startswith("."):
+            source=skill_source(path.name)
+            yield source,skill_description(source)
+
+def skill_roots(name=DEFAULT_SKILL):
+    user=Path.home()
+    return [user/".cc-switch/skills"/name, user/".agents/skills"/name]
+
+def require_standalone(name=DEFAULT_SKILL):
+    target=SKILL.with_name(name)
+    managed=skill_roots(name)
+    if name==DEFAULT_SKILL:
+        for d in [*managed, target]:
+            previous = d.with_name("worldcraft")
+            if os.path.lexists(previous):
+                raise ValueError(f"Previous Worldcraft installation preserved at {previous}. "
+                                 "Migrate through CC Switch or back up and retire the old Skill first.")
+    for p in [*managed, target.parent, target]:
         try:
             p.lstat()
         except FileNotFoundError:
             continue
-        if p in skill_roots() or p.resolve()!=p or p.is_symlink():
+        if p in managed or p.resolve()!=p or p.is_symlink():
             raise ValueError(f"Shared or redirected Skill detected at {p}. "
                              "Use CC Switch for Skills and mcp-only for connectors.")
 
@@ -131,7 +168,7 @@ def manifest(directory):
         raise ValueError(f"Missing SKILL.md in {directory}")
     return result
 
-def github_manifest():
+def github_manifest(skill=DEFAULT_SKILL):
     """Pin the remote revision before reading its files. Do not run remote code."""
     import io
     import zipfile
@@ -155,7 +192,7 @@ def github_manifest():
             if attempt:
                 raise ValueError(f"Cannot verify GitHub archive: {exc}") from exc
             print("Incomplete GitHub download. Retrying the same revision.")
-    prefix=f"artifex-{revision}/skills/artifex/"
+    prefix=f"artifex-{revision}/skills/{skill}/"
     result={}
     with zipfile.ZipFile(io.BytesIO(payload)) as z:
         if sum(f.file_size for f in z.infolist())>32_000_000:
@@ -171,23 +208,23 @@ def github_manifest():
     print("GitHub main:", revision)
     return result
 
-def audit(online=False, cc_root=None, agents=()):
-    source=ROOT/"skills/artifex"
-    expected=github_manifest() if online else manifest(source)
+def audit(online=False, cc_root=None, agents=(), *, skill=DEFAULT_SKILL):
+    source=skill_source(skill)
+    expected=github_manifest(skill) if online else manifest(source)
     print("Reference:", "GitHub main" if online else "local checkout (GitHub not checked)")
     targets=[source]
     if cc_root:
         targets.append(cc_root)
     else:
-        targets.extend(p for p in skill_roots() if os.path.lexists(p))
+        targets.extend(p for p in skill_roots(skill) if os.path.lexists(p))
         if len(targets)==1:
             print("No standard CC Switch copy found. Use --cc-root for a custom location.")
     known=[".claude",".gemini",".gemini/config",".config/opencode",".grok",".hermes",
            ".pi/agent",".omp/agent",".mcode",".kimi",".dsh",".copilot",".workbuddy",
            ".workbuddy-ai",".codebuddy",".zcode",".qoder",".qoder-cn"]
-    targets.append(SKILL)
+    targets.append(SKILL.with_name(skill))
     for name in known:
-        d=Path.home()/name/"skills/artifex"
+        d=Path.home()/name/"skills"/skill
         if os.path.lexists(d):
             targets.append(d)
     targets.extend(agents)
@@ -206,17 +243,19 @@ def audit(online=False, cc_root=None, agents=()):
     if bad:
         raise ValueError(f"{len(bad)} Skill copies differ or cannot be verified. Preserve local edits before syncing.")
 
-def deploy(skill_only=False, *, mcp_only=False):
+def deploy(skill_only=False, *, mcp_only=False, skill=DEFAULT_SKILL):
     if skill_only and mcp_only:
         raise ValueError("Conflicting installation modes")
     files={}
     if not mcp_only:
-        require_standalone()
-        files = {SKILL/f.relative_to(ROOT/"skills/artifex"):f.read_bytes()
-                 for f in (ROOT/"skills/artifex").rglob("*") if f.is_file()
-                 and f.suffix in (".md",".yaml") and not f.is_symlink()}
-        if not files.get(SKILL/"SKILL.md"):
-            raise ValueError("Missing Skill")
+        source=skill_source(skill)
+        skill_description(source)
+        require_standalone(skill)
+        target=SKILL.with_name(skill)
+        for rel in manifest(source):
+            if any(part.startswith(".") or part=="__pycache__" for part in Path(rel).parts):
+                raise ValueError(f"Unexpected private or generated file in Skill: {rel}")
+            files[target/rel]=(source/rel).read_bytes()
     if not skill_only:
         files[BRIDGE]=(ROOT/"mcp/bridge.py").read_bytes()
     state=read(STATE)
@@ -241,7 +280,7 @@ def deploy(skill_only=False, *, mcp_only=False):
         save(CONFIG,after,before)
     save(STATE,(json.dumps(owned,sort_keys=True,indent=2)+"\n").encode(),state)
     if not mcp_only:
-        print("Skill installed:",SKILL)
+        print("Skill installed:",target)
     else:
         print("Skill files untouched. Manage them through your distributor.")
     if not skill_only:
@@ -345,28 +384,36 @@ def update():
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action",choices=["install","check","launch","skill-only","update","mcp-only","audit"])
+    parser.add_argument("action",choices=["list","install","check","launch","skill-only","update","mcp-only","audit"])
+    parser.add_argument("--skill",help="skill-only or audit: select one Skill by name (default artifex)")
     parser.add_argument("--ue",type=Path)
     parser.add_argument("--project",type=Path)
     parser.add_argument("--blender",type=Path,help="Install Blender MCP for this blender.exe if absent")
     parser.add_argument("--blender-tag",help="Explicitly install/update this Blender MCP vX.Y.Z or latest")
     parser.add_argument("--online",action="store_true")
     parser.add_argument("--cc-switch",action="store_true",help="Skip Skill deployment for install/update")
-    parser.add_argument("--cc-root",type=Path,help="audit: CC Switch artifex directory")
-    parser.add_argument("--agent-dir",type=Path,action="append",default=[],help="audit: additional artifex directory")
+    parser.add_argument("--cc-root",type=Path,help="audit: CC Switch directory of the selected Skill")
+    parser.add_argument("--agent-dir",type=Path,action="append",default=[],help="audit: extra client copy of the selected Skill")
     a=parser.parse_args()
+    if a.skill is not None and a.action not in ("skill-only","audit"):
+        parser.error("--skill applies to skill-only and audit")
+    skill=a.skill if a.skill is not None else DEFAULT_SKILL
+    if a.cc_switch and a.action not in ("install","update","mcp-only"):
+        parser.error("--cc-switch applies to install or update")
     if a.action=="audit":
-        audit(a.online,a.cc_root,a.agent_dir)
+        audit(a.online,a.cc_root,a.agent_dir,skill=skill)
         return
     if a.cc_root or a.agent_dir:
         parser.error("--cc-root and --agent-dir are for audit only")
-    if a.cc_switch and a.action not in ("install","update","mcp-only"):
-        parser.error("--cc-switch applies to install or update")
+    if a.action=="list":
+        for source,description in catalog():
+            print(f"{source.name}  {description}")
+        return
     mcp_only=a.cc_switch or a.action=="mcp-only"
     if not mcp_only and a.action in ("install","update"):
         require_standalone()
     if a.action=="skill-only":
-        deploy(True)
+        deploy(True,skill=skill)
         return
     if sys.platform!="win32":
         parser.error("The MCP bundle targets Windows. Use skill-only elsewhere.")
