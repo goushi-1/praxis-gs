@@ -32,11 +32,13 @@ Artifex 是库中首个发布的 Skill，面向数字艺术与视觉创作。它
 
 ## 使用 CC Switch 管理多个客户端
 
-Praxis GS 沿用原仓库地址。已添加该地址的用户无需重新添加。
+Praxis GS 是公开仓库。已添加 `goushi-1/praxis-gs` 的用户可直接刷新仓库列表，查找 `artifex`。旧仓库用户请核对 CC Switch 中的仓库来源，技能目录和调用名保持不变。
 
-在 CC Switch 的 Skills → 仓库管理中添加 `https://github.com/goushi-1/artifex`，分支选 `main`。从「仓库」选择要安装的 Skill，在「安装到」选择需要的应用。核对「已安装」里的来源为 `goushi-1/artifex`。后续使用「检查更新」并按需更新各项技能，保留既有应用开关。每台电脑分别检查。CC Switch 不会执行仓库根目录的安装脚本。
+在 CC Switch 的 Skills → 仓库管理中添加 `https://github.com/goushi-1/praxis-gs`，分支选 `main`。从「仓库」选择要安装的 Skill，在「安装到」选择需要的应用。核对「已安装」里的来源为 `goushi-1/praxis-gs`。后续使用「检查更新」并按需更新各项技能，保留既有应用开关。每台电脑分别检查。CC Switch 不会执行仓库根目录的安装脚本。
 
-从 Worldcraft 迁移时，先保存本地改动。新目录为 `skills/artifex`。在所需客户端启用 Artifex，确认新入口可用后停用旧版 `worldcraft`，避免两个版本重复触发。原有 MCP 可继续使用。已有 Git 工作区可用 `git remote set-url origin https://github.com/goushi-1/artifex.git` 更新地址，核对本地改动后执行 `git pull --ff-only origin main`。后续使用 `artifex.py`。
+从 Worldcraft 迁移时，先保存本地改动。新目录为 `skills/artifex`。在所需客户端启用 Artifex，确认新入口可用后停用旧版 `worldcraft`，避免两个版本重复触发。原有 MCP 可继续使用。
+
+已有 Git 工作区可用 `git remote set-url origin https://github.com/goushi-1/praxis-gs.git` 更新地址，核对本地改动后执行 `git pull --ff-only origin main`。后续使用 `artifex.py`。
 
 来源显示「本地」时，单独添加仓库不会改变已有条目的来源。先备份主副本和各客户端的差异，核对仓库版本，处理同名冲突后再从仓库安装。不要从旧主副本直接重新同步。更新前保留本地编辑，CC Switch 的更新操作可能覆盖它们。
 
@@ -70,8 +72,8 @@ py -3.13 artifex.py update --cc-switch --ue "C:\Apps\UE_5.8"
 仅安装 Skill 需要 Python 3.11 或更新版本。完整连接环境面向 Windows、Codex、Git、PowerShell、已安装的 Blender 与 UE 5.8。以下示例在 PowerShell 中执行，按本机实际位置修改软件路径。没有 py 命令时可改用 Python 解释器绝对路径。
 
 ```powershell
-git clone https://github.com/goushi-1/artifex.git
-Set-Location artifex
+git clone https://github.com/goushi-1/praxis-gs.git
+Set-Location praxis-gs
 py -3.13 artifex.py install --blender "C:\Apps\Blender\blender.exe" --ue "C:\Apps\UE_5.8"
 ```
 

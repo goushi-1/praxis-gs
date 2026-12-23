@@ -24,7 +24,7 @@ STATE = HOME / "artifex-managed.json"
 # Keep track of previously managed MCP files after the rename.
 if not STATE.exists() and (HOME / "worldcraft-managed.json").is_file():
     STATE = HOME / "worldcraft-managed.json"
-OFFICIAL = "https://github.com/goushi-1/artifex.git"
+OFFICIAL = "https://github.com/goushi-1/praxis-gs.git"
 FLAGS = ["-EnablePlugins=ModelContextProtocol,EditorToolset", "-ModelContextProtocolStartServer",
          "-ModelContextProtocolPort=8000", "-ini:Engine:[HTTPServer.Listeners]:DefaultBindAddress=127.0.0.1"]
 
@@ -178,7 +178,7 @@ def github_manifest(skill=DEFAULT_SKILL):
         raise ValueError("Cannot verify GitHub main")
     revision=row[0]
     from http.client import HTTPException
-    url="https://codeload.github.com/goushi-1/artifex/zip/"+revision
+    url="https://codeload.github.com/goushi-1/praxis-gs/zip/"+revision
     for attempt in range(2):
         try:
             with urllib.request.urlopen(url,timeout=35) as r:
@@ -192,7 +192,7 @@ def github_manifest(skill=DEFAULT_SKILL):
             if attempt:
                 raise ValueError(f"Cannot verify GitHub archive: {exc}") from exc
             print("Incomplete GitHub download. Retrying the same revision.")
-    prefix=f"artifex-{revision}/skills/{skill}/"
+    prefix=f"praxis-gs-{revision}/skills/{skill}/"
     result={}
     with zipfile.ZipFile(io.BytesIO(payload)) as z:
         if sum(f.file_size for f in z.infolist())>32_000_000:

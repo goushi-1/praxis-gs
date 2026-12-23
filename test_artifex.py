@@ -72,7 +72,7 @@ class Checks(unittest.TestCase):
         data=io.BytesIO()
         with zipfile.ZipFile(data,"w") as z:
             for name in ["artifex","demo","demo-two"]:
-                z.writestr(f"artifex-{rev}/skills/{name}/SKILL.md",name.encode())
+                z.writestr(f"praxis-gs-{rev}/skills/{name}/SKILL.md",name.encode())
         data.seek(0)
         with patch("subprocess.check_output",return_value=rev+"\trefs/heads/main"), \
              patch("urllib.request.urlopen",return_value=data):
@@ -184,8 +184,8 @@ class Checks(unittest.TestCase):
         rev="b"*40
         data=io.BytesIO()
         with zipfile.ZipFile(data,"w") as z:
-            z.writestr("artifex-"+rev+"/skills/artifex/SKILL.md",b"example")
-            z.writestr("artifex-"+rev+"/README.md",b"other")
+            z.writestr("praxis-gs-"+rev+"/skills/artifex/SKILL.md",b"example")
+            z.writestr("praxis-gs-"+rev+"/README.md",b"other")
         data.seek(0)
         with patch("subprocess.check_output",return_value=rev+"\trefs/heads/main"), \
              patch("urllib.request.urlopen",side_effect=[IncompleteRead(b"partial"),data]):
