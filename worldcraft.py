@@ -87,12 +87,128 @@ def native_config(original):
         raise ValueError("Unexpected config change, stopped")
     return out
 
-def deploy(skill_only=False):
-    files = {SKILL/f.relative_to(ROOT/"skills/worldcraft"):f.read_bytes()
-             for f in (ROOT/"skills/worldcraft").rglob("*") if f.is_file()
-             and f.suffix in (".md",".yaml") and not f.is_symlink()}
-    if not files.get(SKILL/"SKILL.md"):
-        raise ValueError("Missing Skill")
+# Keep the installer out of client directories managed by a distributor.
+def skill_roots():
+    user=Path.home()
+    return [user/".cc-switch/skills/worldcraft", user/".agents/skills/worldcraft"]
+
+def require_standalone():
+    for p in [*skill_roots(), SKILL.parent, SKILL]:
+        try:
+            p.lstat()
+        except FileNotFoundError:
+            continue
+        if p in skill_roots() or p.resolve()!=p or p.is_symlink():
+            raise ValueError(f"Shared or redirected Skill detected at {p}. "
+                             "Use CC Switch for Skills and mcp-only for connectors.")
+
+def manifest(directory):
+    """Read one Skill; allow a linked root, reject nested redirects."""
+    base=directory.resolve(strict=True)
+    if not base.is_dir():
+        raise ValueError(f"Not a Skill directory: {directory}")
+    result={}
+    def walk(folder):
+        for f in folder.iterdir():
+            if f.is_symlink() or f.resolve(strict=True)!=f:
+                raise ValueError(f"Nested redirect: {f}")
+            if f.is_dir():
+                walk(f)
+            elif f.is_file():
+                result[f.relative_to(base).as_posix()]=sha(f.read_bytes())
+            else:
+                raise ValueError(f"Unexpected file type: {f}")
+    walk(base)
+    if "SKILL.md" not in result:
+        raise ValueError(f"Missing SKILL.md in {directory}")
+    return result
+
+def github_manifest():
+    """Pin the remote revision before reading its files. Do not run remote code."""
+    import io
+    import zipfile
+    row=subprocess.check_output(["git","ls-remote","--exit-code",OFFICIAL,"refs/heads/main"],
+                                text=True,timeout=35).split()
+    if len(row)!=2 or row[1]!="refs/heads/main" or not re.fullmatch("[a-f0-9]{40}",row[0]):
+        raise ValueError("Cannot verify GitHub main")
+    revision=row[0]
+    from http.client import HTTPException
+    url="https://codeload.github.com/goushi-1/worldcraft/zip/"+revision
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(url,timeout=35) as r:
+                payload=r.read(8_000_001)
+            if len(payload)>8_000_000:
+                raise ValueError("Repository archive too large")
+            if not zipfile.is_zipfile(io.BytesIO(payload)):
+                raise OSError("Invalid repository archive")
+            break
+        except (HTTPException, OSError) as exc:
+            if attempt:
+                raise ValueError(f"Cannot verify GitHub archive: {exc}") from exc
+            print("Incomplete GitHub download. Retrying the same revision.")
+    prefix=f"worldcraft-{revision}/skills/worldcraft/"
+    result={}
+    with zipfile.ZipFile(io.BytesIO(payload)) as z:
+        if sum(f.file_size for f in z.infolist())>32_000_000:
+            raise ValueError("Repository archive too large")
+        for f in z.infolist():
+            if f.filename.startswith(prefix) and not f.is_dir():
+                key=f.filename[len(prefix):]
+                if key in result:
+                    raise ValueError("Duplicate archive path")
+                result[key]=sha(z.read(f))
+    if "SKILL.md" not in result:
+        raise ValueError("Skill missing from GitHub archive")
+    print("GitHub main:", revision)
+    return result
+
+def audit(online=False, cc_root=None, agents=()):
+    source=ROOT/"skills/worldcraft"
+    expected=github_manifest() if online else manifest(source)
+    print("Reference:", "GitHub main" if online else "local checkout (GitHub not checked)")
+    targets=[source]
+    if cc_root:
+        targets.append(cc_root)
+    else:
+        targets.extend(p for p in skill_roots() if os.path.lexists(p))
+        if len(targets)==1:
+            print("No standard CC Switch copy found. Use --cc-root for a custom location.")
+    known=[".claude",".gemini",".gemini/config",".config/opencode",".grok",".hermes",
+           ".pi/agent",".omp/agent",".mcode",".kimi",".dsh",".copilot",".workbuddy",
+           ".workbuddy-ai",".codebuddy",".zcode",".qoder",".qoder-cn"]
+    targets.append(SKILL)
+    for name in known:
+        d=Path.home()/name/"skills/worldcraft"
+        if os.path.lexists(d):
+            targets.append(d)
+    targets.extend(agents)
+    bad=[]
+    for d in dict.fromkeys(targets):
+        try:
+            actual=manifest(d)
+        except (ValueError,OSError,RuntimeError) as exc:
+            print("UNVERIFIED",d,exc)
+            bad.append(d)
+            continue
+        diff=sorted(k for k in actual.keys()|expected.keys() if actual.get(k)!=expected.get(k))
+        print("DIFF" if diff else "OK",d,len(actual),"files",", ".join(diff))
+        if diff:
+            bad.append(d)
+    if bad:
+        raise ValueError(f"{len(bad)} Skill copies differ or cannot be verified. Preserve local edits before syncing.")
+
+def deploy(skill_only=False, *, mcp_only=False):
+    if skill_only and mcp_only:
+        raise ValueError("Conflicting installation modes")
+    files={}
+    if not mcp_only:
+        require_standalone()
+        files = {SKILL/f.relative_to(ROOT/"skills/worldcraft"):f.read_bytes()
+                 for f in (ROOT/"skills/worldcraft").rglob("*") if f.is_file()
+                 and f.suffix in (".md",".yaml") and not f.is_symlink()}
+        if not files.get(SKILL/"SKILL.md"):
+            raise ValueError("Missing Skill")
     if not skill_only:
         files[BRIDGE]=(ROOT/"mcp/bridge.py").read_bytes()
     state=read(STATE)
@@ -116,7 +232,10 @@ def deploy(skill_only=False):
     if after!=before:
         save(CONFIG,after,before)
     save(STATE,(json.dumps(owned,sort_keys=True,indent=2)+"\n").encode(),state)
-    print("Skill installed:",SKILL)
+    if not mcp_only:
+        print("Skill installed:",SKILL)
+    else:
+        print("Skill files untouched. Manage them through your distributor.")
     if not skill_only:
         print("UE connector registered. Restart MCP or open a fresh Codex session to reload.")
 
@@ -218,13 +337,26 @@ def update():
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action",choices=["install","check","launch","skill-only","update"])
+    parser.add_argument("action",choices=["install","check","launch","skill-only","update","mcp-only","audit"])
     parser.add_argument("--ue",type=Path)
     parser.add_argument("--project",type=Path)
     parser.add_argument("--blender",type=Path,help="Install Blender MCP for this blender.exe if absent")
     parser.add_argument("--blender-tag",help="Explicitly install/update this Blender MCP vX.Y.Z or latest")
     parser.add_argument("--online",action="store_true")
+    parser.add_argument("--cc-switch",action="store_true",help="Skip Skill deployment for install/update")
+    parser.add_argument("--cc-root",type=Path,help="audit: CC Switch worldcraft directory")
+    parser.add_argument("--agent-dir",type=Path,action="append",default=[],help="audit: additional worldcraft directory")
     a=parser.parse_args()
+    if a.action=="audit":
+        audit(a.online,a.cc_root,a.agent_dir)
+        return
+    if a.cc_root or a.agent_dir:
+        parser.error("--cc-root and --agent-dir are for audit only")
+    if a.cc_switch and a.action not in ("install","update","mcp-only"):
+        parser.error("--cc-switch applies to install or update")
+    mcp_only=a.cc_switch or a.action=="mcp-only"
+    if not mcp_only and a.action in ("install","update"):
+        require_standalone()
     if a.action=="skill-only":
         deploy(True)
         return
@@ -244,7 +376,7 @@ def main():
         print("Starting UE with MCP enabled for this run only.")
         subprocess.Popen([str(exe),str(a.project.resolve()),*FLAGS],cwd=exe.parent)
         return
-    if a.action=="install":
+    if a.action in ("install","mcp-only"):
         if a.ue: engine(a.ue)
         if a.blender_tag and not a.blender:
             parser.error("--blender-tag requires --blender")
@@ -256,7 +388,7 @@ def main():
                 install_blender(a.blender,tag)
             else:
                 print("Blender MCP server already at",tag,". Verify selected extension in Blender.")
-        deploy()
+        deploy(mcp_only=mcp_only)
     check(a.ue,a.online)
 
 if __name__=="__main__":

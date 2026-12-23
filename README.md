@@ -20,7 +20,34 @@
 
 [Three.js 制作与验收](skills/worldcraft/references/threejs.md) · [着色器迁移](skills/worldcraft/references/shaders.md)
 
-## 安装
+## 使用 CC Switch 管理多个客户端
+
+在 CC Switch 的 Skills → 仓库管理中添加 `https://github.com/goushi-1/worldcraft`，分支选 `main`。从「仓库」找到 worldcraft，在「安装到」选择需要的应用。核对「已安装」里的来源为 `goushi-1/worldcraft`。后续使用「检查更新」并只更新造境，保留既有应用开关。每台电脑分别检查。CC Switch 不会执行仓库根目录的安装脚本。
+
+来源显示「本地」时，单独添加仓库不会改变已有条目的来源。先备份主副本和各客户端的差异，核对仓库版本，处理同名冲突后再从仓库安装。不要从旧主副本直接重新同步。更新前保留本地编辑，CC Switch 的更新操作可能覆盖它们。
+
+已有仓库检出时可运行以下命令。审计只读，MCP 安装与更新仅适用于 Windows。使用真实安装路径。无需 MCP 时可跳过连接器步骤。
+
+```powershell
+# 比较本机源码、常规主目录、Codex 与发现的客户端文件
+py -3.13 worldcraft.py audit
+# 用 GitHub main 对应提交的归档逐文件核对，需 Git 和网络
+py -3.13 worldcraft.py audit --online
+# 仅配置 Codex 连接器及所选 Blender MCP，不写 Skill
+py -3.13 worldcraft.py mcp-only --blender "C:\Apps\Blender\blender.exe" --ue "C:\Apps\UE_5.8"
+# 快进更新本地源码并仅部署连接器，等同于拉取后执行 install --cc-switch
+py -3.13 worldcraft.py update --cc-switch --ue "C:\Apps\UE_5.8"
+```
+
+审计按 SHA-256 比较，换行、额外文件和缺件都会报告。自定义位置用 `--cc-root` 指定主副本的 worldcraft 目录，用可重复的 `--agent-dir` 指定额外或应当存在的客户端 worldcraft 目录。未发现的可选客户端不会自动判为缺件。文件一致仅证明内容匹配，注册来源、启用状态与实际加载需在 CC Switch 和对应应用中另验。工具不会直接修改 CC Switch 数据库。
+
+检测到默认的 CC Switch 或通用目录下已有造境、或 Codex 技能目录被重定向时，独立安装会停止。自定义存储路径请明确使用 `mcp-only` 或 `--cc-switch`。连接器仍会按原有规则维护 Codex 的 MCP 注册和受管清单。要在其他应用中使用 MCP，在 CC Switch 的 MCP 面板按本机路径单独检查、导入并启用，确保每个条目只有一个配置来源。
+
+## 开发与发布
+
+在独立 Git 工作区编辑 `skills/worldcraft/`，不要直接编辑 CC Switch 主目录或客户端副本。检查测试与差异后，按授权发布到 GitHub，再由每台电脑的 CC Switch 拉取。只改仓库根目录的脚本和文档不会让 Skill 显示可更新。跨设备请重新识别宿主路径与权限，勿复制个人配置或登录信息。
+
+## 独立安装（未使用 CC Switch 托管时）
 
 仅安装 Skill 需要 Python 3.11 或更新版本。完整连接环境面向 Windows、Codex、Git、PowerShell、已安装的 Blender 与 UE 5.8。以下示例在 PowerShell 中执行，按本机实际位置修改软件路径。没有 py 命令时可改用 Python 解释器绝对路径。
 
@@ -49,7 +76,7 @@ UE 连接器通过标准输入输出接入 Codex，按需连接 127.0.0.1 的 80
 
 Blender 扩展文件存在不代表已经连接。UE 编辑器就绪不代表游戏世界已经运行。仅需学习技法、离线准备或查询上游版本时可以关闭两边软件。
 
-## 更新
+## 独立安装的更新
 
 ```powershell
 # 查看本地版本、Blender MCP 最新稳定版与 Worldcraft 远程提交

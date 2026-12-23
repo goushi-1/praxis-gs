@@ -31,7 +31,7 @@ class Checks(unittest.TestCase):
     def test_install_and_edits(self):
         with tempfile.TemporaryDirectory() as folder:
             home=Path(folder).resolve()
-            env=dict(os.environ,CODEX_HOME=str(home))
+            env=dict(os.environ,CODEX_HOME=str(home),USERPROFILE=str(home),HOME=str(home))
             cmd=[sys.executable,"-B",str(wc.ROOT/"worldcraft.py"),"skill-only"]
             for _ in range(2):
                 subprocess.run(cmd,env=env,check=True,capture_output=True)
@@ -48,13 +48,78 @@ class Checks(unittest.TestCase):
             existing=b'[mcp_servers.example]\nenabled = false\n'
             config.write_bytes(existing)
             subprocess.run([sys.executable,"-B",str(wc.ROOT/"worldcraft.py"),"skill-only"],
-                           env=dict(os.environ,CODEX_HOME=str(home)),check=True,capture_output=True)
+                           env=dict(os.environ,CODEX_HOME=str(home),USERPROFILE=str(home),HOME=str(home)),check=True,capture_output=True)
             self.assertEqual(config.read_bytes(),existing)
             self.assertFalse((home/"mcp").exists())
             for rel in ("SKILL.md","agents/openai.yaml","references/threejs.md",
                         "references/shaders.md","references/live.md"):
                 path=Path("skills/worldcraft")/rel
                 self.assertEqual((home/path).read_bytes(),(wc.ROOT/path).read_bytes())
+
+    def test_managed_skill_protected(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base=Path(folder)
+            for location in [".cc-switch",".agents"]:
+                managed=base/location/"skills/worldcraft"
+                managed.mkdir(parents=True)
+                with patch.object(wc,"skill_roots",return_value=[managed]):
+                    with self.assertRaisesRegex(ValueError,"CC Switch"):
+                        wc.deploy(skill_only=True)
+                    with patch.object(wc,"update") as update, patch.object(sys,"argv",["worldcraft.py","update"]):
+                        with self.assertRaisesRegex(ValueError,"CC Switch"):
+                            wc.main()
+                        update.assert_not_called()
+
+    def test_mcp_only_preserves_skill(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home=Path(folder).resolve()
+            skill=home/"skills/worldcraft"
+            skill.mkdir(parents=True)
+            (skill/"SKILL.md").write_bytes(b"owned by CC Switch")
+            before=wc.manifest(skill)
+            with patch.multiple(wc, HOME=home,SKILL=skill,BRIDGE=home/"mcp/unreal-local/bridge.py",
+                                CONFIG=home/"config.toml",STATE=home/"worldcraft-managed.json"), \
+                 patch.object(wc,"check"), patch.object(sys,"platform","win32"):
+                for args in (["mcp-only"],["install","--cc-switch"]):
+                    with patch.object(sys,"argv",["worldcraft.py",*args]):
+                        wc.main()
+                    self.assertEqual(before,wc.manifest(skill))
+                    self.assertEqual(wc.BRIDGE.read_bytes(),(wc.ROOT/"mcp/bridge.py").read_bytes())
+                    self.assertIn("unreal-mcp",wc.settings())
+                    self.assertNotIn("skills/",wc.STATE.read_text())
+
+    def test_audit_detects_drift(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            master=root/"worldcraft"
+            master.mkdir()
+            f=master/"SKILL.md"
+            f.write_bytes(b"one")
+            with patch.object(wc,"ROOT",root),patch.object(wc,"SKILL",master), \
+                 patch.object(Path,"home",return_value=root):
+                source=root/"skills/worldcraft"
+                source.mkdir(parents=True)
+                (source/"SKILL.md").write_bytes(b"one")
+                wc.audit(cc_root=master)
+                f.write_bytes(b"two")
+                with self.assertRaises(ValueError):
+                    wc.audit(cc_root=master)
+                self.assertEqual(f.read_bytes(),b"two")
+                with self.assertRaises(ValueError):
+                    wc.audit(cc_root=source,agents=[root/"missing"])
+
+    def test_pinned_remote(self):
+        import io, zipfile
+        from http.client import IncompleteRead
+        rev="b"*40
+        data=io.BytesIO()
+        with zipfile.ZipFile(data,"w") as z:
+            z.writestr("worldcraft-"+rev+"/skills/worldcraft/SKILL.md",b"example")
+            z.writestr("worldcraft-"+rev+"/README.md",b"other")
+        data.seek(0)
+        with patch("subprocess.check_output",return_value=rev+"\trefs/heads/main"), \
+             patch("urllib.request.urlopen",side_effect=[IncompleteRead(b"partial"),data]):
+            self.assertEqual(wc.github_manifest(),{"SKILL.md":wc.sha(b"example")})
 
     def test_release_fallback(self):
         from urllib.error import HTTPError
