@@ -1,6 +1,6 @@
-# Artifex GS
+# Praxis GS
 
-面向数字艺术与视觉创作的 Skill 库。涵盖二维设计、三维建模、环境构建、动画、动态影像、程序化生成、着色器与交互体验。根据创作目标灵活选择工具和技术路线，支持多元艺术风格。
+Praxis GS 是一个可按需安装的 Agent 技能库。每个 Skill 面向一类具体任务，单独提供制作方法、参考资料和验证步骤。
 
 ## 技能目录
 
@@ -8,13 +8,13 @@
 | --- | --- | --- |
 | [Artifex](skills/artifex/SKILL.md) | `$artifex` | 跨媒介创作、工具选择、画面诊断、制作与交付检查 |
 
-每个 Skill 在 `skills/<名称>/` 下独立发布。当前只有通用技能。已有安装继续使用 `artifex` 这个标识。单项技能的名称和调用方式独立于库名。
+## Artifex
 
-## 制作方式
+Artifex 是库中首个发布的 Skill，面向数字艺术与视觉创作。它涵盖二维设计、三维建模、环境构建、动画、动态影像、程序化生成、着色器与交互体验。
 
 可以从一张插画、一段动作、一种材质或可交互的作品开始，题材、风格和制作顺序由创作者决定。现有技术指南重点覆盖 Blender、Unreal Engine、Three.js 与着色器。仓库附 Windows 版 Blender MCP 安装入口和 Unreal Engine 原生 MCP 按需连接器。
 
-## 用法
+### 调用示例
 
 在支持 Skill 的客户端选择 Artifex，在 Codex 中可用 `$artifex` 调用。
 
@@ -31,6 +31,8 @@
 [Three.js 制作与验收](skills/artifex/references/threejs.md) · [着色器迁移](skills/artifex/references/shaders.md)
 
 ## 使用 CC Switch 管理多个客户端
+
+Praxis GS 沿用原仓库地址。已添加该地址的用户无需重新添加。
 
 在 CC Switch 的 Skills → 仓库管理中添加 `https://github.com/goushi-1/artifex`，分支选 `main`。从「仓库」选择要安装的 Skill，在「安装到」选择需要的应用。核对「已安装」里的来源为 `goushi-1/artifex`。后续使用「检查更新」并按需更新各项技能，保留既有应用开关。每台电脑分别检查。CC Switch 不会执行仓库根目录的安装脚本。
 
@@ -63,7 +65,7 @@ py -3.13 artifex.py update --cc-switch --ue "C:\Apps\UE_5.8"
 
 ## 独立安装（未使用 CC Switch 托管时）
 
-先用 `py -3.13 artifex.py list` 列出当前检出版本的技能。用 `py -3.13 artifex.py skill-only --skill artifex` 单独安装或刷新指定技能，再用 `py -3.13 artifex.py audit --skill artifex` 核对。将 `artifex` 参数替换为列表中的名称即可选择其他技能。省略名称时默认选择Artifex GS。以上操作不安装 MCP。使用 CC Switch 的用户直接在客户端选择技能，跳过独立安装。
+先用 `py -3.13 artifex.py list` 列出当前检出版本的技能。用 `py -3.13 artifex.py skill-only --skill artifex` 单独安装或刷新指定技能，再用 `py -3.13 artifex.py audit --skill artifex` 核对。将 `artifex` 参数替换为列表中的名称即可选择其他技能。省略名称时默认选择 Artifex。以上操作不安装 MCP。使用 CC Switch 的用户直接在客户端选择技能，跳过独立安装。
 
 仅安装 Skill 需要 Python 3.11 或更新版本。完整连接环境面向 Windows、Codex、Git、PowerShell、已安装的 Blender 与 UE 5.8。以下示例在 PowerShell 中执行，按本机实际位置修改软件路径。没有 py 命令时可改用 Python 解释器绝对路径。
 
@@ -98,7 +100,7 @@ Blender 扩展文件存在不代表已经连接。UE 编辑器就绪不代表游
 # 查看本地版本、Blender MCP 最新稳定版与 Artifex 远程提交
 py -3.13 artifex.py check --online --ue "C:\Apps\UE_5.8"
 
-# 从官方 main 快进拉取Artifex GS及 UE 连接器，重装受管文件
+# 从官方 main 快进拉取 Praxis GS，更新 Artifex 和 UE 连接器
 py -3.13 artifex.py update --ue "C:\Apps\UE_5.8"
 
 # 明确选择同时跟进 Blender MCP 最新稳定版，也可将 latest 换为指定 vX.Y.Z

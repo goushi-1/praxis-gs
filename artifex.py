@@ -1,4 +1,4 @@
-"""Artifex GS Skill library and optional Windows MCP setup. Python 3.11+, standard library."""
+"""Praxis GS Skill library and optional Windows MCP setup. Python 3.11+, standard library."""
 import argparse
 import hashlib
 import json
