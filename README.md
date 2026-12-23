@@ -6,9 +6,9 @@
 
 | 已发布 Skill | 调用 | 适用范围 |
 | --- | --- | --- |
-| [Artifex GS](skills/artifex/SKILL.md) | `$artifex` | 跨媒介创作、工具选择、画面诊断、制作与交付检查 |
+| [Artifex](skills/artifex/SKILL.md) | `$artifex` | 跨媒介创作、工具选择、画面诊断、制作与交付检查 |
 
-每个 Skill 在 `skills/<名称>/` 下独立发布。当前只有通用技能。已有安装继续使用 `artifex` 这个标识。GS 用于展示名，仓库地址保持不变。
+每个 Skill 在 `skills/<名称>/` 下独立发布。当前只有通用技能。已有安装继续使用 `artifex` 这个标识。单项技能的名称和调用方式独立于库名。
 
 ## 制作方式
 
@@ -16,7 +16,7 @@
 
 ## 用法
 
-在支持 Skill 的客户端选择 Artifex GS，在 Codex 中可用 `$artifex` 调用。
+在支持 Skill 的客户端选择 Artifex，在 Codex 中可用 `$artifex` 调用。
 
 - `$artifex 为这张双色海报调整图形与文字的层次，保留粗糙的套印效果，给出可编辑的 SVG。`
 - `$artifex 让这组抽象图形按音乐重拍聚散，保留手绘抖动，检查循环衔接。`
