@@ -1,4 +1,0 @@
-interface:
-  display_name: "造境 · 写实环境制作"
-  short_description: "自由选择 Blender、Blender + UE 或 Three.js 生成与验证写实环境"
-  default_prompt: "用 $worldcraft 按交付目标选择制作方式，保留我的创意方向，制作或改进 3D 环境并验证实际画面。"

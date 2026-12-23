@@ -8,11 +8,11 @@ import tempfile
 import tomllib
 import unittest
 from unittest.mock import patch
-import worldcraft as wc
+import artifex as wc
 
 class Checks(unittest.TestCase):
     def test_links(self):
-        root=wc.ROOT/"skills/worldcraft"
+        root=wc.ROOT/"skills/artifex"
         for doc in root.rglob("*.md"):
             for rel in re.findall(r"\]\(([^)]+)\)",doc.read_text(encoding="utf-8")):
                 if rel.startswith(("https://","http://","#")):
@@ -32,11 +32,11 @@ class Checks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             home=Path(folder).resolve()
             env=dict(os.environ,CODEX_HOME=str(home),USERPROFILE=str(home),HOME=str(home))
-            cmd=[sys.executable,"-B",str(wc.ROOT/"worldcraft.py"),"skill-only"]
+            cmd=[sys.executable,"-B",str(wc.ROOT/"artifex.py"),"skill-only"]
             for _ in range(2):
                 subprocess.run(cmd,env=env,check=True,capture_output=True)
             self.assertFalse((home/"config.toml").exists())
-            f=home/"skills/worldcraft/SKILL.md"
+            f=home/"skills/artifex/SKILL.md"
             f.write_bytes(b"local changes")
             self.assertNotEqual(subprocess.run(cmd,env=env,capture_output=True).returncode,0)
             self.assertEqual(f.read_bytes(),b"local changes")
@@ -47,41 +47,53 @@ class Checks(unittest.TestCase):
             config=home/"config.toml"
             existing=b'[mcp_servers.example]\nenabled = false\n'
             config.write_bytes(existing)
-            subprocess.run([sys.executable,"-B",str(wc.ROOT/"worldcraft.py"),"skill-only"],
+            subprocess.run([sys.executable,"-B",str(wc.ROOT/"artifex.py"),"skill-only"],
                            env=dict(os.environ,CODEX_HOME=str(home),USERPROFILE=str(home),HOME=str(home)),check=True,capture_output=True)
             self.assertEqual(config.read_bytes(),existing)
             self.assertFalse((home/"mcp").exists())
             for rel in ("SKILL.md","agents/openai.yaml","references/threejs.md",
                         "references/shaders.md","references/live.md"):
-                path=Path("skills/worldcraft")/rel
+                path=Path("skills/artifex")/rel
                 self.assertEqual((home/path).read_bytes(),(wc.ROOT/path).read_bytes())
 
     def test_managed_skill_protected(self):
         with tempfile.TemporaryDirectory() as folder:
             base=Path(folder)
             for location in [".cc-switch",".agents"]:
-                managed=base/location/"skills/worldcraft"
+                managed=base/location/"skills/artifex"
                 managed.mkdir(parents=True)
                 with patch.object(wc,"skill_roots",return_value=[managed]):
                     with self.assertRaisesRegex(ValueError,"CC Switch"):
                         wc.deploy(skill_only=True)
-                    with patch.object(wc,"update") as update, patch.object(sys,"argv",["worldcraft.py","update"]):
+                    with patch.object(wc,"update") as update, patch.object(sys,"argv",["artifex.py","update"]):
                         with self.assertRaisesRegex(ValueError,"CC Switch"):
                             wc.main()
                         update.assert_not_called()
 
+    def test_legacy_install_preserved(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home=Path(folder).resolve()
+            legacy=home/".cc-switch/skills/worldcraft/SKILL.md"
+            legacy.parent.mkdir(parents=True)
+            legacy.write_bytes(b"custom")
+            with patch.object(Path,"home",return_value=home), patch.object(wc,"SKILL",home/"skills/artifex"):
+                with self.assertRaisesRegex(ValueError,"Previous Worldcraft"):
+                    wc.require_standalone()
+                self.assertEqual(legacy.read_bytes(),b"custom")
+                self.assertFalse(wc.SKILL.exists())
+
     def test_mcp_only_preserves_skill(self):
         with tempfile.TemporaryDirectory() as folder:
             home=Path(folder).resolve()
-            skill=home/"skills/worldcraft"
+            skill=home/"skills/artifex"
             skill.mkdir(parents=True)
             (skill/"SKILL.md").write_bytes(b"owned by CC Switch")
             before=wc.manifest(skill)
             with patch.multiple(wc, HOME=home,SKILL=skill,BRIDGE=home/"mcp/unreal-local/bridge.py",
-                                CONFIG=home/"config.toml",STATE=home/"worldcraft-managed.json"), \
+                                CONFIG=home/"config.toml",STATE=home/"artifex-managed.json"), \
                  patch.object(wc,"check"), patch.object(sys,"platform","win32"):
                 for args in (["mcp-only"],["install","--cc-switch"]):
-                    with patch.object(sys,"argv",["worldcraft.py",*args]):
+                    with patch.object(sys,"argv",["artifex.py",*args]):
                         wc.main()
                     self.assertEqual(before,wc.manifest(skill))
                     self.assertEqual(wc.BRIDGE.read_bytes(),(wc.ROOT/"mcp/bridge.py").read_bytes())
@@ -91,13 +103,13 @@ class Checks(unittest.TestCase):
     def test_audit_detects_drift(self):
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder)
-            master=root/"worldcraft"
+            master=root/"artifex"
             master.mkdir()
             f=master/"SKILL.md"
             f.write_bytes(b"one")
             with patch.object(wc,"ROOT",root),patch.object(wc,"SKILL",master), \
                  patch.object(Path,"home",return_value=root):
-                source=root/"skills/worldcraft"
+                source=root/"skills/artifex"
                 source.mkdir(parents=True)
                 (source/"SKILL.md").write_bytes(b"one")
                 wc.audit(cc_root=master)
@@ -114,8 +126,8 @@ class Checks(unittest.TestCase):
         rev="b"*40
         data=io.BytesIO()
         with zipfile.ZipFile(data,"w") as z:
-            z.writestr("worldcraft-"+rev+"/skills/worldcraft/SKILL.md",b"example")
-            z.writestr("worldcraft-"+rev+"/README.md",b"other")
+            z.writestr("artifex-"+rev+"/skills/artifex/SKILL.md",b"example")
+            z.writestr("artifex-"+rev+"/README.md",b"other")
         data.seek(0)
         with patch("subprocess.check_output",return_value=rev+"\trefs/heads/main"), \
              patch("urllib.request.urlopen",side_effect=[IncompleteRead(b"partial"),data]):
