@@ -4,9 +4,19 @@ Praxis GS 是一个可按需安装的 Agent 技能库。每个 Skill 面向一�
 
 ## 技能目录
 
-| 已发布 Skill | 调用 | 适用范围 |
+| Skill | 调用 | 适用范围 |
 | --- | --- | --- |
 | [Artifex](skills/artifex/SKILL.md) | `$artifex` | 跨媒介创作、工具选择、画面诊断、制作与交付检查 |
+| [Code to Video](skills/code-to-video/SKILL.md) | `$code-to-video` | 代码动画、分镜计时、音画同步、渲染与成片检查 |
+
+## Code to Video
+
+从镜头表生成可复现的动画，按场景需求选用实拍合成、fframes、Remotion 或着色器。包含独立的帧与音频采样换算脚本。各渲染器按项目单独准备。
+
+- `$code-to-video 设计一段六秒的标题动画，第 48 帧进入文字，第 120 帧切到标志。检查逐帧渲染与跳帧时的音画落点。`
+- `$code-to-video 检查这段程序化动画靠近镜头时出现的棱角和闪烁。用相同帧对照几何、材质和编码结果。`
+
+[技能入口](skills/code-to-video/SKILL.md) · [时间线和成片](skills/code-to-video/references/motion.md) · [着色器和后期](skills/code-to-video/references/shading.md)
 
 ## Artifex
 
