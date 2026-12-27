@@ -45,12 +45,14 @@ def compare(first, repeat, candidate):
         if key not in first or key not in repeat:
             results["baseline_missing"].append(key)
             continue
-        if first[key] != repeat[key]:
+        same_input = first[key]["input"] == repeat[key]["input"]
+        unstable = same_input and first[key]["observed"] != repeat[key]["observed"]
+        if unstable:
             results["unstable"].append(key)
-        elif key in candidate:
-            if candidate[key]["input"] != first[key]["input"]:
-                results["input_changed"].append(key)
-            elif candidate[key]["observed"] != first[key]["observed"]:
+        if not same_input or (key in candidate and candidate[key]["input"] != first[key]["input"]):
+            results["input_changed"].append(key)
+        elif key in candidate and not unstable:
+            if candidate[key]["observed"] != first[key]["observed"]:
                 results["changed"].append(key)
             else:
                 results["matched"].append(key)

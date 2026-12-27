@@ -46,6 +46,24 @@ class CaseComparisonTests(unittest.TestCase):
             "input_changed": ["input"], "unstable": ["noise"], "baseline_missing": ["once"],
             "unexpected": ["added"]})
 
+    def test_different_baseline_inputs_are_not_instability(self):
+        first = {"same": case(0), "different": case(0), "missing": case(0)}
+        repeat = {"same": case(0, 1), "different": case(1, 1), "missing": case(1, 1)}
+        candidate = {"same": case(0), "different": case(1, 2)}
+        result = self.run_comparison(first, repeat, candidate, 2)
+        self.assertEqual(result["input_changed"], ["different", "missing", "same"])
+        self.assertEqual(result["candidate_missing"], ["missing"])
+        self.assertEqual(result["unstable"], [])
+        self.assertEqual(result["matched"], [])
+        self.assertEqual(result["changed"], [])
+
+    def test_unstable_baseline_and_changed_candidate_input(self):
+        result = self.run_comparison({"x": case(0)}, {"x": case(1)}, {"x": case(0, 1)}, 2)
+        self.assertEqual(result["unstable"], ["x"])
+        self.assertEqual(result["input_changed"], ["x"])
+        self.assertEqual(result["matched"], [])
+        self.assertEqual(result["changed"], [])
+
     def test_more_precision_than_a_float(self):
         original = '{"value":{"input":0,"observed":1.00000000000000001}}'
         other = '{"value":{"input":0,"observed":1.0}}'

@@ -32,7 +32,8 @@
 
 仅在复核 NVlabs/nanolize 1.2 的报告时用下面的具体口径。一般项目沿用自己的交付约定。
 
+- `acceptance.asked` 记录请求的验收方式，`acceptance.mode` 记录冻结后实际采用的方式。两者都只取 `visual` 或 `exact`。例如请求 `visual` 却取不到可信的编码前图片时，实际方式会切到 `exact`，原因见 `acceptance.why`。
 - `visual` 检查原编码器读入的图片，并复核编码路径、声音、流结构与时间。v1 在 8 位色阶下以 16×16 分块，最大块差 2、块差均值 0.5、像素差均值 1、任一通道相差至少 8 级的像素占比 0.5%、闪烁 2 为基础上限。看每个输出实际冻结的界限，原版自身的波动可能放宽相应项。快速 `probe` 的闪烁只记录，正式命令仍判定。
-- 取不到可信的编码前图片时可能转为 `exact`。原版自身不稳定时还可能采用 `tolerance`。按报告写明请求模式、实际模式、适用命令和未比较项。单一尺寸上的通过不扩展到其他参数。
+- `product.match` 记录匹配结果的类型，可为 `exact`、`visual` 或 `tolerance`。逐帧核对时，若原版重复渲染有波动，`acceptance.mode` 仍为 `exact`，`product.match` 可为 `tolerance`。另查每条命令的 `status` 和未比较项。单一尺寸上的通过不扩展到其他参数。
 
-参考 [产品验证与限制](https://github.com/NVlabs/nanolize/blob/ea6433f3a0481e274e93792c0ca027e27c7577f1/docs/product-mode.md#visual-acceptance)、[时序复核](https://github.com/NVlabs/nanolize/blob/ea6433f3a0481e274e93792c0ca027e27c7577f1/nano-code2video/harness/docs/TIME.md) 和 [关联镜头返修](https://github.com/NVlabs/nanolize/blob/ea6433f3a0481e274e93792c0ca027e27c7577f1/nano-code2video/harness/docs/OWNER.md)。
+参考 [产品验证与限制](https://github.com/NVlabs/nanolize/blob/ea6433f3a0481e274e93792c0ca027e27c7577f1/docs/product-mode.md#visual-acceptance)、[匹配结果与报告](https://github.com/NVlabs/nanolize/blob/ea6433f3a0481e274e93792c0ca027e27c7577f1/docs/product-mode.md#the-result-and-the-report)、[时序复核](https://github.com/NVlabs/nanolize/blob/ea6433f3a0481e274e93792c0ca027e27c7577f1/nano-code2video/harness/docs/TIME.md) 和 [关联镜头返修](https://github.com/NVlabs/nanolize/blob/ea6433f3a0481e274e93792c0ca027e27c7577f1/nano-code2video/harness/docs/OWNER.md)。
