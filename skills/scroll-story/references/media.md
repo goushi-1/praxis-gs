@@ -20,6 +20,15 @@
 3. 给解码中数据、压缩帧、位图、画布和 GPU 副本分别估算上限。40 张 RGBA8 位图仅像素就要 `40 × 宽 × 高 × 4 / 2²⁰` MiB，1080p 约 316.4，720p 约 140.6。限制位图张数无法限制全片压缩帧。优先降分辨率、缩短预读范围，淘汰时释放不再引用的位图和解码帧。
 4. 需要铺满时按源宽高和容器宽高求较大缩放比。将源图焦点映射到目标位置，把偏移夹在不露底的范围内。逐接点检查窄屏主体、字幕和按钮。无法兼顾时另做裁切或让文字回到文档流。
 
+## 回滚卡顿、叠影和假进度
+
+- **按运动方向预取。** 从片段坐标的变化判断方向。若分镜内有倒放，滚轮方向与取帧方向可能相反。目标帧优先，留少量反向余量。用片段号与片内归一化位置衡量缓存距离，避免把相邻两段的末帧和首帧当成远邻。急停反向后检查是否仍只解旧方向。
+- **先确定能否混帧。** 对连续帧序号 `x`，低位取向下取整，高位取向上取整，后一帧权重为小数部分。只在同镜、两张目标帧都就绪且内容适合时混合。缺一帧时先退到单帧，不把远处替补当作相邻帧。快速横移、细字和高反差边缘先查双轮廓。静止后目标帧晚到也要触发重绘。
+- **按实际就绪项计数。** 并行转换可能乱序结束。假设预期 10 帧而仅第 9 帧先到，按帧号写入的 JavaScript 数组长度已是 10，实际只准备了 1 帧。用已成功的唯一索引数跟踪覆盖，另记可连续播放的范围和当前目标可否绘制。失败与成功都要清除在途标记，重试次数设上限。
+- **把传输和呈现分开测。** 在支持渐进读取的路径上，可试用[把 MP4 索引移到文件前部的编码配置](https://github.com/Motionsites-AI/cinematic-scroll/blob/31a0f83770e50f689eb3f6c6cd28430b2f31a47f/plugins/cinematic-scroll-websites/skills/cinematic-scroll-websites/references/media.md#L26-L33)。若实现先取完整片段再拆封装，仍要等全段到齐。测首屏时记录海报可见、片段下载完成、首个目标帧可画三个时刻。移动端低分辨率副本也要重新检查每个接点的裁切和文字对比。
+
+[制作规格](https://github.com/Motionsites-AI/cinematic-scroll/blob/31a0f83770e50f689eb3f6c6cd28430b2f31a47f/plugins/cinematic-scroll-websites/skills/cinematic-scroll-websites/references/craft.md#L3-L11)说明了统一时间驱动与文案窗口。[解码任务](https://github.com/Motionsites-AI/cinematic-scroll/blob/31a0f83770e50f689eb3f6c6cd28430b2f31a47f/plugins/cinematic-scroll-websites/skills/cinematic-scroll-websites/assets/scrub.js#L16-L45)、[准备状态](https://github.com/Motionsites-AI/cinematic-scroll/blob/31a0f83770e50f689eb3f6c6cd28430b2f31a47f/plugins/cinematic-scroll-websites/skills/cinematic-scroll-websites/assets/scrub.js#L47-L65)和[方向预取与画帧](https://github.com/Motionsites-AI/cinematic-scroll/blob/31a0f83770e50f689eb3f6c6cd28430b2f31a47f/plugins/cinematic-scroll-websites/skills/cinematic-scroll-websites/assets/scrub.js#L76-L88)可对照实际取帧过程。示例模块会在相邻帧就绪时[尝试混合](https://github.com/Motionsites-AI/cinematic-scroll/blob/31a0f83770e50f689eb3f6c6cd28430b2f31a47f/plugins/cinematic-scroll-websites/skills/cinematic-scroll-websites/assets/scrub.js#L89-L96)，计算器默认只报最近帧。乱序到达和替补叠影是据此设计的故障测试，未断言原站已发生。
+
 ## 有意制造失败
 
 - 让中间段失败、其余段正常。滚过该段再回退，确认失败可见、正文可达，后续段能恢复。让旧段最后完成，确认不会覆盖新位置。

@@ -18,6 +18,11 @@
 - 漂浮体可从多个接触点采样高度差得到倾斜趋势，再根据相对速度和浸入变化回传扰动。近景弯月面限制在接触线附近，离水后撤去。水面翻卷或断裂时可补局部薄膜和水滴，见[交互模拟与反馈](simulation.md)。
 - 将泡沫的生成、输运、消散分开。用破浪、碰撞或卷气历史限定生成范围，再在该范围内用噪声分割形状。检查静止物体是否无故持续出泡，水滴回落后是否在正确位置引起响应。
 
+## 水滴折射自己或焦散与波峰脱节
+
+- 把每次绘制要读、要写的图列出来。原机位先绘制不含水面的场景，镜像机位用水面裁剪。水面合成后，空中水滴从还没有画入自身的背景取样，写入另一目标。无飞沫时可跳过复制和叠加。用一颗水滴横穿岸线，检查是否出现自我折射、上一帧残影或错误遮挡。可查[镜像裁剪](https://github.com/dxu/wobble-fx/blob/f9404df33969db2523357747f20a4aa9a2c0207e/realistic-water/docs/pond.mjs#L78-L92)和[飞沫条件分支](https://github.com/dxu/wobble-fx/blob/f9404df33969db2523357747f20a4aa9a2c0207e/realistic-water/docs/pond.mjs#L149-L169)。
+- 要表现冲击引起的聚光，可把静水底纹与扰动增益分开。静水增益取 1。为受光网格单元收集邻近波面的折射贡献，沿一轴保留各落点行的部分和，再沿另一轴汇集。中间结果需保留落点方向，直接做两次均值模糊会抹掉聚光。核对网格间隔、水深与光线偏移能否被邻域覆盖。固定相机施加一次冲击，再冻结波面移动相机，亮环应跟随水下位置。浅处检查是否过强。参见[两阶段聚光](https://github.com/dxu/wobble-fx/blob/f9404df33969db2523357747f20a4aa9a2c0207e/realistic-water/docs/wave-light.mjs#L3-L10)和[水深调制](https://github.com/dxu/wobble-fx/blob/f9404df33969db2523357747f20a4aa9a2c0207e/realistic-water/docs/pond.mjs#L330-L350)。
+
 ## 区分模拟、开关和预设
 
 - 折射边界出现异常色带时，同时记录原位置与偏移位置的坐标、深度和场景颜色。命中前景就一起回退，重算水内路程。若原位置也无效，走无底或环境分支。用[前景判断与深度回退](https://github.com/wave-harmonic/crest/blob/03cad6837584918bfcc9c8cb54b8888b987178cc/crest/Assets/Crest/Crest/Shaders/OceanEmission.hlsl#L212-L251)和[场景空间检查](https://github.com/dxu/wobble-fx/blob/f9404df33969db2523357747f20a4aa9a2c0207e/realistic-water/docs/pond.mjs#L330-L336)对照，深度约定不同，容差不能照搬。

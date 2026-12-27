@@ -2,6 +2,7 @@
 import argparse
 from fractions import Fraction
 import json
+from math import ceil
 
 
 def read_keys(tokens, segments):
@@ -28,11 +29,15 @@ def position(keys, s):
     return keys[-1][1]
 
 
-def sample(keys, counts, s):
+def sample(keys, counts, s, *, neighbors=False):
     t = position(keys, s)
     clip = min(int(t), len(counts) - 1)
-    frame = int((t - clip) * (counts[clip] - 1) + Fraction(1, 2))
-    return {"s": str(s), "t": str(t), "clip": clip, "frame": frame}
+    x = (t - clip) * (counts[clip] - 1)
+    frame = int(x + Fraction(1, 2))
+    row = {"s": str(s), "t": str(t), "clip": clip, "frame": frame}
+    if neighbors:
+        row.update(lower=int(x), upper=ceil(x), upper_weight=str(x - int(x)))
+    return row
 
 
 def main():
@@ -40,12 +45,15 @@ def main():
     parser.add_argument("--frames", type=int, nargs="+", required=True, metavar="COUNT")
     parser.add_argument("--keys", nargs="+", required=True, metavar="S:T")
     parser.add_argument("--at", nargs="+", required=True, metavar="S")
+    parser.add_argument("--neighbors", action="store_true",
+                        help="include bounding frames and the exact weight of the upper frame")
     args = parser.parse_args()
     if min(args.frames) < 1:
         parser.error("each clip must have at least one frame")
     try:
         keys = read_keys(args.keys, len(args.frames))
-        rows = [sample(keys, args.frames, Fraction(s)) for s in args.at]
+        rows = [sample(keys, args.frames, Fraction(s), neighbors=args.neighbors)
+                for s in args.at]
     except (ValueError, ZeroDivisionError) as exc:
         parser.error(str(exc))
     print(json.dumps(rows, indent=2))
