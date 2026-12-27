@@ -26,7 +26,7 @@ Praxis GS 是一个可按需安装的 Agent 技能库。每个 Skill 面向一�
 
 - `$scroll-story 规划两段连续的拆装演示，在接点停留供阅读，检查回滚和窄屏下的操作入口。`
 
-[技能入口](skills/scroll-story/SKILL.md) · [媒体选型](skills/scroll-story/references/media.md) · [进度计算器](skills/scroll-story/scripts/scroll_map.py)
+[技能入口](skills/scroll-story/SKILL.md) · [媒体选型](skills/scroll-story/references/media.md) · [进度计算器](skills/scroll-story/scripts/scroll_map.py) · [跨浏览器解码验收](skills/scroll-story/references/decoding.md)
 
 ## Lean Code
 
