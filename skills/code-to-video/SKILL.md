@@ -1,6 +1,6 @@
 ---
 name: code-to-video
-description: "用代码制作、修改或验收视频与动态影像。适用于程序化动画、fframes、Remotion、Three.js 着色器成片、跨引擎合成、分镜计时、音画同步和离线渲染故障。Use for frame-driven video production and render QA."
+description: "用代码制作、修改或验收视频与动态影像。适用于程序化动画、fframes、Remotion、Three.js 着色器成片、跨引擎合成、分镜计时、音画同步、渲染代码精简、成片回归和离线渲染故障。Use for frame-driven video production and render QA."
 ---
 
 # Code to Video
@@ -18,6 +18,7 @@ description: "用代码制作、修改或验收视频与动态影像。适用于
 | 宇宙、光学、粒子、空间视差 | [着色器和后期](references/shading.md) | 遮挡、轮廓、曝光、运动时的闪烁 |
 | 人物、布料、结构特写 | 足够精细的资产、实拍或混合镜头 | 动作受力、轮廓、接触、表面尺度与光照方向 |
 | 既有工程要提速 | 先分开计时场景计算、读写、合成和编码 | 相同输入、画质和硬件下比较，保留原版复核 |
+| 精简工程、改渲染路径或返修共享镜头 | [镜头返修与成片回归](references/regression.md) | 对齐原版、候选与交付命令，分开核对画面、声音和时间 |
 
 按镜头分配工作。熟悉的软件、代码量和上游宣传的速度都不能替代样片。先查目标机器已有的运行时、字体、编码器和目标平台支持。缺少工具时优先沿用可验证的路线，安装和外发遵守用户授权。
 
@@ -40,4 +41,4 @@ python scripts/shotplan.py --fps 24 --rate 48000 48 72 24
 - 成片按交付规格核对分辨率、时间戳、实际帧数、色彩标记、声道和首尾同步。整片解码只验证流可读。再看首尾、切点两侧、最难镜头和字幕，听开头、中段、末尾的同步事件。说明哪些内容只做了静态验证。
 - 交付时标出素材来源、使用限制、运行入口和影响重渲染的版本。若只需视频或已有工程，避免附带重复素材与实验版本。
 
-流程参考 [NVIDIA nano-code2video](https://github.com/NVlabs/nanolize/blob/main/nano-skill/nano-code2video/SKILL.md) 的镜头表、共享函数、确定性与抽帧方法。[公开对照案例](https://github.com/nanolize/code2video-nano)可用于挑选同题样本。把用时、成本和画面评价分别记录。
+流程参考 [NVIDIA nano-code2video](https://github.com/NVlabs/nanolize/blob/ea6433f3a0481e274e93792c0ca027e27c7577f1/nano-code2video/skill/SKILL.md) 的镜头表、共享函数、确定性与抽帧方法。[公开对照案例](https://github.com/nanolize/code2video-nano)可用于挑选同题样本。把用时、成本和画面评价分别记录。

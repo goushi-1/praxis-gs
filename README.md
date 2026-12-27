@@ -8,6 +8,15 @@ Praxis GS 是一个可按需安装的 Agent 技能库。每个 Skill 面向一�
 | --- | --- | --- |
 | [Artifex](skills/artifex/SKILL.md) | `$artifex` | 跨媒介创作、工具选择、画面诊断、制作与交付检查 |
 | [Code to Video](skills/code-to-video/SKILL.md) | `$code-to-video` | 代码动画、分镜计时、音画同步、渲染与成片检查 |
+| [Lean Code](skills/lean-code/SKILL.md) | `$lean-code` | 轻量实现、精简重构、原版行为对照与验收 |
+
+## Lean Code
+
+根据调用方和保留能力精简实现。用负对照证明检查能发现目标错误，分别报告功能裁剪、同范围缩减和未验证项。可选的 Python 标准库脚本只比较已有 JSON 记录，不运行目标项目。
+
+- `$lean-code 精简这组配置读取函数，保留零值、空字符串和缺键时各自的行为，先证明测试能分辨它们。`
+
+[技能入口](skills/lean-code/SKILL.md) · [行为对照与交付](skills/lean-code/references/verification.md)
 
 ## Code to Video
 
@@ -16,7 +25,7 @@ Praxis GS 是一个可按需安装的 Agent 技能库。每个 Skill 面向一�
 - `$code-to-video 设计一段六秒的标题动画，第 48 帧进入文字，第 120 帧切到标志。检查逐帧渲染与跳帧时的音画落点。`
 - `$code-to-video 检查这段程序化动画靠近镜头时出现的棱角和闪烁。用相同帧对照几何、材质和编码结果。`
 
-[技能入口](skills/code-to-video/SKILL.md) · [时间线和成片](skills/code-to-video/references/motion.md) · [着色器和后期](skills/code-to-video/references/shading.md)
+[技能入口](skills/code-to-video/SKILL.md) · [时间线和成片](skills/code-to-video/references/motion.md) · [着色器和后期](skills/code-to-video/references/shading.md) · [镜头返修与成片回归](skills/code-to-video/references/regression.md)
 
 ## Artifex
 
@@ -42,7 +51,7 @@ Artifex 是库中首个发布的 Skill，面向数字艺术与视觉创作。它
 
 ## 使用 CC Switch 管理多个客户端
 
-Praxis GS 是公开仓库。已添加 `goushi-1/praxis-gs` 的用户可直接刷新仓库列表，查找 `artifex`。旧仓库用户请核对 CC Switch 中的仓库来源，技能目录和调用名保持不变。
+Praxis GS 是公开仓库。已添加 `goushi-1/praxis-gs` 的用户可直接刷新仓库列表，查找所需的 Skill。旧仓库用户请核对 CC Switch 中的仓库来源，技能目录和调用名保持不变。
 
 在 CC Switch 的 Skills → 仓库管理中添加 `https://github.com/goushi-1/praxis-gs`，分支选 `main`。从「仓库」选择要安装的 Skill，在「安装到」选择需要的应用。核对「已安装」里的来源为 `goushi-1/praxis-gs`。后续使用「检查更新」并按需更新各项技能，保留既有应用开关。每台电脑分别检查。CC Switch 不会执行仓库根目录的安装脚本。
 
