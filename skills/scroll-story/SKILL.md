@@ -1,0 +1,16 @@
+---
+name: scroll-story
+description: "设计或排查由网页滚动位置驱动的连续叙事，处理可逆进度、跨镜接点、逐帧定位与文案同步。单次入场动画和离线剪辑无需此流程。"
+---
+
+# 滚动叙事
+
+- **接点**用静帧核对轮廓、方向和文字空间。`N` 段连续变化共享 `N+1` 个边界状态。硬切分别定义两侧，禁止跨镜混帧。
+- **进度**按固定区间的实际起止位置 `a < b` 计算。默认显示进度 `s` 等于目标 `clamp((滚动位置−a)/(b−a), 0, 1)`。例如按 `(s,t) = (0,0), (0.25,1), (0.5,1), (1,2)` 分段线性插值，25% 到 50% 之间镜头坐标 `t` 不变，文案仍随 `s` 推进。
+- **平滑**只作用于画面、文案和操作共用的 `s`。每帧向目标移动剩余差值的 `1 − 2^(−Δt/h)`，帧间隔 `Δt` 和半衰期 `h > 0` 同单位。目标固定时两次 8 ms 等效于一次 16 ms。跳页或误差足够小时直接对齐。
+- **取帧**先把 `t` 限制到 `[0,N]`，段号 `i = min(floor(t), N−1)`。该段含首尾共 `F ≥ 1` 个等间隔帧，取帧号 `k = floor((t−i) × (F−1) + 0.5)`，均从零计。内部接点取下段首帧，终点取末段尾帧。变帧率按对齐起点的呈现时间戳选帧。
+- 能按参数绘制就直接求值。视频反复跳转、错帧或启动失败时查[视频定位与降级](references/media.md)。
+
+正滚、回滚、越段直达和恢复历史位置，停稳在同一位置时核对画面、文案及键盘可达性。布局变化后重算范围。`b ≤ a`、用户偏好减弱动态效果或媒体失效时，将正文和操作放回文档流。
+
+参考 [Cinematic Scroll 的制作规格](https://github.com/Motionsites-AI/cinematic-scroll/blob/31a0f83770e50f689eb3f6c6cd28430b2f31a47f/plugins/cinematic-scroll-websites/skills/cinematic-scroll-websites/references/craft.md#L3-L11)与[按时间平滑的案例](https://github.com/Motionsites-AI/cinematic-scroll/blob/31a0f83770e50f689eb3f6c6cd28430b2f31a47f/plugins/cinematic-scroll-websites/skills/cinematic-scroll-websites/references/prompts/knitwear.md#L59-L74)。

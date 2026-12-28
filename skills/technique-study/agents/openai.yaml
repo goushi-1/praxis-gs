@@ -1,0 +1,4 @@
+interface:
+  display_name: "Technique Study"
+  short_description: "从网站行为和源码追踪技术决策，整理带证据、反例与验收方法的研究笔记"
+  default_prompt: "用 $technique-study 拆解这些参考项目的关键机制，区分实测与推断，提炼可复查的方法。"
