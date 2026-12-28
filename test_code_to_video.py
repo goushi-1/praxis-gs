@@ -1,4 +1,4 @@
-"""Offline checks for the standalone code-to-video skill."""
+"""Offline checks for the standalone gs-code-to-video skill."""
 import json
 from pathlib import Path
 import subprocess
@@ -6,7 +6,7 @@ import sys
 import unittest
 
 
-ROOT = Path(__file__).resolve().parent / "skills" / "code-to-video"
+ROOT = Path(__file__).resolve().parent / "skills" / "gs-code-to-video"
 
 
 class ShotPlanTests(unittest.TestCase):

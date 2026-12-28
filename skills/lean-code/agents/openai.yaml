@@ -1,4 +1,0 @@
-interface:
-  display_name: "Lean Code"
-  short_description: "精简实现与重复配置，用原版对照、边界反例和交付检查验证行为"
-  default_prompt: "用 $lean-code 精简这段实现，先用原版和反例确认检查有效，再对照改前改后的行为并列出未验证项。"

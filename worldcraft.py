@@ -1,7 +1,7 @@
 """Compatibility entry point for a pre-rename checkout completing an update."""
 if __name__ == "__main__":
     from artifex import main
-    print("Worldcraft is now Artifex. Use artifex.py for future commands.")
+    print("The Worldcraft skill is now gs-artifex. Use artifex.py for future commands.")
     try:
         main()
     except (OSError, ValueError) as exc:

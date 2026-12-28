@@ -1,0 +1,4 @@
+interface:
+  display_name: "gs-Scroll Story"
+  short_description: "规划可逆滚动叙事，校验跨镜接点、逐帧定位、阅读停顿与媒体降级"
+  default_prompt: "用 $gs-scroll-story 规划滚动叙事，给出接点和进度表，并检查反向滚动、窄屏和加载失败时的表现。"

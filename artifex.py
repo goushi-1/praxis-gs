@@ -18,7 +18,16 @@ ROOT = Path(__file__).resolve().parent
 HOME = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
 UPSTREAM = "newo-ether/blender-mcp"
 CONFIG = HOME / "config.toml"
-SKILL = HOME / "skills/artifex"
+DEFAULT_SKILL = "gs-artifex"
+SKILL = HOME / "skills" / DEFAULT_SKILL
+# Only these published packages previously had unprefixed names.
+PREVIOUS_NAMES = {
+    DEFAULT_SKILL: ("artifex", "worldcraft"),
+    "gs-code-to-video": ("code-to-video",),
+    "gs-lean-code": ("lean-code",),
+    "gs-scroll-story": ("scroll-story",),
+    "gs-technique-study": ("technique-study",),
+}
 BRIDGE = HOME / "mcp/unreal-local/bridge.py"
 STATE = HOME / "artifex-managed.json"
 # Keep track of previously managed MCP files after the rename.
@@ -90,8 +99,6 @@ def native_config(original):
         raise ValueError("Unexpected config change, stopped")
     return out
 
-DEFAULT_SKILL = "artifex"
-
 def skill_source(name):
     """Select an exact local package, never a path passed by the caller."""
     if (not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*",name) or len(name)>63
@@ -132,12 +139,12 @@ def skill_roots(name=DEFAULT_SKILL):
 def require_standalone(name=DEFAULT_SKILL):
     target=SKILL.with_name(name)
     managed=skill_roots(name)
-    if name==DEFAULT_SKILL:
+    for old_name in PREVIOUS_NAMES.get(name, ()):
         for d in [*managed, target]:
-            previous = d.with_name("worldcraft")
+            previous = d.with_name(old_name)
             if os.path.lexists(previous):
-                raise ValueError(f"Previous Worldcraft installation preserved at {previous}. "
-                                 "Migrate through CC Switch or back up and retire the old Skill first.")
+                raise ValueError(f"Previous Skill preserved at {previous}. "
+                                 f"Migrate to {name} through CC Switch or back up and retire the old Skill first.")
     for p in [*managed, target.parent, target]:
         try:
             p.lstat()
@@ -385,7 +392,7 @@ def update():
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action",choices=["list","install","check","launch","skill-only","update","mcp-only","audit"])
-    parser.add_argument("--skill",help="skill-only or audit: select one Skill by name (default artifex)")
+    parser.add_argument("--skill",help=f"skill-only or audit: select one Skill by name (default {DEFAULT_SKILL})")
     parser.add_argument("--ue",type=Path)
     parser.add_argument("--project",type=Path)
     parser.add_argument("--blender",type=Path,help="Install Blender MCP for this blender.exe if absent")
