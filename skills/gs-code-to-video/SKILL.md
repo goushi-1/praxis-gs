@@ -1,6 +1,6 @@
 ---
 name: gs-code-to-video
-description: "用代码制作、修改或验收视频与动态影像。适用于程序化动画、fframes、Remotion、Three.js 着色器成片、跨引擎合成、分镜计时、音画同步、渲染代码精简、成片回归和离线渲染故障。Use for frame-driven video production and render QA."
+description: "用代码制作、修改或验收视频与动态影像。适用于程序化动画、fframes、Remotion、Three.js 着色器成片、跨引擎合成、分镜计时、音乐卡点与运镜、音画同步、渲染代码精简、成片回归和离线渲染故障。Use for frame-driven video production and render QA."
 ---
 
 # gs-Code to Video
@@ -15,6 +15,7 @@ description: "用代码制作、修改或验收视频与动态影像。适用于
 | --- | --- | --- |
 | 真人、复杂自然运动、历史事件 | 可授权的实拍或档案，按需合成 | 来源、使用权、动作与尺度，区分实录与演绎 |
 | 文字、图表、矢量标志、批量变体 | [fframes 或 Remotion](references/motion.md) | 字形、基线、音画落点、修改一次所需的实际时间 |
+| 音乐驱动的运镜、爆发与局部显色 | [音乐卡点与运镜](references/beat-sync.md) | 声音参照、动作首帧、扩散峰值与背景运动分开核对 |
 | 宇宙、光学、粒子、空间视差 | [着色器和后期](references/shading.md) | 遮挡、轮廓、曝光、运动时的闪烁 |
 | 人物、布料、结构特写 | 足够精细的资产、实拍或混合镜头 | 动作受力、轮廓、接触、表面尺度与光照方向 |
 | 既有工程要提速 | 先分开计时场景计算、读写、合成和编码 | 相同输入、画质和硬件下比较，保留原版复核 |
