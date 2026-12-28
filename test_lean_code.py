@@ -1,4 +1,4 @@
-"""Independent input fixtures for the installed-format lean-code comparator."""
+"""Independent input fixtures for the installed-format gs-lean-code comparator."""
 
 import json
 from pathlib import Path
@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 
-TOOL = Path(__file__).resolve().parent / "skills/lean-code/scripts/compare_cases.py"
+TOOL = Path(__file__).resolve().parent / "skills/gs-lean-code/scripts/compare_cases.py"
 
 
 def case(value, limit=0):

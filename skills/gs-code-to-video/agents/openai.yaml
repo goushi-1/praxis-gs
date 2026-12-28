@@ -1,0 +1,4 @@
+interface:
+  display_name: "gs-Code to Video"
+  short_description: "为代码动画选择渲染方案，编排逐帧时间线，验证动态画质与音画同步"
+  default_prompt: "用 $gs-code-to-video 为这段动画选择制作方式，先验证关键帧与短样，再输出成片并核对音画。"

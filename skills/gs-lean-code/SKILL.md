@@ -1,9 +1,9 @@
 ---
-name: lean-code
+name: gs-lean-code
 description: "按需精简代码、消除重复、减少源码与配置 token，或验证重构是否保留指定行为。也适合明确要求轻量设计的新实现。Use for lean implementation and behavior-preserving simplification."
 ---
 
-# Lean Code
+# gs-Lean Code
 
 先找出哪些行为不能改变。现有仓库沿用调用方式和项目约定。只要求评估时给出证据和修改建议。普通修错、格式化、构建压缩或单纯提速不必启动整套重写流程。
 

@@ -1,9 +1,9 @@
 ---
-name: code-to-video
+name: gs-code-to-video
 description: "用代码制作、修改或验收视频与动态影像。适用于程序化动画、fframes、Remotion、Three.js 着色器成片、跨引擎合成、分镜计时、音画同步、渲染代码精简、成片回归和离线渲染故障。Use for frame-driven video production and render QA."
 ---
 
-# Code to Video
+# gs-Code to Video
 
 交付可重渲染的镜头，按最终观看条件判断效果。先确认用户需要的是影片、可改模板、技术验证还是现有项目修复。分析请求以定位和证据为终点。保留已授权的素材、可编辑控制和用户认可的节奏。
 
