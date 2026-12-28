@@ -9,7 +9,7 @@ Praxis GS 是一个可按需安装的 Agent 技能库。每个 Skill 面向一�
 | [Artifex](skills/artifex/SKILL.md) | `$artifex` | 跨媒介创作、工具选择、画面诊断、制作与交付检查 |
 | [Code to Video](skills/code-to-video/SKILL.md) | `$code-to-video` | 代码动画、分镜计时、音画同步、渲染与成片检查 |
 | [Lean Code](skills/lean-code/SKILL.md) | `$lean-code` | 轻量实现、精简重构、原版行为对照与验收 |
-| [Technique Study](skills/technique-study/SKILL.md) | `$technique-study` | 从公开案例追到实现分支，以反例验证可迁移的方法 |
+| [Technique Study](skills/technique-study/SKILL.md) | `$technique-study` | 拆解公开案例，区分实测与推断，用反例检验适用条件 |
 | [Scroll Story](skills/scroll-story/SKILL.md) | `$scroll-story` | 可逆滚动、跨镜定位、文案同步与媒体降级 |
 
 ## Lean Code

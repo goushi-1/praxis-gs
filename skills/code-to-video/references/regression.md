@@ -28,7 +28,7 @@
 
 用能揭露盲点的短例验证比较方法。把声音整体错开一帧，帧数和音频长度都不变，时间检查应该报警。换掉一个占画面极小的数字，均值可能近似不变，需要局部核对。扫描发现闪光、重帧、突变或静音时，先比对相邻帧和创作意图，避免把设计好的停顿误判为故障。
 
-连续镜头以核准的实际尾帧约束下一段。先核轮廓、光向，再按显示时间比较接点两侧的速度。等时间隔下，位置序列 `94、97、100 | 100、103` 重复了一帧，`94、97、100 | 103、111` 则在接点后速度突变。共享帧只输出一次，另核总时长与音画同步。刻意停顿或硬切除外。参见 [Cinematic Scroll 的接点规划](https://github.com/Motionsites-AI/cinematic-scroll/blob/31a0f83770e50f689eb3f6c6cd28430b2f31a47f/plugins/cinematic-scroll-websites/skills/cinematic-scroll-websites/references/media.md#L5-L18)。
+连续镜头以核准的实际尾帧约束下一段，核对轮廓、光向，再用位移除以呈现时间差比较接点两侧的速度。预期匀速、等间隔采样时，`94、97、100 | 100、103` 疑似停帧，`94、97、100 | 103、111` 在接点后加速。线性导出时仅去除同一时刻的重复采样，再核时长和音画同步。见 [Cinematic Scroll 的接点规划](https://github.com/Motionsites-AI/cinematic-scroll/blob/31a0f83770e50f689eb3f6c6cd28430b2f31a47f/plugins/cinematic-scroll-websites/skills/cinematic-scroll-websites/references/media.md#L5-L18)。
 
 ## 复核 Nanolize 结果时
 

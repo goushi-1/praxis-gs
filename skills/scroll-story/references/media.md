@@ -1,21 +1,21 @@
 # 视频定位与降级
 
-**分别验收顺播和定位。** 用带帧号的片源检查时钟推进与实际尾帧。另测首尾折返、相邻帧和乱序跳转。`seeked` 后在下一次绘制和停稳时分别读回编号，超时、错帧分开计。`canPlayType`、`playing` 或全局 `ready` 都不能证明屏幕上是目标帧。
+用编号片**分开验收顺播和定位**。顺播核对时钟推进与尾帧，定位测首尾折返、相邻帧和乱序跳转。`seeked` 后在下一次绘制与停稳时分别读回编号，分计超时和错帧。Canvas 读像素需同源或跨域授权。`canPlayType` 和 `playing` 都不能证明命中。
 
-- **顺播超时。** 先确认响应与片源有效。VP9/WebM 卡住时用 `ffmpeg -n -i in.webm -map 0:v:0 -an -c:v copy -tag:v vp09 -movflags +faststart out.mp4` 只换封装，检查封装对加载的影响。此命令只保留视频。启动超时或解码失败就清理旧元素，对每个备选源最多尝试一次。若浏览器拒绝自动播放，显示播放按钮。
-- **频繁跳转。** 一次只定位一帧，等待区只留最新目标。按媒体位置变化判断预取方向。位图晚到时核对请求版本，滚动已停也要重绘。失败按段记录。压缩帧和位图分别限额，单张 RGBA8 约占 `宽 × 高 × 4` 字节。
-- **关键帧稀疏的短片**可顺播采集。按 `requestVideoFrameCallback` 的 `mediaTime` 对齐帧号，用成功帧号集合查缺口。回调次数和稀疏数组长度都不能代表覆盖率。分段解码若先用 `arrayBuffer()` 读完整段，`faststart` 也不能让解码提前开始。
-- **必须精确停帧。** 用 `ffmpeg -n -i in.mp4 -an -vf "scale=640:360:flags=area,tile=3x2" -q:v 2 -start_number 0 s%02d.jpg` 从 16∶9 原片生成图集。按帧号 `i` 取第 `floor(i/6)` 页、第 `i % 6` 格，均从零开始。缺图时保留最后有效画面，关闭依赖新帧的标注。快速反向并故意让旧请求最后完成，确认它不能覆盖新目标。
+- **顺播超时**先查响应和片源。VP9/WebM 卡住时用 `ffmpeg -n -i in.webm -map 0:v:0 -an -c:v copy -tag:v vp09 -movflags +faststart out.mp4` 只换封装做对照，输出仅含视频。启动重试设上限，超时或解码失败先清理旧元素再换源。自动播放被拒则显示播放按钮。
+- **频繁跳转**时串行定位，等待区只留最新目标，按媒体位置变化方向预取。异步返回先核对请求序号，命中后即使滚动已停也要重绘。按段记录失败，压缩帧与位图分别限额。RGBA8 每张约 `宽 × 高 × 4` 字节。
+- **关键帧稀疏的短片**可顺播采集。用 `requestVideoFrameCallback` 的 `mediaTime` 对齐帧号，按成功帧号集合查缺口。回调次数和稀疏数组长度都不能代表覆盖率。整段 `arrayBuffer()` 读完才解码时，`faststart` 无法提前启动解码。
+- **精确停帧**可用图集。在新目录放入 16∶9 原片后运行 `ffmpeg -n -i in.mp4 -an -vf "scale=640:360:flags=area,tile=3x2" -q:v 2 -start_number 0 s%02d.jpg`。帧号 `k` 取第 `floor(k/6)` 页、第 `k % 6` 格，均从零计，末页空格不计。缺图时保留上次有效画面，隐藏依赖新帧的标注。快速反向时让旧请求最后完成，确认旧图不覆盖新图。
 
 ## 原片能播却停错帧
 
-先核对起始时间偏移，从独立关键帧开始按解码顺序送入，按呈现时间选帧。若要保留视频压缩，可为静音滚动另做定位片，扩大每个画面可被命中的时间区间。以下只适用于零起点、30 fps、90 帧的输入。
+先核对时间原点。自行解码时从独立关键帧按解码顺序送入，按呈现时间选帧。静音滚动仍需视频压缩时，可扩展每帧的命中区间。以下用 FFmpeg 7.1，输入从零开始、恒定 30 fps、宽高均为偶数。
 
 ```sh
-ffmpeg -n -i in.mp4 -map 0:v:0 -an -vf "setpts=4*PTS,fps=30,tpad=start=4:start_mode=clone:stop=8:stop_mode=clone,trim=end_frame=368" -c:v libx264 -threads 4 -pix_fmt yuv420p -preset veryfast -crf 17 -g 30 -sc_threshold 0 -bf 0 -movflags +faststart proxy.mp4
+ffmpeg -n -i in.mp4 -map 0:v:0 -an -vf "fps=120,tpad=start=4:start_mode=clone:stop=4:stop_mode=clone,setpts=4*PTS" -r 30 -c:v libx264 -threads 4 -pix_fmt yuv420p -preset veryfast -crf 17 -g 30 -sc_threshold 0 -bf 0 -movflags +faststart proxy.mp4
 ```
 
-核对每个编号连续占四帧，首尾各另留四帧，源有 `F` 帧时总数 `4F+8`。先静音预播到时钟推进且画面可读，暂停并等两次绘制回调后将原帧 `i` 定位到 `(4 + 4*i + 0.5) / 30` 秒。时长和文件大小会增加。不要用作正常顺播或对所有浏览器统一加减帧。
+原片实际解码 `F` 帧，核对每个编号连续四帧、首尾各另留四帧，共 `4F+8` 帧。实测时将定位片静音预播至少 0.12 秒，确认画面可读，暂停并等两次 `requestAnimationFrame`，再将原片零基帧 `k` 定位到 `(4 + 4*k + 0.5) / 30` 秒。时长和体积增加，仅用于定位，换片源或浏览器需复测。
 
 **实测边界。** 2026-12-28，Windows Playwright 1.62.1、WebKit 26.5，本机 HTTP。VP9/WebM 在 HTTP 200、206 及索引前置的对照中，3 秒内均未触发 `loadeddata`。同一视频流封装为 MP4 后能播完，乱序定位仍有错帧。另测含 360 个不同帧号的 H.264 定位片，四帧版在 720p 和 1080p 各命中 460/460，双帧版在 1080p 出现初读正确、随后错帧。结果不代表 Safari 或其他片源。
 
