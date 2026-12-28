@@ -17,24 +17,10 @@
 - 高度场适合每个水平位置只有一个水面高度的区段。几何负责波峰剪影，随高度计算的坡度负责光照，细波只补可分辨的高频。调整网格间距时同时更新导数分母和求解步长。岸边按设定选择反弹、耗散或外流。
 - 漂浮体可从多个接触点采样高度差得到倾斜趋势，再根据相对速度和浸入变化回传扰动。近景弯月面限制在接触线附近，离水后撤去。水面翻卷或断裂时可补局部薄膜和水滴，见[交互模拟与反馈](simulation.md)。
 - 将泡沫的生成、输运、消散分开。用破浪、碰撞或卷气历史限定生成范围，再在该范围内用噪声分割形状。检查静止物体是否无故持续出泡，水滴回落后是否在正确位置引起响应。
-
-## 水滴折射自己或焦散与波峰脱节
-
-- 把每次绘制要读、要写的图列出来。原机位先绘制不含水面的场景，镜像机位用水面裁剪。水面合成后，空中水滴从还没有画入自身的背景取样，写入另一目标。无飞沫时可跳过复制和叠加。用一颗水滴横穿岸线，检查是否出现自我折射、上一帧残影或错误遮挡。可查[镜像裁剪](https://github.com/dxu/wobble-fx/blob/f9404df33969db2523357747f20a4aa9a2c0207e/realistic-water/docs/pond.mjs#L78-L92)和[飞沫条件分支](https://github.com/dxu/wobble-fx/blob/f9404df33969db2523357747f20a4aa9a2c0207e/realistic-water/docs/pond.mjs#L149-L169)。
-- 要表现冲击引起的聚光，可把静水底纹与扰动增益分开。静水增益取 1。为受光网格单元收集邻近波面的折射贡献，沿一轴保留各落点行的部分和，再沿另一轴汇集。中间结果需保留落点方向，直接做两次均值模糊会抹掉聚光。核对网格间隔、水深与光线偏移能否被邻域覆盖。固定相机施加一次冲击，再冻结波面移动相机，亮环应跟随水下位置。浅处检查是否过强。参见[两阶段聚光](https://github.com/dxu/wobble-fx/blob/f9404df33969db2523357747f20a4aa9a2c0207e/realistic-water/docs/wave-light.mjs#L3-L10)和[水深调制](https://github.com/dxu/wobble-fx/blob/f9404df33969db2523357747f20a4aa9a2c0207e/realistic-water/docs/pond.mjs#L330-L350)。
-
-## 区分模拟、开关和预设
-
-- 折射边界出现异常色带时，同时记录原位置与偏移位置的坐标、深度和场景颜色。命中前景就一起回退，重算水内路程。若原位置也无效，走无底或环境分支。用[前景判断与深度回退](https://github.com/wave-harmonic/crest/blob/03cad6837584918bfcc9c8cb54b8888b987178cc/crest/Assets/Crest/Crest/Shaders/OceanEmission.hlsl#L212-L251)和[场景空间检查](https://github.com/dxu/wobble-fx/blob/f9404df33969db2523357747f20a4aa9a2c0207e/realistic-water/docs/pond.mjs#L330-L336)对照，深度约定不同，容差不能照搬。
-- 效果拆解保留三个量，分别是用户选择、当前依赖是否满足、实际混合权重。在[写实水面](https://github.com/dxu/wobble-fx/blob/f9404df33969db2523357747f20a4aa9a2c0207e/realistic-water/docs/breakdown.mjs#L99-L110)关闭透明时，让依赖透射的子项暂停生效并记住原值。恢复后检查原先关闭的子项仍关闭。暂停讲解时另查底层模拟是否在推进。
-- 切预设时从默认表叠加新预设明确给出的值，保留显式的零。连续参数从实际显示值过渡，中途改选也从当前值起步。枚举和开关约定切换时点。比较稳态读数，检查减弱动态时的直达结果。可对照[过渡计算](https://github.com/dxu/wobble-fx/blob/f9404df33969db2523357747f20a4aa9a2c0207e/stylized-water/docs/tuning.mjs#L68-L92)。
-
-**首次切换卡顿**　用同一组参数分别量首次切入和再次切入的耗时。若瓶颈是首次编译，可在空闲时用[小尺寸离屏绘制](https://github.com/dxu/wobble-fx/blob/f9404df33969db2523357747f20a4aa9a2c0207e/stylized-water/docs/scene.mjs#L53-L60)触发高频变体，保持材质开关、目标格式和采样配置与实际路径一致。恢复渲染目标和视口，不推进模拟。核对首屏成本、首次切换的最慢帧和峰值内存，收益不足就撤去预热。
-
-**局部对照**　在 Wobble FX 的[风格化水面](https://dxu.github.io/wobble-fx/stylized-water/)选 [Ice 预设](https://github.com/dxu/wobble-fx/blob/f9404df33969db2523357747f20a4aa9a2c0207e/stylized-water/docs/looks.mjs#L140-L149)，保持流速和涌浪为零，避开移动物体与控件，在同一水域把波纹强度依次设为 0、1、0，每次等扰动平息后再点击同一点。2026-12-27 的 Windows 桌面实测仅中间一次出现新的局部飞溅。说明该例中背景流动与点击扰动可以分开控制。对照[扰动入口](https://github.com/dxu/wobble-fx/blob/f9404df33969db2523357747f20a4aa9a2c0207e/stylized-water/docs/pond.mjs#L110-L123)与[波动和漂移的时间处理](https://github.com/dxu/wobble-fx/blob/f9404df33969db2523357747f20a4aa9a2c0207e/stylized-water/docs/pond.mjs#L155-L160)。物体仍在运动，只判新事件。
+- 折射命中前景时，把采样坐标、深度和颜色作为一组回退，再重算水内路程。只还原颜色会让旧深度继续影响衰减。对照 [Crest 的深度判断](https://github.com/wave-harmonic/crest/blob/03cad6837584918bfcc9c8cb54b8888b987178cc/crest/Assets/Crest/Crest/Shaders/OceanEmission.hlsl#L212-L251)与 [Wobble FX 的空间判断](https://github.com/dxu/wobble-fx/blob/f9404df33969db2523357747f20a4aa9a2c0207e/realistic-water/docs/pond.mjs#L330-L336)。
+- 水滴折射取样于已合成水面、尚未绘制飞沫的背景，写入另一目标。[没有飞沫时跳过复制](https://github.com/dxu/wobble-fx/blob/f9404df33969db2523357747f20a4aa9a2c0207e/realistic-water/docs/pond.mjs#L149-L169)。
+- 波面驱动的焦散可分两遍累积折射能量。第一遍沿一轴按落点行保留部分和，第二遍沿另一轴汇总。保留落点方向，普通均值模糊会抹去聚光。见 [两阶段实现](https://github.com/dxu/wobble-fx/blob/f9404df33969db2523357747f20a4aa9a2c0207e/realistic-water/docs/wave-light.mjs#L3-L10)。
 
 ## 可复查案例
-
-Wobble FX 当前对照版本的[代码许可](https://github.com/dxu/wobble-fx/blob/f9404df33969db2523357747f20a4aa9a2c0207e/LICENSE#L1-L9)与[写实实验来源](https://github.com/dxu/wobble-fx/blob/f9404df33969db2523357747f20a4aa9a2c0207e/realistic-water/README.md#L59-L67)、[风格实验来源](https://github.com/dxu/wobble-fx/blob/f9404df33969db2523357747f20a4aa9a2c0207e/stylized-water/README.md#L92-L100)分开列出。迁移到布料或植被时，也可依次检查持续驱动、局部冲击与最终可见强度。
 
 [Water Shader Lab 的水面合成](https://github.com/dxu/water-shader-lab/blob/cb4263e74511285fab2305c0a841e790d9e85ac6/docs/pond.mjs)与[效果拆解](https://github.com/dxu/water-shader-lab/blob/cb4263e74511285fab2305c0a841e790d9e85ac6/docs/breakdown.mjs)可用于对照分层思路。示例中的光纹、混合权重和交互范围经过场景调节。复用代码和素材前分别核清许可。

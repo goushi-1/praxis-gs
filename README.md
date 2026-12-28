@@ -9,24 +9,8 @@ Praxis GS 是一个可按需安装的 Agent 技能库。每个 Skill 面向一�
 | [Artifex](skills/artifex/SKILL.md) | `$artifex` | 跨媒介创作、工具选择、画面诊断、制作与交付检查 |
 | [Code to Video](skills/code-to-video/SKILL.md) | `$code-to-video` | 代码动画、分镜计时、音画同步、渲染与成片检查 |
 | [Lean Code](skills/lean-code/SKILL.md) | `$lean-code` | 轻量实现、精简重构、原版行为对照与验收 |
-| [Technique Study](skills/technique-study/SKILL.md) | `$technique-study` | 网站与源码研究、实现对照、证据复核和方法提炼 |
-| [Scroll Story](skills/scroll-story/SKILL.md) | `$scroll-story` | 网页滚动叙事、镜头接点、可逆定位和解码回退 |
-
-## Technique Study
-
-从一项具体操作追到代码分支，区分现场行为、作者说明与推断。适合研究已有案例，提炼带验证条件的技术方法。
-
-- `$technique-study 对照两个水面案例，查岸边遮挡错误怎样回退，只输出机制、适用条件和反例。`
-
-[技能入口](skills/technique-study/SKILL.md) · [证据与复核](skills/technique-study/references/evidence.md)
-
-## Scroll Story
-
-把页面滚动位置映射到镜头、文案与可操作状态。可选的 Python 标准库工具能离线检查停顿、接缝和回滚。加 `--neighbors` 可查相邻帧和混合权重，工具不读取视频。
-
-- `$scroll-story 规划两段连续的拆装演示，在接点停留供阅读，检查回滚和窄屏下的操作入口。`
-
-[技能入口](skills/scroll-story/SKILL.md) · [媒体选型](skills/scroll-story/references/media.md) · [进度计算器](skills/scroll-story/scripts/scroll_map.py) · [跨浏览器解码验收](skills/scroll-story/references/decoding.md)
+| [Technique Study](skills/technique-study/SKILL.md) | `$technique-study` | 从公开案例追到实现分支，以反例验证可迁移的方法 |
+| [Scroll Story](skills/scroll-story/SKILL.md) | `$scroll-story` | 可逆滚动、跨镜定位、文案同步与媒体降级 |
 
 ## Lean Code
 
