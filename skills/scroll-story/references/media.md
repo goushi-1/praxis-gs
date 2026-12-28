@@ -5,7 +5,7 @@
 - **顺播超时**先查响应和片源。VP9/WebM 卡住时用 `ffmpeg -n -i in.webm -map 0:v:0 -an -c:v copy -tag:v vp09 -movflags +faststart out.mp4` 只换封装做对照，输出仅含视频。启动重试设上限，超时或解码失败先清理旧元素再换源。自动播放被拒则显示播放按钮。
 - **频繁跳转**时串行定位，等待区只留最新目标，按媒体位置变化方向预取。异步返回先核对请求序号，命中后即使滚动已停也要重绘。按段记录失败，压缩帧与位图分别限额。RGBA8 每张约 `宽 × 高 × 4` 字节。
 - **关键帧稀疏的短片**可顺播采集。用 `requestVideoFrameCallback` 的 `mediaTime` 对齐帧号，按成功帧号集合查缺口。回调次数和稀疏数组长度都不能代表覆盖率。整段 `arrayBuffer()` 读完才解码时，`faststart` 无法提前启动解码。
-- **精确停帧**可用图集。在新目录放入 16∶9 原片后运行 `ffmpeg -n -i in.mp4 -an -vf "scale=640:360:flags=area,tile=3x2" -q:v 2 -start_number 0 s%02d.jpg`。帧号 `k` 取第 `floor(k/6)` 页、第 `k % 6` 格，均从零计，末页空格不计。缺图时保留上次有效画面，隐藏依赖新帧的标注。快速反向时让旧请求最后完成，确认旧图不覆盖新图。
+- **精确停帧**可用图集。在新目录放入 16∶9 原片后运行 `ffmpeg -n -i in.mp4 -an -vf "scale=640:360:flags=area,tile=3x2" -q:v 2 -start_number 0 -fps_mode passthrough s%02d.jpg`。`passthrough` 防止变帧率时整页重复。实际解码 `F` 帧应有 `ceil(F/6)` 页。按呈现顺序逐格核对，帧 `k` 对应第 `floor(k/6)` 页、第 `k % 6` 格，均从零计，末页空格不计。缺图时保留上次有效画面，隐藏依赖新帧的标注。快速反向时让旧请求最后完成，确认旧图不覆盖新图。
 
 ## 原片能播却停错帧
 
