@@ -6,11 +6,13 @@ import re
 from statistics import median
 import subprocess
 from time import perf_counter
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
 NPM = "https://registry.npmjs.org/agent-desktop/latest"
 RELEASE = "https://api.github.com/repos/vercel-labs/agent-desktop/releases/latest"
+RELEASES_PAGE = "https://github.com/vercel-labs/agent-desktop/releases/"
 QUERIES = ("status", "permissions", "list-displays")
 BATCH = json.dumps([{"command": cmd, "args": {}} for cmd in QUERIES], separators=(",", ":"))
 
@@ -31,17 +33,36 @@ def fetch(url):
         return json.loads(response.read(2_000_000))
 
 
+def github_release():
+    try:
+        release = fetch(RELEASE)
+    except HTTPError as exc:
+        limited = exc.code == 429 or (exc.code == 403 and
+            (exc.headers.get("X-RateLimit-Remaining") == "0" or "rate limit" in str(exc.reason).lower()))
+        if not limited:
+            raise
+        exc.close()
+        request = Request(RELEASES_PAGE + "latest", method="HEAD", headers={"User-Agent": "Praxis-GS-Desktop"})
+        with urlopen(request, timeout=10) as response:
+            match = re.fullmatch(re.escape(RELEASES_PAGE + "tag/v") + r"([0-9]+\.[0-9]+\.[0-9]+)", response.geturl())
+            require(response.status == 200 and match, "unconfirmed GitHub release redirect")
+            return match.group(1), "releases/latest"
+    require(release["draft"] is False and release["prerelease"] is False, "unexpected release")
+    return release["tag_name"].removeprefix("v"), "api"
+
+
 def release_check(version):
-    pkg, release = fetch(NPM), fetch(RELEASE)
-    require(pkg["name"] == "agent-desktop" and release["draft"] is False
-            and release["prerelease"] is False, "unexpected package or release")
-    npm, tag = pkg["version"], release["tag_name"].removeprefix("v")
+    pkg = fetch(NPM)
+    require(pkg["name"] == "agent-desktop", "unexpected package")
+    npm = pkg["version"]
+    tag, source = github_release()
+    result = {"npm": npm, "github": tag, "github_source": source}
     candidate = stable(npm)
     if candidate != stable(tag):
-        return {"npm": npm, "github": tag, "update": "sources_disagree"}
+        return {**result, "update": "sources_disagree"}
     current = stable(version)
     update = "available" if current < candidate else "ahead" if current > candidate else "current"
-    return {"npm": npm, "github": tag, "update": update}
+    return {**result, "update": update}
 
 
 def run(exe, command, *args):

@@ -11,6 +11,7 @@ description: "在 Windows 上维护 Vercel agent-desktop，核对程序与技能
 
 - 用 `Get-Command agent-desktop -All` 确认当前入口。核对启动脚本指向的可执行文件。用 `agent-desktop version` 的 `data.version` 识别程序版本，外层 `version` 表示输出协议。若有多个副本，先明确客户端实际调用哪一个。
 - 运行 `agent-desktop status`。记录返回的错误码和阶段。遇到 `PERM_DENIED`，区分状态文件所有者、目标程序权限和非交互会话。仅当错误指向状态目录时，检查 `AGENT_DESKTOP_HOME` 或默认的 `~/.agent-desktop`。若提示所有者不匹配，在子进程内将该变量指向当前用户拥有的全新绝对路径，保持其他条件不变再查。保留旧目录的权限和内容。新路径不会继承旧会话和引用。切换到它后重新观察。
+- 状态能读，操作仍可能被交互锁拒绝。遇到 `lease_directory_untrusted` 或 `lease_integrity_denied` 时，核对本机返回的路径、进程权限和 `ProgramData` 下当前用户专属的锁目录。状态目录和锁目录分开管理。确认无占用、范围明确且获准后才处理旧目录，保留可恢复副本，让程序用日常账户重建。不要绕过锁或放宽访问权限。用独立测试窗口核对一次实际效果和前台焦点。
 - 运行 `agent-desktop skills get desktop` 和 `agent-desktop skills get platform` 查看程序自带的说明。核对外部 Skill 的本地修改、管理来源和文件清单。比如 1.3.1 的两个技能还有 references 子目录，1.4.1 把说明收进了各自的入口。升级前要评估遗留文件与自定义链接，别覆盖用户的修改。
 - 查更新时分别确认 npm 的 latest 标签和 GitHub 正式发布。来源不一致或查询失败时单列待核项。若获准升级，记录原版本和安装渠道，空闲时按原渠道固定目标版本，验证实际入口、状态与一项代表性任务。由原管理工具单独更新外部技能。回退时恢复上一版程序和匹配的说明。仅检查时不安装、不改客户端配置。
 
@@ -33,6 +34,6 @@ python -B scripts/check_desktop.py --exe $exe --online
 python -B scripts/check_desktop.py --exe $exe --bench 12
 ```
 
-默认检查版本和状态。`--online` 只查询两个公开发布端点，不上传本机结果。`--bench` 预热后交替执行同一组只读查询，对照逐条与批量的每一项数据。它不操作应用，也不衡量真实任务耗时。退出码 0 表示所选检查完成，是否有新版看 `update`。退出码 2 表示存在失败或无法验证的项目。
+默认检查版本和状态。`--online` 只查询 npm 与 GitHub 的公开发布信息，不上传本机结果。GitHub API 限流时再核对官方发布页的稳定标签，实际来源见 `github_source`。`--bench` 预热后交替执行同一组只读查询，对照逐条与批量的每一项数据。它不操作应用，也不衡量真实任务耗时。退出码 0 表示所选检查完成，是否有新版看 `update`。退出码 2 表示存在失败或无法验证的项目。
 
 上游资料见 [安装说明](https://github.com/vercel-labs/agent-desktop/blob/v1.4.1/apps/docs/content/docs/installation.mdx)、[Windows 指南](https://github.com/vercel-labs/agent-desktop/blob/v1.4.1/skills/agent-desktop-windows/SKILL.md) 和 [批处理语义](https://github.com/vercel-labs/agent-desktop/blob/v1.4.1/apps/docs/content/docs/guides/batch.mdx)。操作参数以当前程序的帮助和内置指南为准。

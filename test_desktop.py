@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 
 SCRIPT = Path(__file__).parent / "skills/gs-desktop/scripts/check_desktop.py"
@@ -13,6 +14,27 @@ SPEC.loader.exec_module(check)
 
 
 class DesktopChecks(unittest.TestCase):
+    def test_rate_limit_fallback_requires_official_stable_tag(self):
+        limited = HTTPError(check.RELEASE, 403, "Forbidden", {"X-RateLimit-Remaining": "0"}, None)
+        with patch.object(check, "fetch", side_effect=limited), patch.object(check, "urlopen") as reader:
+            page = reader.return_value.__enter__.return_value
+            page.status = 200
+            page.geturl.return_value = check.RELEASES_PAGE + "tag/v1.4.1"
+            self.assertEqual(check.github_release(), ("1.4.1", "releases/latest"))
+            self.assertEqual(reader.call_args.args[0].get_method(), "HEAD")
+            for url in ("https://example.org/releases/tag/v1.4.1", check.RELEASES_PAGE + "latest",
+                        check.RELEASES_PAGE + "tag/v1.4.1-rc1"):
+                page.geturl.return_value = url
+                with self.assertRaises(ValueError):
+                    check.github_release()
+
+    def test_regular_denial_is_not_a_rate_limit(self):
+        denied = HTTPError(check.RELEASE, 403, "Forbidden", {}, None)
+        with patch.object(check, "fetch", side_effect=denied), patch.object(check, "urlopen") as reader:
+            with self.assertRaises(HTTPError):
+                check.github_release()
+            reader.assert_not_called()
+
     def test_release_channels(self):
         pkg = {"name": "agent-desktop", "version": "1.10.0"}
         official = {"tag_name": "v1.10.0", "draft": False, "prerelease": False}
