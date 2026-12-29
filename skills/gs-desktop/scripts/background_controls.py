@@ -40,6 +40,11 @@ def plan(exe, window, app, actions, independent):
     require(all(cmd in CONTROLS and isinstance(name, str) and name.strip() for cmd, name in actions),
             "invalid action or name")
     snap = run(exe, "snapshot", "--window-id", window, "-i", "--compact")
+    return resolve_targets(snap, window, app, actions)
+
+
+def resolve_targets(snap, window, app, actions):
+    """Validate the whole observation before preparing any action."""
     require(snap["complete"] is True and snap["window"]["id"] == window and snap["app"] == app,
             "incomplete snapshot or wrong window/app")
     sid = snap["snapshot_id"]

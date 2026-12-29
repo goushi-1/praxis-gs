@@ -24,6 +24,8 @@ Praxis GS 是一个可按需安装的 Agent 技能库。每个 Skill 面向一�
 
 独立的按钮和复选框可共用一次窗口快照，交由原生程序在后台按序执行。命令行和 Python 接口默认只预检，实际执行需 `--apply` 或 `apply=True`。已有 Python 工作流可导入一次 `perform`，每组重新观察窗口，减少启动开销。需要中途判断时逐步操作。
 
+Windows x64 上的单窗口应用可选用[原生库接口](skills/gs-desktop/scripts/native_controls.py)，在已有 Python 流程中减少单步调用开销。它仅支持已核验的官方 1.4.1 DLL，需另行提供。多窗口、会话追踪和需要超时隔离的任务仍使用原生 EXE。
+
 [技能入口与用法](skills/gs-desktop/SKILL.md) · [版本与耗时检查](skills/gs-desktop/scripts/check_desktop.py) · [后台控件操作](skills/gs-desktop/scripts/background_controls.py)
 
 ## gs-Lean Code

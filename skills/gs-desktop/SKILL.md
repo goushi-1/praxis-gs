@@ -66,6 +66,26 @@ def preview_options(exe, window_id):
 
 返回值与命令行 JSON 一致。只传布尔值和本轮确定的动作列表。出现错误就停止后续步骤，保留报告。遇到 `verify_effect` 先查应用结果，确认后再发下一组。不要跨调用缓存引用或直接重试。
 
+### 可选的 Windows x64 原生库
+
+已在 Python 中连续处理独立的单步请求时，可评估 [native_controls.py](scripts/native_controls.py)。它让同一个 Python 进程复用官方原生库和适配器，省去每次启动两个 CLI 进程的开销。每步仍重新观察、精确匹配，使用原生后台策略与交互锁。安装该技能不会下载或加载 DLL。
+
+只在已确认的单窗口应用中使用。原生库按应用名观察，不能直接按窗口 ID 取快照。脚本收到快照后再验证实际窗口 ID 与应用名。如果存在多个实例、无法接受观察到同名窗口、需要会话或追踪、需要硬超时或进程隔离，继续用原有 EXE 方式。进程内调用没有 Python 子进程的超时隔离。关闭当前适配器后才能切换工作环境。
+
+1. Python 3.11+ x64，使用来自 [上游 1.4.1 正式发布](https://github.com/vercel-labs/agent-desktop/releases/tag/v1.4.1) 的 `agent-desktop-ffi-v1.4.1-x86_64-pc-windows-msvc.zip`。压缩包 SHA-256 为 `50482de964c1dc1365d19ab3123a7ad04d008eb3b450042409cd0e94470e746b`。在用户管理的可信目录解压，使用其中 `lib/agent_desktop_ffi.dll` 的绝对路径。脚本在加载前核对 DLL 哈希，随后校验 ABI 7 和动作结构大小。其他版本需重新审查和实测。
+2. 从已核对的技能 `scripts` 目录导入模块。下面示例只预检，`dll_path`、`window_id` 和 `app_name` 由调用者提供。传入实际应用 EXE 名和已确认的窗口 ID。每次只提交一个动作，只有已获授权的操作才传 `apply=True`。
+
+```python
+from native_controls import NativeControls
+
+with NativeControls(dll_path) as desktop:
+    result = desktop.single(window_id, app_name, "check", "Show preview")
+    if "error" in result:
+        raise RuntimeError(result)
+```
+
+3. 在同一线程和同一 `with` 块中顺序调用，逐次核对返回值与应用结果。返回含义和 `perform` 相同。点击返回 `verify_effect` 时必须独立确认。失败时不会切换到 EXE 自动重试。不要把适配器放进宿主应用的主线程。接口定义见 [上游头文件](https://github.com/vercel-labs/agent-desktop/blob/v1.4.1/crates/ffi/include/agent_desktop.h)。
+
 ### 单次操作的实机复测
 
 在 Windows 上，后台脚本通过管道读取原生 EXE 的 JSON，启动时使用 [DETACHED_PROCESS](https://docs.python.org/3/library/subprocess.html#subprocess.DETACHED_PROCESS) 减少控制台开销。调用仍同步等待结果，保留原生交互锁和前台保护。启动失败、超时或结果无法解析时，先核对应用，不切换启动方式重发。
