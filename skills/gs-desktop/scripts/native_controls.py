@@ -1,4 +1,4 @@
-"""Single background actions via the official agent-desktop 1.4.1 Windows x64 FFI."""
+"""Background actions via agent-desktop 1.4.1 Windows x64 with optional window selection."""
 import ctypes as C
 from functools import cache
 import hashlib
@@ -32,13 +32,13 @@ def _verified(path, digest, suffix):
     require(path.suffix.lower() == suffix, f"expected a {suffix} file")
     with path.open("rb") as stream:
         require(hashlib.file_digest(stream, "sha256").hexdigest() == digest,
-                f"expected the official Windows x64 1.4.1 {suffix}")
+                f"SHA-256 mismatch for the selected Windows x64 1.4.1 {suffix}")
     return path
 
 
-def _load(path):
+def _load(path, digest=DLL_SHA256):
     require(sys.platform == "win32" and C.sizeof(C.c_void_p) == 8, "requires Windows x64")
-    path = _verified(path, DLL_SHA256, ".dll")
+    path = _verified(path, digest, ".dll")
     return C.CDLL(str(path), winmode=0x800)  # Resolve dependencies in System32.
 
 
@@ -58,6 +58,7 @@ def _check_owner(window, expected_pid):
     owner = C.c_uint32()
     require(_owner_query()(hwnd, C.byref(owner)) and owner.value == expected_pid,
             "window closed or process mismatch")
+    return hwnd
 
 
 def _bind(lib, name, restype, *args):
@@ -78,19 +79,31 @@ class NativeControls:
     def __init__(self, dll, *, window_exe=None):
         self.path = dll
         self._window_exe = window_exe
+        self._window_digest = None
         self.handle = None
+
+    @classmethod
+    def from_window_build(cls, dll, *, sha256):
+        """Opt in to a trusted build of window_snapshot.patch. Pin its digest independently."""
+        require(isinstance(sha256, str) and re.fullmatch(r"[0-9a-fA-F]{64}", sha256)
+                and sha256.lower() != DLL_SHA256, "expected a pinned window build SHA-256")
+        instance = cls(dll)
+        instance._window_digest = sha256.lower()
+        return instance
 
     def __enter__(self):
         _check_scope()
         require(not self.handle, "already open")
         self._home = os.getenv("AGENT_DESKTOP_HOME")
-        lib = _load(self.path)
+        lib = _load(self.path, self._window_digest or DLL_SHA256)
         p, s, i = C.c_void_p, C.c_char_p, C.c_int32
         out = C.POINTER(p)
         require(_bind(lib, "init", i, C.c_uint32)(7) == 0 and
                 _bind(lib, "action_size", C.c_size_t)() == C.sizeof(_Action), "incompatible native ABI")
         self._free = _bind(lib, "free_string", None, p)
         self._observe = _bind(lib, "snapshot", i, p, s, i, C.c_uint8, C.c_bool, C.c_bool, out)
+        if self._window_digest:
+            self._observe_window = _bind(lib, "gs_snapshot_window_v1", i, p, C.c_uint32, out)
         self._act = _bind(lib, "execute_by_ref", i, p, s, C.POINTER(_Action), i, out)
         self._destroy = _bind(lib, "adapter_destroy", None, p)
         self.owner = threading.current_thread()
@@ -120,7 +133,7 @@ class NativeControls:
                 self._free(result)
 
     def single(self, window, app, command, name, *, apply=False, expected_pid=None):
-        """Supply window_exe at construction and expected_pid per call for explicit window selection."""
+        """Both explicit window modes require the intended process ID on every call."""
         report = {"apply": apply is True, "results": []}
         dispatch = False
         try:
@@ -132,16 +145,19 @@ class NativeControls:
             require(re.fullmatch(r"w-[1-9][0-9]*", window)
                     and re.fullmatch(r"[^/\\\x00]+\.exe", app, re.IGNORECASE), "expected window ID and EXE name")
             actions = [(command, name)]
-            if self._window_exe is None:
-                require(expected_pid is None, "provide window_exe for process-bound requests")
+            if self._window_exe is None and self._window_digest is None:
+                require(expected_pid is None, "use window_exe or from_window_build for explicit windows")
                 snap = self._read("snapshot", self._observe, app.encode("utf-8"), 0, 10, True, True)
                 jobs, results = resolve_targets(snap, window, app, actions)
             else:
-                # ABI 7 cannot produce qualified refs by HWND. Use a scoped CLI observation
-                # in the same RefStore, then retain the normal headless execute_by_ref path.
-                exe = _verified(self._window_exe, EXE_SHA256, ".exe")
-                _check_owner(window, expected_pid)
-                jobs, results = plan(exe, window, app, actions, independent=False)
+                hwnd = _check_owner(window, expected_pid)
+                if self._window_digest:
+                    snap = self._read("snapshot", self._observe_window, hwnd)
+                    jobs, results = resolve_targets(snap, window, app, actions)
+                else:
+                    # The upstream DLL needs one scoped CLI observation to obtain qualified refs.
+                    exe = _verified(self._window_exe, EXE_SHA256, ".exe")
+                    jobs, results = plan(exe, window, app, actions, independent=False)
                 _check_owner(window, expected_pid)
             report["results"] = results
             if apply and jobs:

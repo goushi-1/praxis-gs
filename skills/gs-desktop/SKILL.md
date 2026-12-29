@@ -68,15 +68,17 @@ def preview_options(exe, window_id):
 
 ### 可选的 Windows x64 原生库
 
-在 Python 中连续处理独立的单步请求时，可用 [native_controls.py](scripts/native_controls.py) 复用官方原生库和适配器。每步都重新观察、精确匹配，使用原生后台策略与交互锁。安装技能不会下载或加载 DLL。
+在 Python 中连续处理独立的单步请求时，可用 [native_controls.py](scripts/native_controls.py) 复用原生库和适配器。每步都重新观察、精确匹配，使用原生后台策略与交互锁。安装技能不会下载或加载 DLL。
 
 - 已确认只有一个窗口时，用 `NativeControls(dll_path)`。观察和动作都在进程内完成。原生库按应用名观察，脚本核对返回的窗口 ID 与应用名。
-- 多个窗口或实例时，用 `NativeControls(dll_path, window_exe=exe_path)`。上游 ABI 7 的 `ad_snapshot` 无法指定窗口，按窗口读取的原始控件树也不生成可操作引用。这里直接通过 EXE 执行一次 `snapshot --window-id`，由 DLL 用该次快照的完整引用执行 `ad_execute_by_ref`，省去动作进程。不会先按应用名试探或切换焦点。
+- 多个窗口或实例使用官方发布版时，用 `NativeControls(dll_path, window_exe=exe_path)`。上游 ABI 7 的 `ad_snapshot` 无法指定窗口，按窗口读取的原始控件树也不生成可操作引用。这里直接通过 EXE 执行一次 `snapshot --window-id`，由 DLL 用该次快照的完整引用执行 `ad_execute_by_ref`，省去动作进程。不会先按应用名试探或切换焦点。
+- 已有可信的[窗口扩展构建](references/window-build.md)时，可用 `NativeControls.from_window_build(dll_path, sha256=pinned_sha256)`。它直接在进程内按窗口 ID 观察并执行。对 7-Zip 的标准对话框，在一次遍历内批量读取控件属性，跨调用仍取新快照。只接受显式提供的独立可信摘要，不自动选择新库或回退到其他模式。官方 DLL 不含此扩展。
 - 需要会话、追踪、硬超时或进程隔离时，继续使用原有 EXE 方式。原生调用没有子进程超时隔离。使用原生接口期间保持工作环境和 `AGENT_DESKTOP_HOME` 不变。
 
 1. Python 3.11+ x64，使用来自 [上游 1.4.1 正式发布](https://github.com/vercel-labs/agent-desktop/releases/tag/v1.4.1) 的 `agent-desktop-ffi-v1.4.1-x86_64-pc-windows-msvc.zip`。压缩包 SHA-256 为 `50482de964c1dc1365d19ab3123a7ad04d008eb3b450042409cd0e94470e746b`。在用户管理的可信目录解压，使用其中 `lib/agent_desktop_ffi.dll` 的绝对路径。脚本在加载前核对 DLL 哈希，随后校验 ABI 7 和动作结构大小。其他版本需重新审查和实测。
-2. 多窗口还需可信目录中的 1.4.1 Windows x64 原生 EXE 绝对路径。每次启动前校验其 SHA-256 为 `48a53a92809ea506985ae67d3961327474670964899307e0657ca65ae811192c`。先用 `list-windows --app` 列出候选，结合目标进程和文档上下文确认窗口。每步提供窗口 ID、应用 EXE 名和整数进程号 `expected_pid`。脚本在观察前后检查窗口归属。同进程窗口仍按各自窗口 ID 区分。窗口重建、文档切换后重新确认目标，单凭 PID 不能辨别文档。
-3. 从技能的 `scripts` 目录导入。下例由调用者提供两个已核实的目标和程序路径，默认只预检。每次只提交一个动作，只有已获授权的操作才传 `apply=True`。
+2. 官方 DLL 组合方式还需可信目录中的 1.4.1 Windows x64 原生 EXE 绝对路径。每次启动前校验其 SHA-256 为 `48a53a92809ea506985ae67d3961327474670964899307e0657ca65ae811192c`。扩展构建无需用 EXE 获取快照。
+3. 两种选窗方式都要确认目标。先用 `list-windows --app` 列出候选，结合目标进程和文档上下文确认窗口。每步提供窗口 ID、应用 EXE 名和整数进程号 `expected_pid`。脚本在观察前后检查窗口归属。同进程窗口仍按各自窗口 ID 区分。窗口重建、文档切换后重新确认目标，单凭 PID 不能辨别文档。
+4. 从技能的 `scripts` 目录导入。以下官方组合示例由调用者提供两个已核实的目标和程序路径，默认只预检。每次只提交一个动作，只有已获授权的操作才传 `apply=True`。
 
 ```python
 from native_controls import NativeControls
@@ -89,7 +91,7 @@ with NativeControls(dll_path, window_exe=exe_path) as desktop:
             raise RuntimeError(result)
 ```
 
-4. 在同一线程和同一 `with` 块中顺序调用，逐次核对返回值与应用结果。返回含义和 `perform` 相同。点击返回 `verify_effect` 时必须独立确认。失败时不会切换到 EXE 自动重试。不要把适配器放进宿主应用的主线程。接口定义见 [上游头文件](https://github.com/vercel-labs/agent-desktop/blob/v1.4.1/crates/ffi/include/agent_desktop.h)。
+5. 在同一线程和同一 `with` 块中顺序调用，逐次核对返回值与应用结果。返回含义和 `perform` 相同。点击返回 `verify_effect` 时必须独立确认。失败时不会切换到 EXE 自动重试。不要把适配器放进宿主应用的主线程。接口定义见 [上游头文件](https://github.com/vercel-labs/agent-desktop/blob/v1.4.1/crates/ffi/include/agent_desktop.h)。
 
 ### 单次操作的实机复测
 

@@ -52,7 +52,7 @@ class NativeControlTests(unittest.TestCase):
             return rc
         return send
 
-    def scoped(self):
+    def scoped(self, *, direct=False):
         """Use a real file for the per-call pin. Neither a CLI nor a native library runs."""
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -67,7 +67,95 @@ class NativeControlTests(unittest.TestCase):
             return int(hwnd in self.owners)
 
         self.enterContext(patch.object(module, "_owner_query", return_value=lookup))
+        if direct:
+            self.direct = self.lib.ad_gs_snapshot_window_v1
+            return self.enterContext(module.NativeControls.from_window_build("test.dll", sha256="a"*64))
         return self.enterContext(module.NativeControls("test.dll", window_exe=self.exe))
+
+    def test_pinned_build_requires_explicit_trust_and_extension(self):
+        make = module.NativeControls.from_window_build
+        for invalid in (None, "", "a"*63, "z"*64, module.DLL_SHA256.upper()):
+            with self.assertRaises(ValueError):
+                make("test.dll", sha256=invalid)
+        with tempfile.TemporaryDirectory() as folder, patch.object(module.sys, "platform", "win32"), \
+                patch.object(C, "CDLL") as load:
+            path = Path(folder, "candidate.dll").resolve()
+            path.write_bytes(b"candidate")
+            digest = hashlib.sha256(b"candidate").hexdigest()
+            with patch.object(module, "_load", self.real_load):
+                with self.assertRaises(ValueError), module.NativeControls(path):
+                    self.fail("custom build accepted as official")
+                with self.assertRaises(ValueError), make(path, sha256="d"*64):
+                    self.fail("incorrect pin accepted")
+                load.assert_not_called()
+                del self.lib.ad_gs_snapshot_window_v1
+                load.return_value = self.lib
+                with self.assertRaises(AttributeError), make(path, sha256=digest.upper()):
+                    self.fail("missing extension accepted")
+                load.assert_called_once_with(str(path), winmode=0x800)
+                self.lib.ad_adapter_create.assert_not_called()
+
+    def test_direct_window_same_pid_unique_refs_no_subprocess(self):
+        api = self.scoped(direct=True)
+        self.owners[8] = 120
+        for hwnd in (9, 8, 9):
+            sid = "s" + str(self.direct.call_count + 1)
+            snap = dict(self.snap, window={"id": f"w-{hwnd}"}, snapshot_id=sid,
+                        tree=button(ref=f"@{sid}:e1"))
+            self.direct.side_effect = self.reply("snapshot", snap)
+            result = api.single(f"w-{hwnd}", "Demo.exe", "click", "Run", expected_pid=120, apply=True)
+            self.assertEqual(result, {"apply": True, "results": ["verify_effect"]})
+            self.assertEqual(self.direct.call_args.args[:2], (1234, hwnd))
+            self.assertEqual(self.act.call_args.args[:2], (1234, f"@{sid}:e1".encode()))
+            self.assertEqual(self.act.call_args.args[3], 0)
+        self.assertEqual(self.direct.call_count, 3)
+        self.assertEqual(self.lib.ad_free_string.call_count, 6)
+        self.observe.assert_not_called()
+        self.cli.assert_not_called()
+
+    def test_direct_rejects_stale_targets_and_ownership_changes(self):
+        api = self.scoped(direct=True)
+        for owner in (None, 130, True):
+            result = api.single("w-9", "Demo.exe", "check", "Sound", expected_pid=owner, apply=True)
+            self.assertFalse(result["recheck_before_retry"])
+        self.direct.assert_not_called()
+        for snap in (dict(self.snap, window={"id": "w-8"}), dict(self.snap, complete=False),
+                     dict(self.snap, app="Other.exe"), dict(self.snap, snapshot_id="s2")):
+            self.direct.side_effect = self.reply("snapshot", snap)
+            result = api.single("w-9", "Demo.exe", "check", "Sound", expected_pid=120, apply=True)
+            self.assertFalse(result["recheck_before_retry"])
+
+        def close_during_snapshot(*args):
+            del self.owners[9]
+            return self.reply("snapshot", self.snap)(*args)
+
+        self.direct.side_effect = close_during_snapshot
+        result = api.single("w-9", "Demo.exe", "check", "Sound", expected_pid=120, apply=True)
+        self.assertIn("window closed", result["error"])
+        self.act.assert_not_called()
+        self.cli.assert_not_called()
+        self.observe.assert_not_called()
+
+    def test_direct_preview_checkbox_and_uncertain_result_no_retry(self):
+        api = self.scoped(direct=True)
+        self.direct.side_effect = self.reply("snapshot", self.snap)
+        def check(apply=False):
+            return api.single("w-9", "Demo.exe", "check", "Sound", expected_pid=120, apply=apply)
+        self.assertEqual(check(), {"apply": False, "results": ["planned"]})
+        self.act.assert_not_called()
+        self.act.side_effect = self.reply("execute_by_ref", checked())
+        self.assertEqual(check(True)["results"], ["state_verified"])
+        self.act.side_effect = self.reply("execute_by_ref", {}, rc=2)
+        result = check(True)
+        self.assertTrue(result["recheck_before_retry"])
+        self.assertEqual(result["results"], ["unknown"])
+        self.direct.side_effect = self.reply("snapshot", {}, raw=b"{")
+        self.assertFalse(check(True)["recheck_before_retry"])
+        self.assertEqual(self.direct.call_count, 4)
+        self.assertEqual(self.act.call_count, 2)
+        self.assertEqual(self.lib.ad_free_string.call_count, 6)
+        self.cli.assert_not_called()
+        self.observe.assert_not_called()
 
     def test_alternating_windows_only_use_fresh_scoped_refs(self):
         api = self.scoped()
