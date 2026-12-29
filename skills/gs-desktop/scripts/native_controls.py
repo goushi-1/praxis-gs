@@ -1,18 +1,21 @@
-"""Optional in-process single actions for the official agent-desktop 1.4.1 Windows x64 FFI."""
+"""Single background actions via the official agent-desktop 1.4.1 Windows x64 FFI."""
 import ctypes as C
+from functools import cache
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import threading
 
-from background_controls import CONTROLS, outcome, require, resolve_targets
+from background_controls import CONTROLS, outcome, plan, require, resolve_targets
 
 
 # Verified release archive and header links are in SKILL.md. No download or DLL discovery.
 DLL_SHA256 = "ffcea7ea9a9a4a4d85802b78ca08af0d437ba09b59d4bd5d3e299927eccba798"
+EXE_SHA256 = "48a53a92809ea506985ae67d3961327474670964899307e0657ca65ae811192c"
 KINDS = {"click": 0, "check": 10, "uncheck": 11}
 HEADLESS = 0
 
@@ -22,15 +25,39 @@ class _Action(C.Structure):
     _fields_ = [("kind", C.c_int32), ("padding", C.c_uint32), ("unused", C.c_uint64 * 11)]
 
 
-def _load(path):
+def _verified(path, digest, suffix):
     path = Path(path)
-    require(sys.platform == "win32" and C.sizeof(C.c_void_p) == 8 and path.is_absolute(),
-            "requires Windows x64 and a trusted DLL absolute path")
+    require(path.is_absolute(), "expected a trusted absolute path")
     path = path.resolve(strict=True)
+    require(path.suffix.lower() == suffix, f"expected a {suffix} file")
     with path.open("rb") as stream:
-        require(hashlib.file_digest(stream, "sha256").hexdigest() == DLL_SHA256,
-                "expected the official Windows x64 1.4.1 DLL")
+        require(hashlib.file_digest(stream, "sha256").hexdigest() == digest,
+                f"expected the official Windows x64 1.4.1 {suffix}")
+    return path
+
+
+def _load(path):
+    require(sys.platform == "win32" and C.sizeof(C.c_void_p) == 8, "requires Windows x64")
+    path = _verified(path, DLL_SHA256, ".dll")
     return C.CDLL(str(path), winmode=0x800)  # Resolve dependencies in System32.
+
+
+@cache
+def _owner_query():
+    get_pid = C.WinDLL("user32", winmode=0x800).GetWindowThreadProcessId
+    get_pid.argtypes = (C.c_void_p, C.POINTER(C.c_uint32))
+    get_pid.restype = C.c_uint32
+    return get_pid
+
+
+def _check_owner(window, expected_pid):
+    # Windows w-N IDs are decimal HWNDs. Reject closed windows and wrong owners.
+    hwnd = int(window[2:])
+    require(type(expected_pid) is int and 0 < expected_pid <= 0xffffffff and hwnd <= 0xffffffff,
+            "expected a valid window and process ID")
+    owner = C.c_uint32()
+    require(_owner_query()(hwnd, C.byref(owner)) and owner.value == expected_pid,
+            "window closed or process mismatch")
 
 
 def _bind(lib, name, restype, *args):
@@ -48,13 +75,15 @@ def _check_scope():
 class NativeControls:
     """Use as a context manager on one thread. No automatic fallback or action replay."""
 
-    def __init__(self, dll):
+    def __init__(self, dll, *, window_exe=None):
         self.path = dll
+        self._window_exe = window_exe
         self.handle = None
 
     def __enter__(self):
         _check_scope()
         require(not self.handle, "already open")
+        self._home = os.getenv("AGENT_DESKTOP_HOME")
         lib = _load(self.path)
         p, s, i = C.c_void_p, C.c_char_p, C.c_int32
         out = C.POINTER(p)
@@ -90,29 +119,42 @@ class NativeControls:
             if result.value:
                 self._free(result)
 
-    def single(self, window, app, command, name, *, apply=False):
-        """Only for a known single-window app. Check the observed window before using any ref."""
+    def single(self, window, app, command, name, *, apply=False, expected_pid=None):
+        """Supply window_exe at construction and expected_pid per call for explicit window selection."""
         report = {"apply": apply is True, "results": []}
         dispatch = False
         try:
             _check_scope()
             require(self.handle and self.owner is threading.current_thread(), "use an open adapter on its thread")
+            require(self._home == os.getenv("AGENT_DESKTOP_HOME"), "snapshot namespace changed")
             require(type(apply) is bool and command in KINDS and command in CONTROLS
                     and isinstance(name, str) and name.strip(), "invalid action")
             require(re.fullmatch(r"w-[1-9][0-9]*", window)
                     and re.fullmatch(r"[^/\\\x00]+\.exe", app, re.IGNORECASE), "expected window ID and EXE name")
-            # ad_snapshot only takes an app. A wrong window is never an acceptable alternative.
-            snap = self._read("snapshot", self._observe, app.encode("utf-8"), 0, 10, True, True)
-            jobs, results = resolve_targets(snap, window, app, [(command, name)])
+            actions = [(command, name)]
+            if self._window_exe is None:
+                require(expected_pid is None, "provide window_exe for process-bound requests")
+                snap = self._read("snapshot", self._observe, app.encode("utf-8"), 0, 10, True, True)
+                jobs, results = resolve_targets(snap, window, app, actions)
+            else:
+                # ABI 7 cannot produce qualified refs by HWND. Use a scoped CLI observation
+                # in the same RefStore, then retain the normal headless execute_by_ref path.
+                exe = _verified(self._window_exe, EXE_SHA256, ".exe")
+                _check_owner(window, expected_pid)
+                jobs, results = plan(exe, window, app, actions, independent=False)
+                _check_owner(window, expected_pid)
             report["results"] = results
             if apply and jobs:
+                _check_scope()
+                require(self._home == os.getenv("AGENT_DESKTOP_HOME"), "snapshot namespace changed")
                 _, verb, ref = jobs[0]
                 action = _Action(kind=KINDS[verb])
                 results[0] = "unknown"
                 dispatch = True
                 data = self._read("execute_by_ref", self._act, ref.encode("ascii"), C.byref(action), HEADLESS)
                 results[0] = outcome(verb, data)
-        except (OSError, ValueError, TypeError, KeyError, AttributeError, C.ArgumentError) as exc:
+        except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError, AttributeError,
+                C.ArgumentError) as exc:
             report["error"] = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
             report["recheck_before_retry"] = dispatch
         return report

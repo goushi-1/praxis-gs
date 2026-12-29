@@ -1,10 +1,12 @@
 import ctypes as C
+import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 from unittest.mock import Mock, patch
@@ -50,11 +52,113 @@ class NativeControlTests(unittest.TestCase):
             return rc
         return send
 
+    def scoped(self):
+        """Use a real file for the per-call pin. Neither a CLI nor a native library runs."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.exe = Path(folder.name, "test.exe").resolve()
+        self.exe.write_bytes(b"test")
+        self.enterContext(patch.object(module, "EXE_SHA256", hashlib.sha256(b"test").hexdigest()))
+        self.cli = self.enterContext(patch.object(controls, "run", return_value=self.snap))
+        self.owners = {9: 120, 8: 130}
+
+        def lookup(hwnd, out):
+            C.cast(out, C.POINTER(C.c_uint32))[0] = self.owners.get(hwnd, 0)
+            return int(hwnd in self.owners)
+
+        self.enterContext(patch.object(module, "_owner_query", return_value=lookup))
+        return self.enterContext(module.NativeControls("test.dll", window_exe=self.exe))
+
+    def test_alternating_windows_only_use_fresh_scoped_refs(self):
+        api = self.scoped()
+        other = dict(self.snap, window={"id": "w-8"}, snapshot_id="s2", tree=button(ref="@s2:e6"))
+        self.cli.side_effect = [self.snap, other, dict(self.snap, snapshot_id="s3", tree=button(ref="@s3:e7"))]
+        for index, (window, owner, ref) in enumerate((
+                ("w-9", 120, b"@s1:e1"), ("w-8", 130, b"@s2:e6"), ("w-9", 120, b"@s3:e7")), 1):
+            result = api.single(window, "Demo.exe", "click", "Run", expected_pid=owner, apply=True)
+            self.assertEqual(result, {"apply": True, "results": ["verify_effect"]})
+            self.assertEqual(self.cli.call_args.args, (self.exe, "snapshot", "--window-id", window, "-i", "--compact"))
+            self.assertEqual(self.cli.call_count, index)
+            self.assertEqual(self.act.call_count, index)
+            self.assertEqual(self.act.call_args.args[:2], (1234, ref))
+            self.assertEqual(self.act.call_args.args[3], module.HEADLESS)
+        self.observe.assert_not_called()
+
+    def test_explicit_window_preview_and_checked_noop(self):
+        api = self.scoped()
+        result = api.single("w-9", "Demo.exe", "check", "Sound", expected_pid=120)
+        self.assertEqual(result, {"apply": False, "results": ["planned"]})
+        self.snap["tree"]["children"][1]["states"] = ["checked"]
+        result = api.single("w-9", "Demo.exe", "check", "Sound", expected_pid=120, apply=True)
+        self.assertEqual(result, {"apply": True, "results": ["observed_checked"]})
+        self.assertEqual(self.cli.call_count, 2)
+        self.observe.assert_not_called()
+        self.act.assert_not_called()
+
+    def test_window_owner_missing_changed_or_closed(self):
+        api = self.scoped()
+        for window, owner in (("w-9", None), ("w-9", True), ("w-9", 130), ("w-10", 120),
+                              ("w-4294967305", 120)):
+            result = api.single(window, "Demo.exe", "click", "Run", expected_pid=owner, apply=True)
+            self.assertFalse(result["recheck_before_retry"])
+        self.cli.assert_not_called()
+
+        def reassign(*args):
+            self.owners[9] = 130
+            return self.snap
+
+        self.cli.side_effect = reassign
+        result = api.single("w-9", "Demo.exe", "click", "Run", expected_pid=120, apply=True)
+        self.assertIn("process mismatch", result["error"])
+        self.cli.assert_called_once()
+        self.observe.assert_not_called()
+        self.act.assert_not_called()
+
+    def test_scoped_snapshot_error_never_uses_app_lookup(self):
+        api = self.scoped()
+        failures = [subprocess.TimeoutExpired("snapshot", 1), ValueError("snapshot failed"), None,
+                    dict(self.snap, window={"id": "w-8"}), dict(self.snap, app="Other.exe"),
+                    dict(self.snap, complete=False), dict(self.snap, tree=button(ref="@s2:e1"))]
+        self.cli.side_effect = failures
+        for _ in failures:
+            result = api.single("w-9", "Demo.exe", "click", "Run", expected_pid=120, apply=True)
+            self.assertFalse(result["recheck_before_retry"])
+        self.assertEqual(self.cli.call_count, len(failures))
+        self.observe.assert_not_called()
+        self.act.assert_not_called()
+
+    def test_changed_executable_and_namespace_abort(self):
+        api = self.scoped()
+        with patch.dict(os.environ, AGENT_DESKTOP_HOME="changed"):
+            self.assertIn("namespace", api.single("w-9", "Demo.exe", "click", "Run", expected_pid=120)["error"])
+        self.assertEqual(api.single("w-9", "Demo.exe", "click", "Run", expected_pid=120)["results"], ["planned"])
+        self.exe.write_bytes(b"replaced")
+        result = api.single("w-9", "Demo.exe", "click", "Run", expected_pid=120, apply=True)
+        self.assertIn("1.4.1", result["error"])
+        self.cli.assert_called_once()
+        self.observe.assert_not_called()
+        self.act.assert_not_called()
+
+    def test_no_redelivery_or_scope_downgrade(self):
+        with self.panel as api:
+            self.assertIn("window_exe", api.single("w-9", "Demo.exe", "click", "Run", expected_pid=120)["error"])
+        api = self.scoped()
+        self.act.side_effect = self.reply("execute_by_ref", {}, rc=2)
+        result = api.single("w-9", "Demo.exe", "click", "Run", expected_pid=120, apply=True)
+        self.assertTrue(result["recheck_before_retry"])
+        self.assertEqual(result["results"], ["unknown"])
+        self.cli.assert_called_once()
+        self.observe.assert_not_called()
+        self.act.assert_called_once()
+
     def test_release_pin_before_load(self):
-        with patch.object(module.sys, "platform", "win32"), patch.object(C, "CDLL") as load:
+        with tempfile.TemporaryDirectory() as directory, patch.object(module.sys, "platform", "win32"), \
+                patch.object(C, "CDLL") as load:
+            dll = Path(directory, "test.dll").resolve()
+            dll.write_bytes(b"untrusted")
             with self.assertRaises(ValueError):
                 # Real files with an unexpected digest must not be executed.
-                self.real_load(SCRIPT.resolve())
+                self.real_load(dll)
             load.assert_not_called()
 
     def test_bad_abi_never_creates_an_adapter(self):
