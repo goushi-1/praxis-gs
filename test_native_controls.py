@@ -1,0 +1,342 @@
+import ctypes as C
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import Mock, patch
+
+from test_background_controls import SCRIPT, button, checked, controls, entry
+
+
+SPEC = importlib.util.spec_from_file_location("native_controls", SCRIPT.with_name("native_controls.py"))
+module = importlib.util.module_from_spec(SPEC)
+with patch.dict(sys.modules, background_controls=controls):
+    SPEC.loader.exec_module(module)
+
+
+class NativeControlTests(unittest.TestCase):
+    def setUp(self):
+        self.guard = self.enterContext(patch.object(module, "check_background_window"))
+        env = patch.dict(os.environ, AGENT_DESKTOP_SESSION="", AGENT_DESKTOP_AGENT_ID="", AGENT_DESKTOP_TRACE="")
+        env.start()
+        self.addCleanup(env.stop)
+        self.lib = Mock()
+        self.lib.ad_init.return_value = 0
+        self.lib.ad_action_size.return_value = 96
+        self.lib.ad_adapter_create.return_value = 1234
+        self.real_load = module._load
+        loader = patch.object(module, "_load", return_value=self.lib)
+        loader.start()
+        self.addCleanup(loader.stop)
+        self.panel = module.NativeControls("test.dll")
+        self.snap = dict(complete=True, app="Demo.exe", window={"id": "w-9"}, snapshot_id="s1",
+                         tree={"children": [button(), dict(role="checkbox", name="Sound",
+                                                          available_actions=["Toggle"], ref_id="@s1:e3")]})
+        self.buffers = []
+        self.observe = self.lib.ad_snapshot
+        self.act = self.lib.ad_execute_by_ref
+        self.observe.side_effect = self.reply("snapshot", self.snap)
+        self.act.side_effect = self.reply("execute_by_ref", entry(0, "click")["data"])
+
+    def reply(self, command, data, *, rc=0, raw=None):
+        def send(*args):
+            text = raw or json.dumps(dict(ok=not rc, command=command, data=data)).encode()
+            buf = C.create_string_buffer(text)
+            self.buffers.append(buf)
+            C.cast(args[-1], C.POINTER(C.c_void_p))[0] = C.addressof(buf)
+            return rc
+        return send
+
+    def scoped(self, *, direct=False):
+        """Use a real file for the per-call pin. Neither a CLI nor a native library runs."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.exe = Path(folder.name, "test.exe").resolve()
+        self.exe.write_bytes(b"test")
+        self.enterContext(patch.object(module, "EXE_SHA256", hashlib.sha256(b"test").hexdigest()))
+        self.cli = self.enterContext(patch.object(controls, "run", return_value=self.snap))
+        self.owners = {9: 120, 8: 130}
+
+        def lookup(hwnd, out):
+            C.cast(out, C.POINTER(C.c_uint32))[0] = self.owners.get(hwnd, 0)
+            return int(hwnd in self.owners)
+
+        self.enterContext(patch.object(module, "_owner_query", return_value=lookup))
+        if direct:
+            self.direct = self.lib.ad_gs_snapshot_window_v1
+            return self.enterContext(module.NativeControls.from_window_build("test.dll", sha256="a"*64))
+        return self.enterContext(module.NativeControls("test.dll", window_exe=self.exe))
+
+    def test_pinned_build_requires_explicit_trust_and_extension(self):
+        make = module.NativeControls.from_window_build
+        for invalid in (None, "", "a"*63, "z"*64, module.DLL_SHA256.upper()):
+            with self.assertRaises(ValueError):
+                make("test.dll", sha256=invalid)
+        with tempfile.TemporaryDirectory() as folder, patch.object(module.sys, "platform", "win32"), \
+                patch.object(C, "CDLL") as load:
+            path = Path(folder, "candidate.dll").resolve()
+            path.write_bytes(b"candidate")
+            digest = hashlib.sha256(b"candidate").hexdigest()
+            with patch.object(module, "_load", self.real_load):
+                with self.assertRaises(ValueError), module.NativeControls(path):
+                    self.fail("custom build accepted as official")
+                with self.assertRaises(ValueError), make(path, sha256="d"*64):
+                    self.fail("incorrect pin accepted")
+                load.assert_not_called()
+                del self.lib.ad_gs_snapshot_window_v1
+                load.return_value = self.lib
+                with self.assertRaises(AttributeError), make(path, sha256=digest.upper()):
+                    self.fail("missing extension accepted")
+                load.assert_called_once_with(str(path), winmode=0x800)
+                self.lib.ad_adapter_create.assert_not_called()
+
+    def test_direct_focus_risk_stops_before_click_or_toggle(self):
+        api = self.scoped(direct=True)
+        self.direct.side_effect = self.reply("snapshot", self.snap)
+        self.guard.side_effect = ValueError("inactive native window may take focus")
+        for verb, name in (("click", "Run"), ("check", "Sound"), ("uncheck", "Sound")):
+            report = api.single("w-9", "Demo.exe", verb, name, expected_pid=120, apply=True)
+            self.assertFalse(report["recheck_before_retry"])
+            self.assertIn("focus", report["error"])
+            self.assertEqual(report["results"], ["planned"])
+        self.assertEqual(self.guard.call_count, 3)
+        self.act.assert_not_called()
+        self.cli.assert_not_called()
+
+    def test_direct_window_same_pid_unique_refs_no_subprocess(self):
+        api = self.scoped(direct=True)
+        self.owners[8] = 120
+        for hwnd in (9, 8, 9):
+            sid = "s" + str(self.direct.call_count + 1)
+            snap = dict(self.snap, window={"id": f"w-{hwnd}"}, snapshot_id=sid,
+                        tree=button(ref=f"@{sid}:e1"))
+            self.direct.side_effect = self.reply("snapshot", snap)
+            result = api.single(f"w-{hwnd}", "Demo.exe", "click", "Run", expected_pid=120, apply=True)
+            self.assertEqual(result, {"apply": True, "results": ["verify_effect"]})
+            self.assertEqual(self.direct.call_args.args[:2], (1234, hwnd))
+            self.assertEqual(self.act.call_args.args[:2], (1234, f"@{sid}:e1".encode()))
+            self.assertEqual(self.act.call_args.args[3], 0)
+        self.assertEqual(self.direct.call_count, 3)
+        self.assertEqual(self.lib.ad_free_string.call_count, 6)
+        self.observe.assert_not_called()
+        self.cli.assert_not_called()
+
+    def test_direct_rejects_stale_targets_and_ownership_changes(self):
+        api = self.scoped(direct=True)
+        for owner in (None, 130, True):
+            result = api.single("w-9", "Demo.exe", "check", "Sound", expected_pid=owner, apply=True)
+            self.assertFalse(result["recheck_before_retry"])
+        self.direct.assert_not_called()
+        for snap in (dict(self.snap, window={"id": "w-8"}), dict(self.snap, complete=False),
+                     dict(self.snap, app="Other.exe"), dict(self.snap, snapshot_id="s2")):
+            self.direct.side_effect = self.reply("snapshot", snap)
+            result = api.single("w-9", "Demo.exe", "check", "Sound", expected_pid=120, apply=True)
+            self.assertFalse(result["recheck_before_retry"])
+
+        def close_during_snapshot(*args):
+            del self.owners[9]
+            return self.reply("snapshot", self.snap)(*args)
+
+        self.direct.side_effect = close_during_snapshot
+        result = api.single("w-9", "Demo.exe", "check", "Sound", expected_pid=120, apply=True)
+        self.assertIn("window closed", result["error"])
+        self.act.assert_not_called()
+        self.cli.assert_not_called()
+        self.observe.assert_not_called()
+
+    def test_direct_preview_checkbox_and_uncertain_result_no_retry(self):
+        api = self.scoped(direct=True)
+        self.direct.side_effect = self.reply("snapshot", self.snap)
+        def check(apply=False):
+            return api.single("w-9", "Demo.exe", "check", "Sound", expected_pid=120, apply=apply)
+        self.assertEqual(check(), {"apply": False, "results": ["planned"]})
+        self.act.assert_not_called()
+        self.act.side_effect = self.reply("execute_by_ref", checked())
+        self.assertEqual(check(True)["results"], ["state_verified"])
+        self.act.side_effect = self.reply("execute_by_ref", {}, rc=2)
+        result = check(True)
+        self.assertTrue(result["recheck_before_retry"])
+        self.assertEqual(result["results"], ["unknown"])
+        self.direct.side_effect = self.reply("snapshot", {}, raw=b"{")
+        self.assertFalse(check(True)["recheck_before_retry"])
+        self.assertEqual(self.direct.call_count, 4)
+        self.assertEqual(self.act.call_count, 2)
+        self.assertEqual(self.lib.ad_free_string.call_count, 6)
+        self.cli.assert_not_called()
+        self.observe.assert_not_called()
+
+    def test_alternating_windows_only_use_fresh_scoped_refs(self):
+        api = self.scoped()
+        other = dict(self.snap, window={"id": "w-8"}, snapshot_id="s2", tree=button(ref="@s2:e6"))
+        self.cli.side_effect = [self.snap, other, dict(self.snap, snapshot_id="s3", tree=button(ref="@s3:e7"))]
+        for index, (window, owner, ref) in enumerate((
+                ("w-9", 120, b"@s1:e1"), ("w-8", 130, b"@s2:e6"), ("w-9", 120, b"@s3:e7")), 1):
+            result = api.single(window, "Demo.exe", "click", "Run", expected_pid=owner, apply=True)
+            self.assertEqual(result, {"apply": True, "results": ["verify_effect"]})
+            self.assertEqual(self.cli.call_args.args, (self.exe, "snapshot", "--window-id", window, "-i", "--compact"))
+            self.assertEqual(self.cli.call_count, index)
+            self.assertEqual(self.act.call_count, index)
+            self.assertEqual(self.act.call_args.args[:2], (1234, ref))
+            self.assertEqual(self.act.call_args.args[3], module.HEADLESS)
+        self.observe.assert_not_called()
+
+    def test_explicit_window_preview_and_checked_noop(self):
+        api = self.scoped()
+        result = api.single("w-9", "Demo.exe", "check", "Sound", expected_pid=120)
+        self.assertEqual(result, {"apply": False, "results": ["planned"]})
+        self.snap["tree"]["children"][1]["states"] = ["checked"]
+        result = api.single("w-9", "Demo.exe", "check", "Sound", expected_pid=120, apply=True)
+        self.assertEqual(result, {"apply": True, "results": ["observed_checked"]})
+        self.assertEqual(self.cli.call_count, 2)
+        self.observe.assert_not_called()
+        self.act.assert_not_called()
+
+    def test_window_owner_missing_changed_or_closed(self):
+        api = self.scoped()
+        for window, owner in (("w-9", None), ("w-9", True), ("w-9", 130), ("w-10", 120),
+                              ("w-4294967305", 120)):
+            result = api.single(window, "Demo.exe", "click", "Run", expected_pid=owner, apply=True)
+            self.assertFalse(result["recheck_before_retry"])
+        self.cli.assert_not_called()
+
+        def reassign(*args):
+            self.owners[9] = 130
+            return self.snap
+
+        self.cli.side_effect = reassign
+        result = api.single("w-9", "Demo.exe", "click", "Run", expected_pid=120, apply=True)
+        self.assertIn("process mismatch", result["error"])
+        self.cli.assert_called_once()
+        self.observe.assert_not_called()
+        self.act.assert_not_called()
+
+    def test_scoped_snapshot_error_never_uses_app_lookup(self):
+        api = self.scoped()
+        failures = [subprocess.TimeoutExpired("snapshot", 1), ValueError("snapshot failed"), None,
+                    dict(self.snap, window={"id": "w-8"}), dict(self.snap, app="Other.exe"),
+                    dict(self.snap, complete=False), dict(self.snap, tree=button(ref="@s2:e1"))]
+        self.cli.side_effect = failures
+        for _ in failures:
+            result = api.single("w-9", "Demo.exe", "click", "Run", expected_pid=120, apply=True)
+            self.assertFalse(result["recheck_before_retry"])
+        self.assertEqual(self.cli.call_count, len(failures))
+        self.observe.assert_not_called()
+        self.act.assert_not_called()
+
+    def test_changed_executable_and_namespace_abort(self):
+        api = self.scoped()
+        with patch.dict(os.environ, AGENT_DESKTOP_HOME="changed"):
+            self.assertIn("namespace", api.single("w-9", "Demo.exe", "click", "Run", expected_pid=120)["error"])
+        self.assertEqual(api.single("w-9", "Demo.exe", "click", "Run", expected_pid=120)["results"], ["planned"])
+        self.exe.write_bytes(b"replaced")
+        result = api.single("w-9", "Demo.exe", "click", "Run", expected_pid=120, apply=True)
+        self.assertIn("1.4.1", result["error"])
+        self.cli.assert_called_once()
+        self.observe.assert_not_called()
+        self.act.assert_not_called()
+
+    def test_no_redelivery_or_scope_downgrade(self):
+        with self.panel as api:
+            self.assertIn("window_exe", api.single("w-9", "Demo.exe", "click", "Run", expected_pid=120)["error"])
+        api = self.scoped()
+        self.act.side_effect = self.reply("execute_by_ref", {}, rc=2)
+        result = api.single("w-9", "Demo.exe", "click", "Run", expected_pid=120, apply=True)
+        self.assertTrue(result["recheck_before_retry"])
+        self.assertEqual(result["results"], ["unknown"])
+        self.cli.assert_called_once()
+        self.observe.assert_not_called()
+        self.act.assert_called_once()
+
+    def test_release_pin_before_load(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(module.sys, "platform", "win32"), \
+                patch.object(C, "CDLL") as load:
+            dll = Path(directory, "test.dll").resolve()
+            dll.write_bytes(b"untrusted")
+            with self.assertRaises(ValueError):
+                # Real files with an unexpected digest must not be executed.
+                self.real_load(dll)
+            load.assert_not_called()
+
+    def test_bad_abi_never_creates_an_adapter(self):
+        for rc, size in ((1, 96), (0, 64)):
+            self.lib.ad_init.return_value = rc
+            self.lib.ad_action_size.return_value = size
+            with self.assertRaises(ValueError), self.panel:
+                self.fail("incompatible ABI")
+        self.lib.ad_adapter_create.assert_not_called()
+
+    def test_open_preview_click_free_and_close(self):
+        self.assertEqual(C.sizeof(module._Action), 96)
+        with self.panel as api:
+            self.assertEqual(api.single("w-9", "Demo.exe", "click", "Run"),
+                             {"apply": False, "results": ["planned"]})
+            self.act.assert_not_called()
+            report = api.single("w-9", "Demo.exe", "click", "Run", apply=True)
+            self.assertEqual(report, {"apply": True, "results": ["verify_effect"]})
+            self.assertEqual(self.observe.call_count, 2)
+            self.assertEqual(self.observe.call_args.args[:-1], (1234, b"Demo.exe", 0, 10, True, True))
+            self.assertEqual(self.act.call_args.args[:2], (1234, b"@s1:e1"))
+            self.assertEqual(self.act.call_args.args[3], 0)
+            self.assertEqual(self.lib.ad_free_string.call_count, 3)
+        self.lib.ad_adapter_destroy.assert_called_once_with(1234)
+        self.assertFalse(api.single("w-9", "Demo.exe", "click", "Run", apply=True)["recheck_before_retry"])
+
+    def test_checkbox_kinds_and_positive_noop(self):
+        with self.panel as api:
+            for cmd, value in (("check", 10), ("uncheck", 11)):
+                data = checked()
+                data["action"] = cmd
+                if cmd == "uncheck":
+                    data["post_state"].pop("states")
+                self.act.side_effect = self.reply("execute_by_ref", data)
+                self.assertEqual(api.single("w-9", "Demo.exe", cmd, "Sound", apply=True)["results"],
+                                 ["state_verified"])
+                action = C.cast(self.act.call_args.args[2], C.POINTER(module._Action)).contents
+                self.assertEqual(action.kind, value)
+                self.assertEqual(bytes(action)[4:], bytes(92))
+                self.assertEqual(self.act.call_args.args[3], 0)
+            self.snap["tree"]["children"][1]["states"] = ["checked"]
+            self.assertEqual(api.single("w-9", "Demo.exe", "check", "Sound", apply=True)["results"],
+                             ["observed_checked"])
+            self.assertEqual(self.act.call_count, 2)
+
+    def test_snapshot_must_match_even_when_app_matches(self):
+        with self.panel as api:
+            for update in ({"window": {"id": "w-8"}}, {"app": "Other.exe"}, {"complete": False},
+                           {"tree": {"children": [button(), button(ref="@s1:e2")]}}):
+                with patch.dict(self.snap, update):
+                    result = api.single("w-9", "Demo.exe", "click", "Run", apply=True)
+                    self.assertFalse(result["recheck_before_retry"])
+        self.act.assert_not_called()
+
+    def test_no_session_downgrade_or_wrong_thread_or_implicit_apply(self):
+        with self.panel as api:
+            for key in ("AGENT_DESKTOP_SESSION", "AGENT_DESKTOP_AGENT_ID", "AGENT_DESKTOP_TRACE"):
+                with patch.dict(os.environ, {key: "scoped"}):
+                    self.assertIn("error", api.single("w-9", "Demo.exe", "click", "Run", apply=True))
+            with patch.object(threading, "current_thread", return_value=object()):
+                self.assertIn("error", api.single("w-9", "Demo.exe", "click", "Run", apply=True))
+            for app, flag in (("Demo.exe", "false"), ("Demo.exe\0", True), ("", True)):
+                self.assertIn("error", api.single("w-9", app, "click", "Run", apply=flag))
+        self.observe.assert_not_called()
+        self.act.assert_not_called()
+
+    def test_error_and_broken_json_free_output_and_never_replay(self):
+        with patch.object(subprocess, "run") as cli, self.panel as api:
+            for i, reply in enumerate((self.reply("execute_by_ref", {}, rc=2),
+                                       self.reply("execute_by_ref", {}, raw=b"{"),
+                                       self.reply("wrong", {})), 1):
+                self.act.side_effect = reply
+                result = api.single("w-9", "Demo.exe", "click", "Run", apply=True)
+                self.assertTrue(result["recheck_before_retry"])
+                self.assertEqual(result["results"], ["unknown"])
+                self.assertEqual(self.act.call_count, i)
+                self.assertEqual(self.lib.ad_free_string.call_count, 2*i)
+            cli.assert_not_called()
+        self.lib.ad_adapter_destroy.assert_called_once_with(1234)

@@ -140,8 +140,9 @@ class Checks(unittest.TestCase):
                         update.assert_not_called()
 
     def test_legacy_install_preserved(self):
-        for old in ("worldcraft","artifex","code-to-video","lean-code","scroll-story","technique-study"):
-            name="gs-artifex" if old=="worldcraft" else "gs-"+old
+        for old in ("worldcraft","artifex","code-to-video","lean-code","scroll-story","technique-study","gs-desktop"):
+            renamed={"worldcraft":"gs-artifex","gs-desktop":"gs-agent-desktop"}
+            name=renamed.get(old,"gs-"+old)
             for location in (".cc-switch",".agents",".codex"):
                 with self.subTest(old=old,location=location), tempfile.TemporaryDirectory() as folder:
                     home=Path(folder).resolve()
