@@ -1,4 +1,4 @@
-"""Background actions via agent-desktop 1.4.1 Windows x64 with optional window selection."""
+"""Background controls via the bundled Windows x64 agent-desktop 1.4.1 build."""
 import ctypes as C
 from functools import cache
 import hashlib
@@ -8,12 +8,19 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import sysconfig
 import threading
 
-from background_controls import CONTROLS, check_background_window, outcome, plan, require, resolve_targets
+if __name__ == "__main__":
+    # Also work under python -I and when CC Switch links the whole skill.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from background_controls import CONTROLS, check_background_window, outcome, plan, require, resolve_targets, walk
 
 
-# Verified release archive and header links are in SKILL.md. No download or DLL discovery.
+# Only the bundled path gets the GS pin. Explicit DLL paths retain the upstream pin.
+BUNDLED_DLL = Path(__file__).resolve().parents[1] / "bin/windows-x64/gs_agent_window.dll"
+BUNDLED_SHA256 = "029cc89e62846f09c799c7a41eda1131e294f86f8f49c4ad336f294435c6b85c"
 DLL_SHA256 = "ffcea7ea9a9a4a4d85802b78ca08af0d437ba09b59d4bd5d3e299927eccba798"
 EXE_SHA256 = "48a53a92809ea506985ae67d3961327474670964899307e0657ca65ae811192c"
 KINDS = {"click": 0, "check": 10, "uncheck": 11}
@@ -23,6 +30,18 @@ HEADLESS = 0
 class _Action(C.Structure):
     # ABI 7, x64. Only kind is meaningful here. Keep the rest zeroed and 8-byte aligned.
     _fields_ = [("kind", C.c_int32), ("padding", C.c_uint32), ("unused", C.c_uint64 * 11)]
+
+
+class _Window(C.Structure):
+    _fields_ = [("id", C.c_char_p), ("title", C.c_char_p), ("app", C.c_char_p),
+                ("pid", C.c_uint32), ("bounds", C.c_double * 4),
+                ("has_bounds", C.c_bool), ("focused", C.c_bool)]
+
+
+class _ExactWindow(C.Structure):
+    # agent_desktop.h v1.4.1, AdExactWindowInfo v2. Fields belong to the list.
+    _fields_ = [("version", C.c_uint32), ("size", C.c_uint32), ("window", _Window),
+                ("instance", C.c_char_p), ("accessible", C.c_bool)]
 
 
 def _verified(path, digest, suffix):
@@ -38,6 +57,10 @@ def _verified(path, digest, suffix):
 
 def _load(path, digest=DLL_SHA256):
     require(sys.platform == "win32" and C.sizeof(C.c_void_p) == 8, "requires Windows x64")
+    if path == BUNDLED_DLL and digest == BUNDLED_SHA256:
+        require(sysconfig.get_platform() == "win-amd64", "requires Windows x64 Python")
+        require(BUNDLED_DLL.is_file() and BUNDLED_DLL.resolve() == BUNDLED_DLL,
+                "bundled DLL missing or redirected; reinstall the complete gs-agent-desktop skill")
     path = _verified(path, digest, ".dll")
     return C.CDLL(str(path), winmode=0x800)  # Resolve dependencies in System32.
 
@@ -76,15 +99,17 @@ def _check_scope():
 class NativeControls:
     """Use as a context manager on one thread. No automatic fallback or action replay."""
 
-    def __init__(self, dll, *, window_exe=None):
-        self.path = dll
+    def __init__(self, dll=None, *, window_exe=None):
+        require(dll is not None or window_exe is None, "window_exe requires the official DLL")
+        self.path = BUNDLED_DLL if dll is None else dll
         self._window_exe = window_exe
-        self._window_digest = None
+        self._window_digest = BUNDLED_SHA256 if dll is None else None
         self.handle = None
 
     @classmethod
     def from_window_build(cls, dll, *, sha256):
         """Opt in to a trusted build of window_snapshot.patch. Pin its digest independently."""
+        require(dll is not None, "expected an explicit window build")
         require(isinstance(sha256, str) and re.fullmatch(r"[0-9a-fA-F]{64}", sha256)
                 and sha256.lower() != DLL_SHA256, "expected a pinned window build SHA-256")
         instance = cls(dll)
@@ -106,6 +131,7 @@ class NativeControls:
             self._observe_window = _bind(lib, "gs_snapshot_window_v1", i, p, C.c_uint32, out)
         self._act = _bind(lib, "execute_by_ref", i, p, s, C.POINTER(_Action), i, out)
         self._destroy = _bind(lib, "adapter_destroy", None, p)
+        self._lib = lib
         self.owner = threading.current_thread()
         self.handle = _bind(lib, "adapter_create", p)()
         require(self.handle, "native adapter creation failed")
@@ -132,14 +158,57 @@ class NativeControls:
             if result.value:
                 self._free(result)
 
+    def _ready(self):
+        _check_scope()
+        require(self.handle and self.owner is threading.current_thread(), "use an open adapter on its thread")
+        require(self._home == os.getenv("AGENT_DESKTOP_HOME"), "snapshot namespace changed")
+
+    def windows(self, app):
+        """List only this executable's windows. Do not guess a target from a title."""
+        self._ready()
+        require(re.fullmatch(r"[^/\\\x00]+\.exe", app, re.IGNORECASE), "expected EXE name")
+        p, n = C.c_void_p, C.c_uint32
+        fetch = _bind(self._lib, "list_windows_exact", C.c_int32, p, C.c_char_p, C.c_bool, C.POINTER(p))
+        count = _bind(self._lib, "exact_window_list_count", n, p)
+        get = _bind(self._lib, "exact_window_list_get", C.POINTER(_ExactWindow), p, n)
+        free = _bind(self._lib, "exact_window_list_free", None, p)
+        result, items = p(), []
+        try:
+            require(fetch(self.handle, app.encode(), False, C.byref(result)) == 0 and result.value,
+                    "window enumeration failed")
+            for i in range(count(result)):
+                ptr = get(result, i)
+                require(ptr and ptr.contents.version == 2 and ptr.contents.size == C.sizeof(_ExactWindow),
+                        "incompatible window record")
+                w = ptr.contents.window
+                name = (w.app or b"").decode()
+                if name.casefold() == app.casefold():
+                    items.append(dict(app=name, window_id=(w.id or b"").decode(), pid=w.pid,
+                                      title=(w.title or b"").decode()))
+            return items
+        finally:
+            if result.value:
+                free(result)
+
+    def controls(self, window, app, *, expected_pid):
+        """Return button and checkbox labels from a fresh scoped snapshot, never reusable refs."""
+        self._ready()
+        require(self._window_digest and re.fullmatch(r"w-[1-9][0-9]*", window),
+                "expected a window build and window ID")
+        hwnd = _check_owner(window, expected_pid)
+        snap = self._read("snapshot", self._observe_window, hwnd)
+        _check_owner(window, expected_pid)
+        require(snap["complete"] is True and snap["window"]["id"] == window and snap["app"] == app,
+                "incomplete snapshot or wrong window/app")
+        return [dict(role=node["role"], name=node["name"], states=node.get("states", []))
+                for node in walk(snap["tree"]) if node.get("role") in ("button", "checkbox") and node.get("name")]
+
     def single(self, window, app, command, name, *, apply=False, expected_pid=None):
         """Both explicit window modes require the intended process ID on every call."""
         report = {"apply": apply is True, "results": []}
         dispatch = False
         try:
-            _check_scope()
-            require(self.handle and self.owner is threading.current_thread(), "use an open adapter on its thread")
-            require(self._home == os.getenv("AGENT_DESKTOP_HOME"), "snapshot namespace changed")
+            self._ready()
             require(type(apply) is bool and command in KINDS and command in CONTROLS
                     and isinstance(name, str) and name.strip(), "invalid action")
             require(re.fullmatch(r"w-[1-9][0-9]*", window)
@@ -175,3 +244,49 @@ class NativeControls:
             report["error"] = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
             report["recheck_before_retry"] = dispatch
         return report
+
+
+def main(argv=None):
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--self-test", action="store_true", help="Verify the bundled adapter without sending input")
+    mode.add_argument("--list-windows", action="store_true", help="List matching windows of --app")
+    mode.add_argument("--controls", action="store_true", help="Read button and checkbox labels")
+    mode.add_argument("--action", nargs=2, metavar=("click|check|uncheck", "EXACT_NAME"))
+    parser.add_argument("--app")
+    parser.add_argument("--window-id")
+    parser.add_argument("--pid", type=int)
+    parser.add_argument("--apply", action="store_true", help="Execute the action (default: preview)")
+    args = parser.parse_args(argv)
+    target = args.controls or args.action
+    if args.apply and not args.action:
+        parser.error("--apply requires --action")
+    if args.self_test and args.app is not None:
+        parser.error("--self-test takes no target")
+    if not args.self_test and not args.app:
+        parser.error("supply --app with the executable name")
+    if target and not (args.window_id and args.pid):
+        parser.error("supply --window-id and --pid from --list-windows")
+    if not target and (args.window_id is not None or args.pid is not None):
+        parser.error("only --controls and --action take a window and PID")
+    try:
+        with NativeControls() as desktop:
+            if args.self_test:
+                report = dict(ready=True, backend="bundled", sha256=BUNDLED_SHA256, abi=7)
+            elif args.list_windows:
+                report = dict(windows=desktop.windows(args.app))
+            elif args.controls:
+                report = dict(controls=desktop.controls(args.window_id, args.app, expected_pid=args.pid))
+            else:
+                report = desktop.single(args.window_id, args.app, *args.action,
+                                        expected_pid=args.pid, apply=args.apply)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, C.ArgumentError) as exc:
+        report = {"error": str(exc), "recheck_before_retry": bool(args.apply)}
+    print(json.dumps(report))
+    return 2 if "error" in report else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -73,6 +73,92 @@ class NativeControlTests(unittest.TestCase):
             return self.enterContext(module.NativeControls.from_window_build("test.dll", sha256="a"*64))
         return self.enterContext(module.NativeControls("test.dll", window_exe=self.exe))
 
+    def test_bundled_artifact_matches_release_and_is_not_a_pointer(self):
+        base = SCRIPT.resolve().parents[1] / "bin/windows-x64"
+        self.assertEqual(module.BUNDLED_DLL, base / "gs_agent_window.dll")
+        self.assertEqual(module._verified(module.BUNDLED_DLL, module.BUNDLED_SHA256, ".dll"),
+                         module.BUNDLED_DLL)
+        data = module.BUNDLED_DLL.read_bytes()
+        self.assertEqual(data[:2], b"MZ")
+        self.assertIn(b"ad_gs_snapshot_window_v1", data)
+        for filename in ("LICENSE", "THIRD-PARTY-NOTICES.txt", "COPYRIGHT-library.html"):
+            self.assertTrue((base / filename).is_file())
+
+    def test_default_is_pinned_and_never_starts_cli(self):
+        with patch.object(subprocess, "run") as cli, module.NativeControls() as api:
+            module._load.assert_called_once_with(module.BUNDLED_DLL, module.BUNDLED_SHA256)
+            self.assertIsNone(api._window_exe)
+            self.assertEqual(api._observe_window, self.lib.ad_gs_snapshot_window_v1)
+            self.assertIn("error", api.single("w-9", "Demo.exe", "click", "Run", apply=True))
+            self.act.assert_not_called()
+            cli.assert_not_called()
+        with self.assertRaises(ValueError):
+            module.NativeControls(window_exe="untrusted.exe")
+
+    def test_bundle_missing_tampered_and_incompatible_stop_before_load(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(module.sys, "platform", "win32"), \
+                patch.object(module.sysconfig, "get_platform", return_value="win-amd64") as platform, \
+                patch.object(module, "_load", self.real_load), patch.object(C, "CDLL") as load, \
+                patch.object(subprocess, "run") as cli:
+            path = Path(folder, "gs_agent_window.dll").resolve()
+            with patch.object(module, "BUNDLED_DLL", path):
+                with self.assertRaisesRegex(ValueError, "missing"), module.NativeControls():
+                    self.fail("loaded a missing DLL")
+                path.write_bytes(b"wrong bytes")
+                with self.assertRaisesRegex(ValueError, "SHA-256"), module.NativeControls():
+                    self.fail("loaded an untrusted DLL")
+                platform.return_value = "win-arm64"
+                with self.assertRaisesRegex(ValueError, "x64"), module.NativeControls():
+                    self.fail("wrong architecture")
+            load.assert_not_called()
+            cli.assert_not_called()
+
+    def test_window_list_filters_exact_app_and_frees_native_records(self):
+        a, b = module._ExactWindow(), module._ExactWindow()
+        for row, app in ((a, b"Demo.exe"), (b, b"OtherDemo.exe")):
+            row.version, row.size = 2, C.sizeof(row)
+            row.window.id, row.window.pid = b"w-9", 120
+            row.window.app, row.window.title = app, b"Document"
+
+        def fetch(handle, name, focused, out):
+            C.cast(out, C.POINTER(C.c_void_p))[0] = 42
+            return 0
+
+        self.lib.ad_list_windows_exact.side_effect = fetch
+        self.lib.ad_exact_window_list_count.return_value = 2
+        self.lib.ad_exact_window_list_get.side_effect = lambda ptr, i: C.pointer([a, b][i])
+        with module.NativeControls() as api:
+            self.assertEqual(api.windows("Demo.exe"),
+                             [dict(app="Demo.exe", window_id="w-9", pid=120, title="Document")])
+            b.version = 0
+            with self.assertRaisesRegex(ValueError, "incompatible"):
+                api.windows("Demo.exe")
+        self.assertEqual(self.lib.ad_exact_window_list_free.call_count, 2)
+        self.act.assert_not_called()
+
+    def test_control_listing_requires_matching_owner_and_hides_refs(self):
+        api = self.scoped(direct=True)
+        self.direct.side_effect = self.reply("snapshot", self.snap)
+        result = api.controls("w-9", "Demo.exe", expected_pid=120)
+        self.assertEqual([item["name"] for item in result], ["Run", "Sound"])
+        self.assertTrue(all("ref_id" not in item for item in result))
+        with self.assertRaisesRegex(ValueError, "process mismatch"):
+            api.controls("w-9", "Demo.exe", expected_pid=121)
+        self.assertEqual(self.direct.call_count, 1)
+        self.act.assert_not_called()
+
+    def test_script_default_is_preview_and_rejects_mixed_modes(self):
+        args = ["--app", "Demo.exe", "--window-id", "w-9", "--pid", "120", "--action", "click", "Run"]
+        with patch.object(module, "NativeControls") as factory, patch("builtins.print"):
+            api = factory.return_value.__enter__.return_value
+            api.single.return_value = {"results": ["planned"]}
+            self.assertEqual(module.main(args), 0)
+            factory.assert_called_once_with()
+            api.single.assert_called_once_with("w-9", "Demo.exe", "click", "Run", expected_pid=120, apply=False)
+            with patch.object(sys, "stderr"), self.assertRaises(SystemExit):
+                module.main(["--self-test", "--apply"])
+            self.assertEqual(factory.call_count, 1)
+
     def test_pinned_build_requires_explicit_trust_and_extension(self):
         make = module.NativeControls.from_window_build
         for invalid in (None, "", "a"*63, "z"*64, module.DLL_SHA256.upper()):

@@ -17,14 +17,12 @@ Praxis GS 是一个可按需安装的 Agent 技能库。每个 Skill 面向一�
 
 ## gs-agent desktop
 
-按需使用 [Vercel agent-desktop](https://github.com/vercel-labs/agent-desktop)。程序由原安装渠道管理。安装本技能不会安装或替换 EXE、注册 MCP、覆盖上游技能或启用定时更新。可选脚本使用 Python 3.11+ 标准库，对照官方稳定版和本地程序，比较逐条与批量查询的开销。
+在 CC Switch 从本仓库安装或更新 `gs-agent-desktop`，启用到目标客户端即可。Windows x64 上，技能用现有 Python 3.11+ x64 自动加载[随包优化库](skills/gs-agent-desktop/references/window-build.md)。单步后台操作无需配置 DLL 路径、哈希或独立 EXE。安装不会运行二进制文件，也不会替换系统程序或注册 MCP。
 
-- `$gs-agent-desktop 检查现有 agent-desktop 是否落后，定位状态读取失败的原因。保留当前版本和配置。`
-- `$gs-agent-desktop 减少同一窗口的重复定位，比较后台点击和勾选耗时，检查误触和焦点变化。`
+- `$gs-agent-desktop 列出 7-Zip 的压缩窗口，确认目标后在后台勾选“压缩共享文件”，检查另一个窗口未改变。`
+- `$gs-agent-desktop 检查官方 agent-desktop 的版本并诊断权限，保留现有配置。`
 
-独立的按钮和复选框可共用一次窗口快照，交由原生程序在后台按序执行。命令行和 Python 接口默认只预检，实际执行需 `--apply` 或 `apply=True`。已有 Python 工作流可导入一次 `perform`，每组重新观察窗口，减少启动开销。需要中途判断时逐步操作。
-
-Windows x64 可在 Python 中复用[原生库接口](skills/gs-agent-desktop/scripts/native_controls.py)。单窗口可直接用官方 1.4.1 DLL。多窗口可配合同版本 EXE 获取快照，也可选用[自行构建的窗口扩展](skills/gs-agent-desktop/references/window-build.md)在进程内按窗口 ID 观察和操作。两种选窗方式都核对所属进程并使用后台策略。需要会话、追踪或超时隔离时仍使用原生 EXE。技能不分发 DLL。
+随包库来自 [Vercel agent-desktop 1.4.1](https://github.com/vercel-labs/agent-desktop/tree/v1.4.1) 和本仓库补丁，是未签名的独立构建。首次调用时核对 SHA-256 和 ABI。请从可信来源安装。窗口列表、按钮和复选框操作可直接使用随包入口。批处理、程序维护及其他上游命令仍需官方程序。脚本预检不发送动作，实际操作需 `--apply` 或 `apply=True`。
 
 [技能入口与用法](skills/gs-agent-desktop/SKILL.md) · [版本与耗时检查](skills/gs-agent-desktop/scripts/check_desktop.py) · [后台控件操作](skills/gs-agent-desktop/scripts/background_controls.py)
 
