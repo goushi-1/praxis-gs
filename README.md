@@ -13,6 +13,20 @@ Praxis GS 是一个可按需安装的 Agent 技能库。每个 Skill 面向一�
 | [gs-Lean Code](skills/gs-lean-code/SKILL.md) | `$gs-lean-code` | 轻量实现、精简重构、原版行为对照与验收 |
 | [gs-Technique Study](skills/gs-technique-study/SKILL.md) | `$gs-technique-study` | 拆解公开案例，区分实测与推断，用反例检验适用条件 |
 | [gs-Scroll Story](skills/gs-scroll-story/SKILL.md) | `$gs-scroll-story` | 可逆滚动、跨镜定位、文案同步与媒体降级 |
+| [gs-agent desktop](skills/gs-agent-desktop/SKILL.md) | `$gs-agent-desktop` | Windows 上的 agent-desktop 版本、权限、后台点击与勾选优化 |
+
+## gs-agent desktop
+
+按需使用 [Vercel agent-desktop](https://github.com/vercel-labs/agent-desktop)。程序由原安装渠道管理。安装本技能不会安装或替换 EXE、注册 MCP、覆盖上游技能或启用定时更新。可选脚本使用 Python 3.11+ 标准库，对照官方稳定版和本地程序，比较逐条与批量查询的开销。
+
+- `$gs-agent-desktop 检查现有 agent-desktop 是否落后，定位状态读取失败的原因。保留当前版本和配置。`
+- `$gs-agent-desktop 减少同一窗口的重复定位，比较后台点击和勾选耗时，检查误触和焦点变化。`
+
+独立的按钮和复选框可共用一次窗口快照，交由原生程序在后台按序执行。命令行和 Python 接口默认只预检，实际执行需 `--apply` 或 `apply=True`。已有 Python 工作流可导入一次 `perform`，每组重新观察窗口，减少启动开销。需要中途判断时逐步操作。
+
+Windows x64 可在 Python 中复用[原生库接口](skills/gs-agent-desktop/scripts/native_controls.py)。单窗口可直接用官方 1.4.1 DLL。多窗口可配合同版本 EXE 获取快照，也可选用[自行构建的窗口扩展](skills/gs-agent-desktop/references/window-build.md)在进程内按窗口 ID 观察和操作。两种选窗方式都核对所属进程并使用后台策略。需要会话、追踪或超时隔离时仍使用原生 EXE。技能不分发 DLL。
+
+[技能入口与用法](skills/gs-agent-desktop/SKILL.md) · [版本与耗时检查](skills/gs-agent-desktop/scripts/check_desktop.py) · [后台控件操作](skills/gs-agent-desktop/scripts/background_controls.py)
 
 ## gs-Lean Code
 

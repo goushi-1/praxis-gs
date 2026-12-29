@@ -1,0 +1,107 @@
+diff --git a/crates/ffi/src/commands/snapshot.rs b/crates/ffi/src/commands/snapshot.rs
+--- a/crates/ffi/src/commands/snapshot.rs
++++ b/crates/ffi/src/commands/snapshot.rs
+@@ -72,10 +72,53 @@
+     out: *mut *mut c_char,
+ ) -> AdResult {
++    unsafe {
++        snapshot_impl(adapter, Owner::App(app), surface, max_depth, interactive_only, compact, out)
++    }
++}
++
++// Praxis GS extension for agent-desktop v1.4.1. Keep ad_snapshot and ABI 7 intact.
++enum Owner {
++    App(*const c_char),
++    Window(u32),
++}
++
++/// Windows only. Observe one decimal HWND as a compact interactive window snapshot.
++/// The returned envelope and its ownership follow ad_snapshot, including errors.
++///
++/// # Safety
++/// The adapter must be live on its owning thread and out must be writable.
++/// Free every non-null output with this same library's ad_free_string.
++#[cfg(target_os = "windows")]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn ad_gs_snapshot_window_v1(
++    adapter: *const AdAdapter,
++    hwnd: u32,
++    out: *mut *mut c_char,
++) -> AdResult {
++    unsafe { snapshot_impl(adapter, Owner::Window(hwnd), 0, 10, true, true, out) }
++}
++
++unsafe fn snapshot_impl(
++    adapter: *const AdAdapter,
++    owner: Owner,
++    surface: i32,
++    max_depth: u8,
++    interactive_only: bool,
++    compact: bool,
++    out: *mut *mut c_char,
++) -> AdResult {
+     guard_non_null!(out, c"out is null");
+     unsafe { *out = ptr::null_mut() };
+     trap_panic(|| {
+         guard_non_null!(adapter, c"adapter is null");
+
+-        let app_filter = unsafe { decode_optional_filter!(app, "app") };
++        let (app_filter, window_id) = match owner {
++            Owner::App(app) => (unsafe { decode_optional_filter!(app, "app") }, None),
++            Owner::Window(0) => {
++                crate::error::set_last_error_static(AdResult::ErrInvalidArgs, c"invalid HWND");
++                return AdResult::ErrInvalidArgs;
++            }
++            Owner::Window(hwnd) => (None, Some(format!("w-{hwnd}"))),
++        };
+
+         let core_surface = match snapshot_surface_from_c(surface, "surface") {
+@@ -99,3 +142,3 @@
+             app: app_filter,
+-            window_id: None,
++            window_id,
+             max_depth,
+diff --git a/crates/windows/src/tree/walk/cache.rs b/crates/windows/src/tree/walk/cache.rs
+--- a/crates/windows/src/tree/walk/cache.rs
++++ b/crates/windows/src/tree/walk/cache.rs
+@@ -170,10 +170,40 @@
+     pub fn policy_for_root(root: &UIAElement) -> CachePolicy {
+         match root.0.get_process_id() {
++            // Praxis GS. Native Win32 containers may still require expensive
++            // cross-process reads through client-side UIA proxies.
++            Ok(pid) if native_control_container(root, pid) => CachePolicy::Batch,
+             Ok(target_pid) => policy_for(
+                 &read_one(root, TreeProperty::ProviderDescription),
+                 target_pid,
+             ),
+             Err(_) => CachePolicy::Batch,
+         }
+     }
++
++    // Use structural evidence only. A failed probe leaves the upstream policy
++    // in charge. Cache requests still cover one element on the current walk.
++    fn native_control_container(root: &UIAElement, pid: u32) -> bool {
++        use windows_sys::Win32::Foundation::HWND;
++        use windows_sys::Win32::UI::WindowsAndMessaging::{
++            GW_CHILD, GetWindow, GetWindowThreadProcessId,
++        };
++
++        if pid == 0 || !root.0.get_framework_id().is_ok_and(|id| id == "Win32") {
++            return false;
++        }
++        let Ok(handle) = root.0.get_native_window_handle() else {
++            return false;
++        };
++        let raw: isize = handle.into();
++        let hwnd = raw as HWND;
++        let same_owner = |window: HWND| {
++            let mut owner = 0;
++            // SAFETY: only USER32 validates the opaque HWND, owner is writable.
++            !window.is_null()
++                && unsafe { GetWindowThreadProcessId(window, &mut owner) } != 0
++                && owner == pid
++        };
++        // SAFETY: one non-mutating query. No traversal or saved handles.
++        same_owner(hwnd) && same_owner(unsafe { GetWindow(hwnd, GW_CHILD) })
++    }
+ }
