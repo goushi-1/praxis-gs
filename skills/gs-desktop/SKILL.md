@@ -1,6 +1,6 @@
 ---
 name: gs-desktop
-description: "在 Windows 上维护 Vercel agent-desktop，核对程序与技能版本，诊断权限、重复调用和等待耗时，设计可复测的桌面工作流。普通桌面操作沿用现有工具。"
+description: "在 Windows 上维护 Vercel agent-desktop，核对版本、诊断权限和调用耗时，优化后台点击与复选框操作并验证焦点和准确率。普通桌面操作沿用现有工具。"
 ---
 
 # gs-Desktop
@@ -22,6 +22,29 @@ description: "在 Windows 上维护 Vercel agent-desktop，核对程序与技能
 - 已知目标时先试 `find`。大窗口可先看 `snapshot --skeleton` 再用 `--root` 看局部。比较输出大小和实测时间。返回更少的文字并不保证底层少遍历。界面变化后重新获取受影响的引用，多个同名窗口先查对应实例。
 - 步骤固定、无需中途判断时才用 `batch`。逐项检查 `ok`、执行状态和未开始项。批处理不会自动撤销前面成功的动作。后一步需要使用前一步新建的引用时分开执行。能用明确状态判断完成时，用有期限的等待，保留超时证据。
 - 操作可能已送达时先查结果。结合当前版本的 `disposition` 判断能否重试，避免二次提交或反向切换。前台输入、截图、剪贴板及跨权限操作仍受用户授权约束。验证目标程序的副作用，例如核对导出文件及未选对象。后台状态检查无法证明实际控件可用。
+
+## 后台点击与勾选
+
+在有操作授权的 Windows 窗口里选择最短的可验证路径。保留 agent-desktop 的默认后台语义操作、引用复核、交互锁和前台保护。不要添加 `--headed`、强制切前台、模拟鼠标或缩短保护时间。若应用自己抢焦点或只支持物理输入，停止并说明限制。
+
+1. 单个目标已有刚观察到的唯一引用，且窗口、会话及控件未变时，直接用 `click`、`check` 或 `uncheck` 加完整引用。界面明确显示已达目标时省去写入。状态不明时用指定目标状态的命令，避免反复 `toggle`。
+2. 缺少引用时，先按窗口、角色和准确名称定位。单步可用 `find --window-id … --role … --name … --exact`，检查唯一且未截断。若需确认窗口归属或控件状态，用窗口快照。单个新目标通常没有批量收益。
+3. 同一稳定窗口里有多个互不影响的低风险目标时，共用一次完整观察。若已有合格引用，直接构造 `batch --stop-on-error`。若按名称开始，可用下方脚本。弹窗、导航、提交、重建控件或需要判断上一步结果时，拆开操作，每步验证后重新定位。
+
+### 按名称执行一组操作
+
+[background_controls.py](scripts/background_controls.py) 适用于 agent-desktop 1.4.1 的 Windows 输出。先用下节方法确认 `$exe`，从目标窗口获取实际 `window.id` 和 `app`。以下示例只预检。仅在已获授权、确认互不影响且要实际执行时追加 `--apply`，执行时会重新预检。
+
+```powershell
+python -B scripts/background_controls.py --exe $exe --app 'Example.exe' --window-id 'w-1234' --independent `
+  --action check 'Show preview' --action uncheck 'Show audio'
+```
+
+- 支持 `click` 按钮、`check` 和 `uncheck` 复选框，每次 1–8 个不同控件。多项需显式传入 `--independent`。脚本从同一次窗口快照中按角色和完整名称精确匹配。任一目标缺失、重名、不可用或引用异常时，整组预检停止。不会把窗口文本拼进命令执行。
+- 输出 `results` 与输入同序。`planned` 仅预检。`observed_checked` 表示快照明确显示已勾选，省去本次写入。`already_in_state` 和 `state_verified` 分别表示程序确认无需操作或已达到指定状态。按钮的 `verify_effect` 需要再查应用结果。退出码 0 只表示脚本按计划完成。
+- 退出码 2 时查错误。出现 `unknown` 或 `recheck_before_retry: true` 时，检查所有可能受影响的控件及实际结果，切勿重放整组。应用执行期间出现的新变化仍可能引起部分失败。
+
+复测时交替执行逐条和合批路径，计入启动、观察和操作耗时。分开报告整组耗时、每步均摊值、真正的状态变化和免写次数。用应用侧事件或结果核对顺序、邻近控件及短暂激活。
 
 ## 可选检查脚本
 

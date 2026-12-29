@@ -1,0 +1,138 @@
+"""Plan or apply independent semantic actions in one known, stable Windows window."""
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess
+
+
+CONTROLS = {"click": ("button", "Click"), "check": ("checkbox", "Toggle"),
+            "uncheck": ("checkbox", "Toggle")}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def run(exe, command, *args):
+    proc = subprocess.run([exe, command, *args], stdin=subprocess.DEVNULL, capture_output=True,
+                          timeout=70 if command == "batch" else 15,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    result = json.loads(proc.stdout)
+    if proc.returncode or result.get("ok") is not True:
+        code = (result.get("error") or {}).get("code", "unknown")
+        raise ValueError(f"{command} failed: {code}")
+    require(result["command"] == command, "wrong response command")
+    return result["data"]
+
+
+def walk(node):
+    yield node
+    for child in node.get("children", []):
+        yield from walk(child)
+
+
+def plan(exe, window, app, actions, independent):
+    require(re.fullmatch(r"w-[1-9][0-9]*", window) and app.strip(), "specify one window and app")
+    require(1 <= len(actions) <= 8, "expected 1 to 8 actions")
+    require(len(actions) == 1 or independent, "confirm independent actions with --independent")
+    require(all(cmd in CONTROLS and name.strip() for cmd, name in actions), "invalid action or name")
+    snap = run(exe, "snapshot", "--window-id", window, "-i", "--compact")
+    require(snap["complete"] is True and snap["window"]["id"] == window and snap["app"] == app,
+            "incomplete snapshot or wrong window/app")
+    sid = snap["snapshot_id"]
+    require(re.fullmatch(r"s[a-z0-9]+", sid), "invalid snapshot id")
+    nodes = list(walk(snap["tree"]))
+    seen, jobs, results = set(), [], []
+    for i, (cmd, name) in enumerate(actions):
+        role, capability = CONTROLS[cmd]
+        matches = [n for n in nodes if n.get("role") == role and n.get("name") == name]
+        require(len(matches) == 1, f"target {i}: missing or ambiguous")
+        node = matches[0]
+        ref = node.get("ref_id", "")
+        require(re.fullmatch(rf"@{sid}:e[0-9]+", ref) and ref not in seen,
+                f"target {i}: missing, stale or repeated ref")
+        seen.add(ref)
+        states = node.get("states", [])
+        available = node.get("available_actions", [])
+        require(isinstance(available, list) and capability in available and isinstance(states, list)
+                and not {"disabled", "offscreen", "hidden", "mixed", "indeterminate"}.intersection(states),
+                f"target {i}: unavailable or indeterminate")
+        # An absent state list alone does not prove that a checkbox is clear.
+        if cmd == "check" and "checked" in states:
+            results.append("observed_checked")
+        else:
+            jobs.append((i, cmd, ref))
+            results.append("planned")
+    return jobs, results
+
+
+def outcome(cmd, data):
+    require(data["action"] == cmd, "wrong action")
+    delivery = data["disposition"]["delivery"]
+    if cmd == "click":
+        require(delivery in ("delivered_verified", "delivered_unverified"), "uncertain click")
+        return "verify_effect"
+    post = data["post_state"]
+    states = post.get("states", [])
+    already = delivery == "not_delivered" and any(
+        step.get("label") == "AlreadyInState" and step.get("outcome") == "skipped"
+        and step.get("verified") is True for step in data.get("steps", []))
+    require((delivery == "delivered_verified" or already) and post["role"] == "checkbox"
+            and post["enabled"] is True and post["offscreen"] is False and isinstance(states, list)
+            and not {"mixed", "indeterminate"}.intersection(states)
+            and ("checked" in states) == (cmd == "check"), "unconfirmed checkbox state")
+    return "already_in_state" if already else "state_verified"
+
+
+def execute(exe, jobs, results):
+    if len(jobs) == 1:
+        i, cmd, ref = jobs[0]
+        results[i] = outcome(cmd, run(exe, cmd, ref))
+        return
+    entries = [{"command": cmd, "args": {"ref_id": ref}} for _, cmd, ref in jobs]
+    batch = run(exe, "batch", "--stop-on-error", json.dumps(entries, separators=(",", ":")))
+    rows = batch["results"]
+    require(batch["total_entries"] == len(jobs) == len(rows), "unexpected batch size")
+    for j, ((i, cmd, _), row) in enumerate(zip(jobs, rows)):
+        require(row["index"] == j and row["command"] == cmd and row["execution"] == "completed"
+                and row["ok"] is True, f"target {i}: failed or not completed")
+        results[i] = outcome(cmd, row["data"])
+    require(batch["completed_entries"] == len(jobs) and batch["not_started_entries"] == 0
+            and not batch.get("stopped"), "incomplete batch")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--exe", type=Path, required=True, help="Trusted native EXE, absolute path")
+    parser.add_argument("--window-id", required=True)
+    parser.add_argument("--app", required=True, help="Exact app field in the window snapshot")
+    parser.add_argument("--action", action="append", nargs=2, required=True,
+                        metavar=("click|check|uncheck", "EXACT_NAME"))
+    parser.add_argument("--independent", action="store_true", help="No step depends on earlier effects")
+    parser.add_argument("--apply", action="store_true", help="Send actions (default: only inspect)")
+    args = parser.parse_args()
+    exe = args.exe
+    if not exe.is_absolute() or exe.suffix.lower() != ".exe" or not exe.is_file():
+        parser.error("expected an absolute path to an existing .exe")
+
+    report = {"apply": args.apply, "results": []}
+    dispatch = False
+    try:
+        jobs, results = plan(exe, args.window_id, args.app, args.action, args.independent)
+        report["results"] = results
+        if args.apply and jobs:
+            dispatch = True
+            for i, _, _ in jobs:
+                results[i] = "unknown"
+            execute(exe, jobs, results)
+    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError, AttributeError) as exc:
+        report["error"] = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+        report["recheck_before_retry"] = dispatch
+    print(json.dumps(report))
+    return 2 if "error" in report else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,145 @@
+import importlib.util
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+
+SCRIPT = Path(__file__).parent / "skills/gs-desktop/scripts/background_controls.py"
+SPEC = importlib.util.spec_from_file_location("background_controls", SCRIPT)
+controls = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(controls)
+
+
+def button(name="Run", ref="@s1:e1"):
+    return dict(name=name, role="button", available_actions=["Click"], ref_id=ref)
+
+
+def checked():
+    return dict(action="check", disposition={"delivery": "delivered_verified"},
+                post_state=dict(role="checkbox", states=["checked"], enabled=True, offscreen=False))
+
+
+def entry(index, action, **fields):
+    data = checked() if action == "check" else dict(
+        action="click", disposition={"delivery": "delivered_unverified"})
+    return dict(index=index, command=action, ok=True, execution="completed", data=data) | fields
+
+
+class BackgroundControls(unittest.TestCase):
+    def setUp(self):
+        self.box = dict(name="Sound", role="checkbox", available_actions=["Toggle"], ref_id="@s1:e3")
+        self.nodes = [button(), button("Run copy", "@s1:e2"), self.box]
+        self.snap = dict(complete=True, window={"id": "w-7"}, app="Probe.exe", snapshot_id="s1",
+                         tree={"children": self.nodes})
+        self.batch = dict(total_entries=2, completed_entries=2, not_started_entries=0,
+                          results=[entry(0, "click"), entry(1, "check")])
+        self.ops = [("click", "Run"), ("check", "Sound")]
+
+    def invoke(self, actions=None, *, apply=True, independent=True, response=None):
+        argv = ["gs", "--exe", "C:/tool.exe", "--window-id", "w-7", "--app", "Probe.exe"]
+        for cmd, label in actions or self.ops:
+            argv.extend(["--action", cmd, label])
+        if independent:
+            argv.append("--independent")
+        if apply:
+            argv.append("--apply")
+        output = io.StringIO()
+        with patch.object(sys, "argv", argv), patch.object(sys, "stdout", output), \
+                patch.object(Path, "is_absolute", return_value=True), \
+                patch.object(Path, "is_file", return_value=True), \
+                patch.object(controls, "run", side_effect=[self.snap, response or self.batch]) as run:
+            code = controls.main()
+        report = json.loads(output.getvalue())
+        self.assertEqual(code, 2 if "error" in report else 0)
+        return report, [call.args[1:] for call in run.call_args_list]
+
+    def test_default_only_observes(self):
+        report, calls = self.invoke(apply=False)
+        self.assertEqual(calls, [("snapshot", "--window-id", "w-7", "-i", "--compact")])
+        self.assertEqual(report["results"], ["planned", "planned"])
+
+    def test_one_snapshot_one_headless_batch_and_no_blind_click_success(self):
+        report, calls = self.invoke()
+        self.assertEqual(report["results"], ["verify_effect", "state_verified"])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][:-1], ("batch", "--stop-on-error"))
+        self.assertEqual(json.loads(calls[1][-1]), [
+            {"command": "click", "args": {"ref_id": "@s1:e1"}},
+            {"command": "check", "args": {"ref_id": "@s1:e3"}}])
+
+    def test_unsupported_or_dependent_requests_cannot_dispatch(self):
+        for ops, flag in [(self.ops, False), ([("toggle", "Sound")], True),
+                          ([("check", " ")], True), (self.ops * 5, True)]:
+            report, calls = self.invoke(ops, independent=flag)
+            self.assertFalse(report["recheck_before_retry"])
+            self.assertEqual(calls, [])
+
+    def test_snapshot_scope_and_completeness(self):
+        for key, value in (("window", {"id": "w-70"}), ("app", "Other.exe"), ("complete", False)):
+            with patch.dict(self.snap, {key: value}):
+                report, calls = self.invoke()
+                self.assertFalse(report["recheck_before_retry"])
+                self.assertEqual(len(calls), 1)
+
+    def test_second_target_preflight_before_first_click(self):
+        for change in ({"name": "Sound copy"}, {"role": "button"}, {"available_actions": []},
+                       {"ref_id": "@s2:e3"}, {"ref_id": "@s1:e1"}, {"states": ["disabled"]},
+                       {"states": ["offscreen"]}, {"states": ["checked", "mixed"]}):
+            with patch.dict(self.box, change):
+                report, calls = self.invoke()
+                self.assertFalse(report["recheck_before_retry"])
+                self.assertEqual(len(calls), 1)
+        self.nodes.append(self.box.copy())
+        self.assertEqual(len(self.invoke()[1]), 1)
+
+    def test_observed_checked_elides_only_that_write(self):
+        self.box["states"] = ["checked"]
+        report, calls = self.invoke(response=entry(0, "click")["data"])
+        self.assertEqual(calls[1:], [("click", "@s1:e1")])
+        self.assertEqual(report["results"], ["verify_effect", "observed_checked"])
+        self.assertEqual(len(self.invoke(self.ops[1:])[1]), 1)
+
+    def test_absent_states_do_not_skip_uncheck_and_native_noop_needs_proof(self):
+        data = checked()
+        data["post_state"].pop("states")
+        data.update(action="uncheck", disposition={"delivery": "not_delivered"})
+        args = [("uncheck", "Sound")]
+        self.assertTrue(self.invoke(args, response=data)[0]["recheck_before_retry"])
+        data["steps"] = [dict(label="AlreadyInState", verified=True, outcome="skipped")]
+        report, calls = self.invoke(args, response=data)
+        self.assertEqual(calls[1], ("uncheck", "@s1:e3"))
+        self.assertEqual(report["results"], ["already_in_state"])
+
+    def test_partial_or_malformed_batch_never_replayed(self):
+        for change in ({"ok": False}, {"execution": "not_started"}, {"index": 0},
+                       {"command": "click"}, {"data": {}}, {"data": checked() | {"post_state": {}}}):
+            with patch.dict(self.batch["results"][1], change):
+                report, calls = self.invoke()
+                self.assertTrue(report["recheck_before_retry"])
+                self.assertEqual(report["results"], ["verify_effect", "unknown"])
+                self.assertEqual(len(calls), 2)
+        for bad in ({"not_started_entries": 1}, {"completed_entries": 1}, {"results": []},
+                    {"stopped": {"index": 1}}):
+            with patch.dict(self.batch, bad):
+                self.assertTrue(self.invoke()[0]["recheck_before_retry"])
+
+    def test_uncertain_delivery_or_timeout_requires_observation(self):
+        for data in ({"action": "click", "disposition": {"delivery": "not_delivered"}},
+                     subprocess.TimeoutExpired("click", 15)):
+            report, calls = self.invoke(self.ops[:1], response=data)
+            self.assertTrue(report["recheck_before_retry"])
+            self.assertEqual(len(calls), 2)
+
+    def test_wrong_checkbox_state_rejected(self):
+        for state in ([], ["mixed"], ["checked", "indeterminate"]):
+            data = checked()
+            data["post_state"]["states"] = state
+            self.assertTrue(self.invoke(self.ops[1:], response=data)[0]["recheck_before_retry"])
+
+
+if __name__ == "__main__":
+    unittest.main()

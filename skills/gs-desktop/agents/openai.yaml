@@ -1,4 +1,4 @@
 interface:
   display_name: "gs-Desktop"
-  short_description: "核对 Windows 上的 agent-desktop 版本，诊断状态目录与桌面工作流耗时"
+  short_description: "核对 Windows 上的 agent-desktop 版本和权限，优化后台点击与勾选"
   default_prompt: "用 $gs-desktop 检查本机 agent-desktop 的版本和可用性，确认是否有稳定更新，分清启动开销和真实任务耗时。先报告建议，保留现有配置。"
