@@ -22,6 +22,7 @@ with patch.dict(sys.modules, background_controls=controls):
 
 class NativeControlTests(unittest.TestCase):
     def setUp(self):
+        self.guard = self.enterContext(patch.object(module, "check_background_window"))
         env = patch.dict(os.environ, AGENT_DESKTOP_SESSION="", AGENT_DESKTOP_AGENT_ID="", AGENT_DESKTOP_TRACE="")
         env.start()
         self.addCleanup(env.stop)
@@ -94,6 +95,19 @@ class NativeControlTests(unittest.TestCase):
                     self.fail("missing extension accepted")
                 load.assert_called_once_with(str(path), winmode=0x800)
                 self.lib.ad_adapter_create.assert_not_called()
+
+    def test_direct_focus_risk_stops_before_click_or_toggle(self):
+        api = self.scoped(direct=True)
+        self.direct.side_effect = self.reply("snapshot", self.snap)
+        self.guard.side_effect = ValueError("inactive native window may take focus")
+        for verb, name in (("click", "Run"), ("check", "Sound"), ("uncheck", "Sound")):
+            report = api.single("w-9", "Demo.exe", verb, name, expected_pid=120, apply=True)
+            self.assertFalse(report["recheck_before_retry"])
+            self.assertIn("focus", report["error"])
+            self.assertEqual(report["results"], ["planned"])
+        self.assertEqual(self.guard.call_count, 3)
+        self.act.assert_not_called()
+        self.cli.assert_not_called()
 
     def test_direct_window_same_pid_unique_refs_no_subprocess(self):
         api = self.scoped(direct=True)

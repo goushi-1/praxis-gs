@@ -1,4 +1,6 @@
 """Plan or apply independent semantic actions in one known, stable Windows window."""
+import ctypes as C
+from functools import cache
 import json
 from pathlib import Path
 import re
@@ -12,6 +14,42 @@ CONTROLS = {"click": ("button", "Click"), "check": ("checkbox", "Toggle"),
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+class _GuiThreadInfo(C.Structure):
+    _fields_ = [("size", C.c_uint32), ("flags", C.c_uint32),
+                ("active", C.c_void_p), ("focus", C.c_void_p), ("capture", C.c_void_p),
+                ("menu", C.c_void_p), ("move", C.c_void_p), ("caret", C.c_void_p),
+                ("rect", C.c_int32 * 4)]
+
+
+@cache
+def _window_queries():
+    user = C.WinDLL("user32", winmode=0x800)
+    thread = user.GetWindowThreadProcessId
+    thread.argtypes = (C.c_void_p, C.POINTER(C.c_uint32))
+    thread.restype = C.c_uint32
+    child = user.GetWindow
+    child.argtypes = (C.c_void_p, C.c_uint32)
+    child.restype = C.c_void_p
+    info = user.GetGUIThreadInfo
+    info.argtypes = (C.c_uint32, C.POINTER(_GuiThreadInfo))
+    info.restype = C.c_int32
+    return thread, child, info
+
+
+def check_background_window(window):
+    # A native child press can activate an inactive top-level window even
+    # through a semantic action. Ask the target thread, never move focus.
+    hwnd = int(window[2:])
+    require(0 < hwnd <= 0xffffffff, "invalid window handle")
+    thread, child, info = _window_queries()
+    tid = thread(hwnd, None)
+    require(tid, "window closed before action")
+    if child(hwnd, 5):  # GW_CHILD. Windowless providers keep the normal policy.
+        state = _GuiThreadInfo(C.sizeof(_GuiThreadInfo))
+        require(info(tid, C.byref(state)), "cannot check target thread activity")
+        require(state.active == hwnd, "inactive native window may take focus")
 
 
 def run(exe, command, *args):
@@ -133,6 +171,7 @@ def perform(exe, window, app, actions, *, apply=False, independent=False):
         jobs, results = plan(exe, window, app, actions, independent)
         report["results"] = results
         if apply and jobs:
+            check_background_window(window)
             dispatch = True
             for i, _, _ in jobs:
                 results[i] = "unknown"

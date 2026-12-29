@@ -20,13 +20,14 @@ UPSTREAM = "newo-ether/blender-mcp"
 CONFIG = HOME / "config.toml"
 DEFAULT_SKILL = "gs-artifex"
 SKILL = HOME / "skills" / DEFAULT_SKILL
-# Only these published packages previously had unprefixed names.
+# Guard earlier package names, including the preview desktop package.
 PREVIOUS_NAMES = {
     DEFAULT_SKILL: ("artifex", "worldcraft"),
     "gs-code-to-video": ("code-to-video",),
     "gs-lean-code": ("lean-code",),
     "gs-scroll-story": ("scroll-story",),
     "gs-technique-study": ("technique-study",),
+    "gs-agent-desktop": ("gs-desktop",),
 }
 BRIDGE = HOME / "mcp/unreal-local/bridge.py"
 STATE = HOME / "artifex-managed.json"

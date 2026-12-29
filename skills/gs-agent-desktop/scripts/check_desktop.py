@@ -29,7 +29,7 @@ def stable(version):
 
 
 def fetch(url):
-    with urlopen(Request(url, headers={"User-Agent": "Praxis-GS-Desktop"}), timeout=10) as response:
+    with urlopen(Request(url, headers={"User-Agent": "Praxis-GS-Agent-Desktop"}), timeout=10) as response:
         return json.loads(response.read(2_000_000))
 
 
@@ -42,7 +42,7 @@ def github_release():
         if not limited:
             raise
         exc.close()
-        request = Request(RELEASES_PAGE + "latest", method="HEAD", headers={"User-Agent": "Praxis-GS-Desktop"})
+        request = Request(RELEASES_PAGE + "latest", method="HEAD", headers={"User-Agent": "Praxis-GS-Agent-Desktop"})
         with urlopen(request, timeout=10) as response:
             match = re.fullmatch(re.escape(RELEASES_PAGE + "tag/v") + r"([0-9]+\.[0-9]+\.[0-9]+)", response.geturl())
             require(response.status == 200 and match, "unconfirmed GitHub release redirect")

@@ -1,3 +1,4 @@
+import ctypes as C
 import importlib.util
 import io
 import json
@@ -8,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 
-SCRIPT = Path(__file__).parent / "skills/gs-desktop/scripts/background_controls.py"
+SCRIPT = Path(__file__).parent / "skills/gs-agent-desktop/scripts/background_controls.py"
 SPEC = importlib.util.spec_from_file_location("background_controls", SCRIPT)
 controls = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(controls)
@@ -29,8 +30,49 @@ def entry(index, action, **fields):
     return dict(index=index, command=action, ok=True, execution="completed", data=data) | fields
 
 
+class WindowActivity(unittest.TestCase):
+    def setUp(self):
+        self.thread = Mock(return_value=54)
+        self.child = Mock(return_value=19)
+        self.info = Mock()
+        self.enterContext(patch.object(controls, "_window_queries",
+                                       return_value=(self.thread, self.child, self.info)))
+
+    def test_native_child_rechecks_active_window_on_every_request(self):
+        active = iter([7, None, 8])
+
+        def read(tid, out):
+            state = C.cast(out, C.POINTER(controls._GuiThreadInfo)).contents
+            self.assertEqual(state.size, C.sizeof(controls._GuiThreadInfo))
+            self.assertEqual(tid, 54)
+            state.active = next(active)
+            return 1
+
+        self.info.side_effect = read
+        controls.check_background_window("w-7")
+        self.child.assert_called_once_with(7, 5)
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, "focus"):
+                controls.check_background_window("w-7")
+
+    def test_no_native_children_and_unavailable_thread(self):
+        self.child.return_value = None
+        controls.check_background_window("w-7")
+        self.info.assert_not_called()
+        self.child.return_value = 19
+        self.info.return_value = 0
+        with self.assertRaisesRegex(ValueError, "cannot check"):
+            controls.check_background_window("w-7")
+        self.thread.return_value = 0
+        with self.assertRaisesRegex(ValueError, "closed"):
+            controls.check_background_window("w-7")
+        with self.assertRaisesRegex(ValueError, "invalid"):
+            controls.check_background_window("w-4294967303")
+
+
 class BackgroundControls(unittest.TestCase):
     def setUp(self):
+        self.guard = self.enterContext(patch.object(controls, "check_background_window"))
         self.box = dict(name="Sound", role="checkbox", available_actions=["Toggle"], ref_id="@s1:e3")
         self.nodes = [button(), button("Run copy", "@s1:e2"), self.box]
         self.snap = dict(complete=True, window={"id": "w-7"}, app="Probe.exe", snapshot_id="s1",
@@ -62,6 +104,17 @@ class BackgroundControls(unittest.TestCase):
                 patch.object(Path, "is_file", return_value=True), patch.object(controls, "run", run):
             return controls.perform("C:/tool.exe", "w-7", "Probe.exe",
                                     self.ops if actions is None else actions, **flags)
+
+    def test_focus_risk_blocks_whole_batch_before_dispatch(self):
+        self.guard.side_effect = ValueError("inactive native window may take focus")
+        self.invoke(apply=False)
+        self.guard.assert_not_called()
+        report, calls = self.invoke()
+        self.guard.assert_called_once_with("w-7")
+        self.assertFalse(report["recheck_before_retry"])
+        self.assertIn("focus", report["error"])
+        self.assertEqual(report["results"], ["planned", "planned"])
+        self.assertEqual([c[0] for c in calls], ["snapshot"])
 
     def test_import_defaults_to_preview_and_matches_cli(self):
         run = Mock(side_effect=[self.snap, self.snap, self.batch])

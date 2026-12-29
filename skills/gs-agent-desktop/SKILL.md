@@ -1,9 +1,9 @@
 ---
-name: gs-desktop
+name: gs-agent-desktop
 description: "在 Windows 上维护 Vercel agent-desktop，核对版本、诊断权限和调用耗时，优化后台点击与复选框操作并验证焦点和准确率。普通桌面操作沿用现有工具。"
 ---
 
-# gs-Desktop
+# gs-agent desktop
 
 先弄清用户要更新程序、核对操作说明，还是缩短某个任务的完成时间。三者可以分别验证。沿用任务已有的工具选择和操作权限。
 
@@ -26,6 +26,8 @@ description: "在 Windows 上维护 Vercel agent-desktop，核对版本、诊断
 ## 后台点击与勾选
 
 在有操作授权的 Windows 窗口里选择最短的可验证路径。保留 agent-desktop 的默认后台语义操作、引用复核、交互锁和前台保护。不要添加 `--headed`、强制切前台、模拟鼠标或缩短保护时间。若应用自己抢焦点或只支持物理输入，停止并说明限制。
+
+两个 Python 辅助脚本在派发前还会复核目标线程。包含原生子窗口时，目标须是其所属线程的活动窗口。线程活动窗口可以在系统后台。遇到 `inactive native window may take focus`、线程状态不可读或窗口失效就停止，这次尚未发送动作。不要改用其他命令绕开检查。只读预检只确认控件匹配。没有原生子窗口时沿用上游策略，应用自行弹窗或激活仍需独立监测。
 
 1. 单个目标已有刚观察到的唯一引用，且窗口、会话及控件未变时，直接用 `click`、`check` 或 `uncheck` 加完整引用。界面明确显示已达目标时省去写入。状态不明时用指定目标状态的命令，避免反复 `toggle`。
 2. 缺少引用时，先按窗口、角色和准确名称定位。单步可用 `find --window-id … --role … --name … --exact`，检查唯一且未截断。若需确认窗口归属或控件状态，用窗口快照。单个新目标通常没有批量收益。
@@ -72,7 +74,7 @@ def preview_options(exe, window_id):
 
 - 已确认只有一个窗口时，用 `NativeControls(dll_path)`。观察和动作都在进程内完成。原生库按应用名观察，脚本核对返回的窗口 ID 与应用名。
 - 多个窗口或实例使用官方发布版时，用 `NativeControls(dll_path, window_exe=exe_path)`。上游 ABI 7 的 `ad_snapshot` 无法指定窗口，按窗口读取的原始控件树也不生成可操作引用。这里直接通过 EXE 执行一次 `snapshot --window-id`，由 DLL 用该次快照的完整引用执行 `ad_execute_by_ref`，省去动作进程。不会先按应用名试探或切换焦点。
-- 已有可信的[窗口扩展构建](references/window-build.md)时，可用 `NativeControls.from_window_build(dll_path, sha256=pinned_sha256)`。它直接在进程内按窗口 ID 观察并执行。对 7-Zip 的标准对话框，在一次遍历内批量读取控件属性，跨调用仍取新快照。只接受显式提供的独立可信摘要，不自动选择新库或回退到其他模式。官方 DLL 不含此扩展。
+- 已有可信的[窗口扩展构建](references/window-build.md)时，可用 `NativeControls.from_window_build(dll_path, sha256=pinned_sha256)`。它直接在进程内按窗口 ID 观察并执行。对能确认归属的 Win32 控件容器，在一次遍历内按元素批量读取属性，跨调用仍取新快照。只接受显式提供的独立可信摘要，不自动选择新库或回退到其他模式。官方 DLL 不含此扩展。
 - 需要会话、追踪、硬超时或进程隔离时，继续使用原有 EXE 方式。原生调用没有子进程超时隔离。使用原生接口期间保持工作环境和 `AGENT_DESKTOP_HOME` 不变。
 
 1. Python 3.11+ x64，使用来自 [上游 1.4.1 正式发布](https://github.com/vercel-labs/agent-desktop/releases/tag/v1.4.1) 的 `agent-desktop-ffi-v1.4.1-x86_64-pc-windows-msvc.zip`。压缩包 SHA-256 为 `50482de964c1dc1365d19ab3123a7ad04d008eb3b450042409cd0e94470e746b`。在用户管理的可信目录解压，使用其中 `lib/agent_desktop_ffi.dll` 的绝对路径。脚本在加载前核对 DLL 哈希，随后校验 ABI 7 和动作结构大小。其他版本需重新审查和实测。

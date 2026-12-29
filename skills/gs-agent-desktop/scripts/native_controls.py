@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 
-from background_controls import CONTROLS, outcome, plan, require, resolve_targets
+from background_controls import CONTROLS, check_background_window, outcome, plan, require, resolve_targets
 
 
 # Verified release archive and header links are in SKILL.md. No download or DLL discovery.
@@ -163,6 +163,7 @@ class NativeControls:
             if apply and jobs:
                 _check_scope()
                 require(self._home == os.getenv("AGENT_DESKTOP_HOME"), "snapshot namespace changed")
+                check_background_window(window)
                 _, verb, ref = jobs[0]
                 action = _Action(kind=KINDS[verb])
                 results[0] = "unknown"

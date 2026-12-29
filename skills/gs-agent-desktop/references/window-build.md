@@ -14,7 +14,15 @@ AdResult ad_gs_snapshot_window_v1(const struct AdAdapter *adapter, uint32_t hwnd
 
 每次请求只接受一个目标。脚本在取快照前后检查进程号，核对应用名、窗口、完整性和控件唯一性。实际写入仍由 `ad_execute_by_ref` 以后台策略执行。不缓存上次窗口的控件引用，不重发未知结果。应用仍可能自行激活，窗口关闭、重建、文档变化或出现弹窗后先重新确认。
 
-在原生选窗构建中，Windows 控件树的每次遍历还会检查根元素。只有进程名为 `7zG.exe` 且根窗口类为 `#32770` 时，才优先使用上游已有的 UI Automation 批量属性读取。仍向每个元素请求原定属性集，每次观察重新获取，勾选后执行原有的状态验证。其他进程、其他窗口类或无法确认时沿用上游选择。该策略只改变读取方式，窗口归属、权限和交互检查保持原样。本机实测范围为 7-Zip 26.06 的添加到压缩包对话框。
+每次遍历重新判断根元素。UI Automation 报告框架为 `Win32`、根窗口有原生句柄、根窗口和首个子窗口都属于提供该元素的进程时，使用上游已有的批量请求按元素读取本次遍历需要的属性。无需维护应用名、标题或窗口类清单。没有子窗口、信息不足、进程不符或其他框架时沿用上游的提供程序判断。
+
+属性不会跨请求复用。读取策略不授予操作权限，目标复核、交互锁、后台送达和勾选后验证保持原样。混合框架的窗口可能只对部分控件获益。遇到读取异常先停止并核对当前状态，再决定后续使用哪一种构建。
+
+### 后台操作的限制
+
+在两个同进程的自定义 Win32 窗口上，按下普通按钮或切换复选框都可能让尚无活动窗口的线程短暂成为前台。仅对比操作前后的窗口标识会漏报。为此，Python 辅助脚本在实际派发前读取目标线程的活动窗口。有原生子窗口时，只有它与目标顶层窗口一致才继续。这个检查只读取状态，不改变用户焦点。另一个仍处于后台的线程可以有自己的活动窗口。
+
+同一线程下有多个含原生子窗口的顶层窗口时，未在该线程内活动的窗口只能预检。上游排除的工具窗口仍可能返回 `WINDOW_NOT_FOUND`。不要切到前台或自动重放。对窗口自行激活的风险仍要监测系统前台事件。
 
 ## 可选构建
 
@@ -35,7 +43,7 @@ if ($LASTEXITCODE) { throw 'Patch failed' }
 $source = Join-Path $src 'crates\ffi\src\commands\snapshot.rs'
 if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ne '1DC8B80D453672F342FF5158987CD3DB3BE57074E3589F21F79DAC69DB868E30') { throw 'Unexpected snapshot source' }
 $cache = Join-Path $src 'crates\windows\src\tree\walk\cache.rs'
-if ((Get-FileHash -LiteralPath $cache -Algorithm SHA256).Hash -ne '3675F8F7EE676FC68734C17FA8778EB292AE6FB04440514D9E727E5A8991646C') { throw 'Unexpected cache policy' }
+if ((Get-FileHash -LiteralPath $cache -Algorithm SHA256).Hash -ne 'A6A143D8189AD399327CEBE249E1286287EE63BA3DFC77F43E81EF270D0A293A') { throw 'Unexpected cache policy' }
 $env:CARGO_TARGET_DIR = Join-Path $buildRoot 'target'
 $env:CARGO_PROFILE_RELEASE_FFI_OPT_LEVEL = '3'
 $env:CARGO_PROFILE_RELEASE_FFI_LTO = 'false'
@@ -73,4 +81,14 @@ with NativeControls.from_window_build(dll_path, sha256=pinned_sha256) as desktop
 
 ## 比较性能
 
-和同版本官方 EXE 快照加 DLL 执行的路径做交替对照，保持应用、窗口数量、动作方向和初始状态一致。分开统计快照、动作、独立回读、P50、P95 及中位绝对偏差。7-Zip 可在两个可取消的临时压缩对话框交替切换“Compress shared files”，同时回读另一窗口和邻近选项。不要提交压缩任务。启动期间的前台事件与操作期间的前台事件分开统计。
+将未修改的官方 EXE 作为原版。每次按窗口 ID 获取新快照并在独立进程中执行一个完整引用动作。与通用扩展交替运行，固定输入、窗口和操作方向。再用前一版扩展检查已有场景。按轮次调整先后顺序，分开记录初始化、快照、动作和独立读回。报告中位数、P95、命中率和前台事件。检查目标状态、另一窗口和邻近控件，并将启动阶段与后台操作阶段分开。
+
+本机 Windows x64 的两轮配对实测使用上游 1.4.1，官方 EXE 每次启动两个进程，扩展在 Python 进程内复用已初始化的适配器。每项每版 24 次，耗时包含新快照、单次动作及上游交互锁。表中单位为毫秒，降幅按中位数计算。独立读回、预热和应用启动另计。
+
+| 操作 | 官方中位数 | 通用版中位数 | 降幅 | 官方 P95 | 通用版 P95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 字符映射表点击滚动箭头 | 873.7 | 470.1 | 46.2% | 920.8 | 494.3 |
+| 字符映射表切换高级查看 | 967.2 | 435.7 | 55.0% | 1026.0 | 477.1 |
+| 7-Zip 切换压缩共享文件 | 1618.2 | 587.7 | 63.7% | 1705.7 | 621.7 |
+
+通用版 72 次均通过独立状态核对，其余窗口和相邻控件无误动。两款应用在启动阶段曾进入前台，操作阶段没有观测到目标抢占前台。数据反映这两款软件的完整调用路径，其他控件、宿主和工作负载需另行验证。

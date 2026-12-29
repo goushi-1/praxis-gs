@@ -64,18 +64,44 @@ diff --git a/crates/ffi/src/commands/snapshot.rs b/crates/ffi/src/commands/snaps
 diff --git a/crates/windows/src/tree/walk/cache.rs b/crates/windows/src/tree/walk/cache.rs
 --- a/crates/windows/src/tree/walk/cache.rs
 +++ b/crates/windows/src/tree/walk/cache.rs
-@@ -170,4 +170,14 @@
+@@ -170,10 +170,40 @@
      pub fn policy_for_root(root: &UIAElement) -> CachePolicy {
          match root.0.get_process_id() {
-+            // Praxis GS. 7-Zip's Win32 dialogs are expensive to read property by
-+            // property even with a client-side proxy. Batch the existing property
-+            // set per element on this walk only. Never share it across requests.
-+            Ok(target_pid)
-+                if root.0.get_classname().is_ok_and(|class| class == "#32770")
-+                    && crate::system::process_identity::process_image_name(target_pid.into())
-+                        .is_some_and(|image| image.eq_ignore_ascii_case("7zG.exe")) =>
-+            {
-+                CachePolicy::Batch
-+            }
++            // Praxis GS. Native Win32 containers may still require expensive
++            // cross-process reads through client-side UIA proxies.
++            Ok(pid) if native_control_container(root, pid) => CachePolicy::Batch,
              Ok(target_pid) => policy_for(
                  &read_one(root, TreeProperty::ProviderDescription),
+                 target_pid,
+             ),
+             Err(_) => CachePolicy::Batch,
+         }
+     }
++
++    // Use structural evidence only. A failed probe leaves the upstream policy
++    // in charge. Cache requests still cover one element on the current walk.
++    fn native_control_container(root: &UIAElement, pid: u32) -> bool {
++        use windows_sys::Win32::Foundation::HWND;
++        use windows_sys::Win32::UI::WindowsAndMessaging::{
++            GW_CHILD, GetWindow, GetWindowThreadProcessId,
++        };
++
++        if pid == 0 || !root.0.get_framework_id().is_ok_and(|id| id == "Win32") {
++            return false;
++        }
++        let Ok(handle) = root.0.get_native_window_handle() else {
++            return false;
++        };
++        let raw: isize = handle.into();
++        let hwnd = raw as HWND;
++        let same_owner = |window: HWND| {
++            let mut owner = 0;
++            // SAFETY: only USER32 validates the opaque HWND, owner is writable.
++            !window.is_null()
++                && unsafe { GetWindowThreadProcessId(window, &mut owner) } != 0
++                && owner == pid
++        };
++        // SAFETY: one non-mutating query. No traversal or saved handles.
++        same_owner(hwnd) && same_owner(unsafe { GetWindow(hwnd, GW_CHILD) })
++    }
+ }
