@@ -127,6 +127,34 @@ class BackgroundControls(unittest.TestCase):
 
         self.assertEqual(self.call_api(respond, ops, apply=True)["results"], ["verify_effect"])
 
+    def test_native_process_keeps_pipes_and_headless_arguments(self):
+        # Simulate the Windows flag on every test host.
+        with patch.object(subprocess, "DETACHED_PROCESS", 8, create=True), \
+                patch.object(subprocess, "run") as launch:
+            for command, args in (("snapshot", ("--window-id", "w-7", "-i", "--compact")),
+                                  ("click", ("@s1:e1",)), ("check", ("@s1:e3",)),
+                                  ("uncheck", ("@s1:e3",)), ("batch", ("--stop-on-error", "[]"))):
+                payload = {"command": command, "ok": True, "data": {"name": "选择"}}
+                launch.return_value = subprocess.CompletedProcess(
+                    [], 0, json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+                self.assertEqual(controls.run("tool.exe", command, *args), payload["data"])
+                launch.assert_called_with(
+                    ["tool.exe", command, *args], stdin=subprocess.DEVNULL, capture_output=True,
+                    timeout=70 if command == "batch" else 15, creationflags=8)
+
+    def test_failed_native_launch_and_uncertain_output_are_not_replayed(self):
+        for failure in (OSError("cannot start"), subprocess.TimeoutExpired("click", 15),
+                        subprocess.CompletedProcess([], 0, b"not json")):
+            snapshot = json.dumps(dict(command="snapshot", ok=True, data=self.snap)).encode()
+            with patch.object(Path, "is_absolute", return_value=True), \
+                    patch.object(Path, "is_file", return_value=True), \
+                    patch.object(subprocess, "run", side_effect=[
+                        subprocess.CompletedProcess([], 0, snapshot), failure]) as launch:
+                report = controls.perform("tool.exe", "w-7", "Probe.exe", self.ops[:1], apply=True)
+                self.assertTrue(report["recheck_before_retry"])
+                self.assertEqual(report["results"], ["unknown"])
+                self.assertEqual([call.args[0][1] for call in launch.call_args_list], ["snapshot", "click"])
+
     def test_default_only_observes(self):
         report, calls = self.invoke(apply=False)
         self.assertEqual(calls, [("snapshot", "--window-id", "w-7", "-i", "--compact")])

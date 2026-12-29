@@ -15,9 +15,11 @@ def require(condition, message):
 
 
 def run(exe, command, *args):
+    # Pipe the CLI's JSON directly. On Windows, avoid starting a hidden console
+    # for each snapshot and action. The native interaction policy is unchanged.
     proc = subprocess.run([exe, command, *args], stdin=subprocess.DEVNULL, capture_output=True,
                           timeout=70 if command == "batch" else 15,
-                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                          creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
     result = json.loads(proc.stdout)
     if proc.returncode or result.get("ok") is not True:
         code = (result.get("error") or {}).get("code", "unknown")
