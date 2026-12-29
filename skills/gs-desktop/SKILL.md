@@ -46,6 +46,26 @@ python -B scripts/background_controls.py --exe $exe --app 'Example.exe' --window
 
 复测时交替执行逐条和合批路径，计入启动、观察和操作耗时。分开报告整组耗时、每步均摊值、真正的状态变化和免写次数。用应用侧事件或结果核对顺序、邻近控件及短暂激活。
 
+### 在已有 Python 流程中连续操作
+
+若自动化脚本已经在运行，按名称操作多组控件时，优先在同一进程中导入一次 `background_controls.py`，每组调用一次 `perform`。这样可省去每组启动 Python 的耗时。每次调用仍执行一次新的窗口快照，重新核对全部目标。原生 EXE 继续负责发送操作和保护前台。无需常驻服务。若只做一次操作或已有刚取得的唯一引用，沿用前面的单步路径。
+
+以下示例假定已从该技能的可信 `scripts` 目录导入模块。`exe` 是已核对的绝对路径，`window_id` 来自本轮观察。默认只预检，实际操作时在已获授权的调用中传入 `apply=True`。
+
+```python
+from background_controls import perform
+
+def preview_options(exe, window_id):
+    report = perform(exe, window_id, "Example.exe",
+                     [("check", "Show preview"), ("uncheck", "Show audio")],
+                     independent=True)
+    if "error" in report:
+        raise RuntimeError(report)
+    return report["results"]
+```
+
+返回值与命令行 JSON 一致。只传布尔值和本轮确定的动作列表。出现错误就停止后续步骤，保留报告。遇到 `verify_effect` 先查应用结果，确认后再发下一组。不要跨调用缓存引用或直接重试。
+
 ## 可选检查脚本
 
 [check_desktop.py](scripts/check_desktop.py) 使用 Python 3.11+ 标准库。传入已确认来源的原生 EXE 绝对路径。以下示例适用于 Windows x64 的 npm 全局安装，在技能目录中执行。先对照实际启动脚本确认路径。

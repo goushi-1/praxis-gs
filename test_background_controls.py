@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 SCRIPT = Path(__file__).parent / "skills/gs-desktop/scripts/background_controls.py"
@@ -56,6 +56,76 @@ class BackgroundControls(unittest.TestCase):
         report = json.loads(output.getvalue())
         self.assertEqual(code, 2 if "error" in report else 0)
         return report, [call.args[1:] for call in run.call_args_list]
+
+    def call_api(self, run, actions=None, **flags):
+        with patch.object(Path, "is_absolute", return_value=True), \
+                patch.object(Path, "is_file", return_value=True), patch.object(controls, "run", run):
+            return controls.perform("C:/tool.exe", "w-7", "Probe.exe",
+                                    self.ops if actions is None else actions, **flags)
+
+    def test_import_defaults_to_preview_and_matches_cli(self):
+        run = Mock(side_effect=[self.snap, self.snap, self.batch])
+        dry = self.call_api(run, independent=True)
+        self.assertEqual(dry, self.invoke(apply=False)[0])
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(self.call_api(run, apply=True, independent=True), self.invoke()[0])
+        self.assertEqual(run.call_count, 3)
+
+    def test_import_rejects_truthy_strings_and_malformed_arguments(self):
+        run = Mock()
+        for flags in ({"apply": "false", "independent": True},
+                      {"apply": True, "independent": "no"}, {"apply": 1, "independent": True},
+                      {"apply": True}):
+            self.assertFalse(self.call_api(run, **flags)["recheck_before_retry"])
+        for invalid in ("click", [], ["Run"], [{"click": "Run"}], [("click", 2)], self.ops * 5):
+            self.assertFalse(self.call_api(run, invalid, apply=True, independent=True)["recheck_before_retry"])
+        run.assert_not_called()
+
+    def test_import_never_reuses_a_ref_across_calls(self):
+        fresh = dict(self.snap, snapshot_id="s2", tree={"children": [button(ref="@s2:e7")]})
+        data = entry(0, "click")["data"]
+        run = Mock(side_effect=[self.snap, data, fresh, data, dict(fresh, app="Other.exe")])
+        for ref in ("@s1:e1", "@s2:e7"):
+            self.assertEqual(self.call_api(run, self.ops[:1], apply=True)["results"], ["verify_effect"])
+            self.assertEqual(run.call_args.args[1:], ("click", ref))
+        report = self.call_api(run, self.ops[:1], apply=True)
+        self.assertFalse(report["recheck_before_retry"])
+        self.assertEqual([c.args[1] for c in run.call_args_list],
+                         ["snapshot", "click", "snapshot", "click", "snapshot"])
+
+    def test_import_does_not_reuse_checked_state_or_failed_results(self):
+        now_checked = dict(self.snap, tree={"children": [dict(self.box, states=["checked"])]})
+        run = Mock(side_effect=[now_checked, self.snap, subprocess.TimeoutExpired("check", 15),
+                                self.snap, checked()])
+        first = self.call_api(run, self.ops[1:], apply=True)
+        failed = self.call_api(run, self.ops[1:], apply=True)
+        self.assertEqual(first["results"], ["observed_checked"])
+        self.assertEqual(failed["results"], ["unknown"])
+        self.assertTrue(failed["recheck_before_retry"])
+        self.assertEqual(run.call_count, 3)
+        # A later caller makes a new decision, after checking the application independently.
+        final = self.call_api(run, self.ops[1:], apply=True)
+        self.assertEqual(final["results"], ["state_verified"])
+        self.assertEqual(failed["results"], ["unknown"])
+
+    def test_last_duplicate_in_nested_tree_blocks_entire_group(self):
+        self.nodes.extend([button("Other", "@s1:e8"), {"children": [button("Run", "@s1:e9")]}])
+        run = Mock(return_value=self.snap)
+        report = self.call_api(run, apply=True, independent=True)
+        self.assertIn("ambiguous", report["error"])
+        self.assertEqual(run.call_count, 1)
+
+    def test_caller_cannot_change_the_action_list_during_observation(self):
+        ops = [["click", "Run"]]
+
+        def respond(exe, command, *args):
+            if command == "snapshot":
+                ops[0][1] = "Run copy"
+                return self.snap
+            self.assertEqual((command, *args), ("click", "@s1:e1"))
+            return entry(0, "click")["data"]
+
+        self.assertEqual(self.call_api(respond, ops, apply=True)["results"], ["verify_effect"])
 
     def test_default_only_observes(self):
         report, calls = self.invoke(apply=False)

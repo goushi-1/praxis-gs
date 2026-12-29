@@ -1,5 +1,4 @@
 """Plan or apply independent semantic actions in one known, stable Windows window."""
-import argparse
 import json
 from pathlib import Path
 import re
@@ -35,19 +34,23 @@ def walk(node):
 
 def plan(exe, window, app, actions, independent):
     require(re.fullmatch(r"w-[1-9][0-9]*", window) and app.strip(), "specify one window and app")
-    require(1 <= len(actions) <= 8, "expected 1 to 8 actions")
     require(len(actions) == 1 or independent, "confirm independent actions with --independent")
-    require(all(cmd in CONTROLS and name.strip() for cmd, name in actions), "invalid action or name")
+    require(all(cmd in CONTROLS and isinstance(name, str) and name.strip() for cmd, name in actions),
+            "invalid action or name")
     snap = run(exe, "snapshot", "--window-id", window, "-i", "--compact")
     require(snap["complete"] is True and snap["window"]["id"] == window and snap["app"] == app,
             "incomplete snapshot or wrong window/app")
     sid = snap["snapshot_id"]
     require(re.fullmatch(r"s[a-z0-9]+", sid), "invalid snapshot id")
-    nodes = list(walk(snap["tree"]))
+    targets = {(CONTROLS[cmd][0], name): [] for cmd, name in actions}
+    for node in walk(snap["tree"]):
+        key = (node.get("role"), node.get("name"))
+        if key in targets:
+            targets[key].append(node)
     seen, jobs, results = set(), [], []
     for i, (cmd, name) in enumerate(actions):
         role, capability = CONTROLS[cmd]
-        matches = [n for n in nodes if n.get("role") == role and n.get("name") == name]
+        matches = targets[role, name]
         require(len(matches) == 1, f"target {i}: missing or ambiguous")
         node = matches[0]
         ref = node.get("ref_id", "")
@@ -103,7 +106,39 @@ def execute(exe, jobs, results):
             and not batch.get("stopped"), "incomplete batch")
 
 
+def perform(exe, window, app, actions, *, apply=False, independent=False):
+    """Run one group in the caller's Python process. Never retain a snapshot between calls.
+
+    Pass a list of (command, exact name) pairs. Check 'error' and verify click effects
+    in the application before issuing another group.
+    """
+    report = {"apply": apply is True, "results": []}
+    dispatch = False
+    try:
+        require(type(apply) is bool and type(independent) is bool, "flags must be booleans")
+        exe = Path(exe)
+        require(exe.is_absolute() and exe.suffix.lower() == ".exe" and exe.is_file(),
+                "expected an absolute path to an existing .exe")
+        require(isinstance(actions, (tuple, list)) and 1 <= len(actions) <= 8
+                and all(isinstance(pair, (tuple, list)) and len(pair) == 2 for pair in actions),
+                "expected 1 to 8 action pairs")
+        actions = tuple((cmd, name) for cmd, name in actions)
+        jobs, results = plan(exe, window, app, actions, independent)
+        report["results"] = results
+        if apply and jobs:
+            dispatch = True
+            for i, _, _ in jobs:
+                results[i] = "unknown"
+            execute(exe, jobs, results)
+    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError, AttributeError) as exc:
+        report["error"] = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+        report["recheck_before_retry"] = dispatch
+    return report
+
+
 def main():
+    import argparse
+
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--exe", type=Path, required=True, help="Trusted native EXE, absolute path")
     parser.add_argument("--window-id", required=True)
@@ -113,23 +148,8 @@ def main():
     parser.add_argument("--independent", action="store_true", help="No step depends on earlier effects")
     parser.add_argument("--apply", action="store_true", help="Send actions (default: only inspect)")
     args = parser.parse_args()
-    exe = args.exe
-    if not exe.is_absolute() or exe.suffix.lower() != ".exe" or not exe.is_file():
-        parser.error("expected an absolute path to an existing .exe")
-
-    report = {"apply": args.apply, "results": []}
-    dispatch = False
-    try:
-        jobs, results = plan(exe, args.window_id, args.app, args.action, args.independent)
-        report["results"] = results
-        if args.apply and jobs:
-            dispatch = True
-            for i, _, _ in jobs:
-                results[i] = "unknown"
-            execute(exe, jobs, results)
-    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError, AttributeError) as exc:
-        report["error"] = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
-        report["recheck_before_retry"] = dispatch
+    report = perform(args.exe, args.window_id, args.app, args.action,
+                     apply=args.apply, independent=args.independent)
     print(json.dumps(report))
     return 2 if "error" in report else 0
 

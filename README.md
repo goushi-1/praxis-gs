@@ -22,7 +22,7 @@ Praxis GS 是一个可按需安装的 Agent 技能库。每个 Skill 面向一�
 - `$gs-desktop 检查现有 agent-desktop 是否落后，定位状态读取失败的原因。保留当前版本和配置。`
 - `$gs-desktop 减少同一窗口的重复定位，比较后台点击和勾选耗时，检查误触和焦点变化。`
 
-独立的按钮和复选框可共用一次窗口快照，交由原生程序在后台按序执行。按名称操作的脚本默认只预检，实际执行需 `--apply`。需要中途判断时逐步操作。
+独立的按钮和复选框可共用一次窗口快照，交由原生程序在后台按序执行。命令行和 Python 接口默认只预检，实际执行需 `--apply` 或 `apply=True`。已有 Python 工作流可导入一次 `perform`，每组重新观察窗口，减少启动开销。需要中途判断时逐步操作。
 
 [技能入口与用法](skills/gs-desktop/SKILL.md) · [版本与耗时检查](skills/gs-desktop/scripts/check_desktop.py) · [后台控件操作](skills/gs-desktop/scripts/background_controls.py)
 
