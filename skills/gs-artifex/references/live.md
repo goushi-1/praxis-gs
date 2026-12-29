@@ -6,6 +6,14 @@
 
 只读检查可在排除连接问题后重试。写入超时先查目标状态和撤销记录，不自动重放。工具不覆盖的批量烘焙、后台构建、导入或确定性计算可按授权使用宿主脚本或 CLI，标明原因和结果。出错后先报告，不能以备用路径掩盖失败，不能借此放宽权限。另有工作中的宿主时避免争用、切换他人视图或覆盖未保存修改。
 
+## 重复验收同一工程
+
+需要多次验证同一操作时，优先复用项目已有的测试说明。记下如何确认实例就绪、最短操作、应变化与应保持的对象，以及能复查结果的文件或视图。先走通一例，收尾后确认所需证据仍可读取。
+
+例如只给左件换色，两件共享网格和材质。改后分别回读两件的材质绑定，核对左件变色、右件仍用原材质。若还要求保持实例关系，再核对网格是否仍共享。需要持久化时，在获准的副本里保存并复开。间接反光可能改变邻件像素，仅凭色差不能认定误改了材质。
+
+旧步骤失效时，先分清说明过期、工具无法操作和功能本身出错。参见[真实操作验证](https://github.com/cursor/plugins/blob/21a2ea88a5d73022a8f8079f6a710399e343113b/pstack/skills/create-verification-skill/SKILL.md#L25-L40)与[验证步骤维护](https://github.com/cursor/plugins/blob/21a2ea88a5d73022a8f8079f6a710399e343113b/pstack/skills/maintain-verification-skill/SKILL.md#L27-L35)。
+
 ## Blender
 
 优先使用当前安装的 blender-mcp、blender 及任务所需的 material-nodes、actions-fcurves、cameras-lights、linked-libraries 等专项指南。使用清单里实际可见的名称，缺少相关技能时说明影响。无需一次加载全部。
