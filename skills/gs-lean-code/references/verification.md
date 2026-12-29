@@ -6,6 +6,10 @@
 
 例如只移除词频工具的报表功能。报表依赖计数，计数依赖分词。保留分词、计数及两者的用例，检查包入口是否还在导入报表，单测“恰好出现两次的词在下限为二时仍入选”。如果改用另一种分词方式，还要重新核对缩写和大小写规则。
 
+精简共享逻辑时，写出改动赖以成立的前提，挑一条最容易打破它的路径。例如合并手动保存和自动保存时，关掉自动保存，编辑后等待原间隔，确认没有写入。再点一次保存，核对写入次数和内容。只比最终文件会漏掉多写一次的副作用。
+
+对反复出现的错误，先看能否让状态只由一处决定。用两种改动检验关键测试。一种破坏约定行为，测试应报错。另一种只改内部组织，行为不变时测试应通过。参见[影响范围](https://github.com/cursor/plugins/blob/21a2ea88a5d73022a8f8079f6a710399e343113b/pstack/skills/blast-radius/SKILL.md#L31-L37)、[行为测试](https://github.com/cursor/plugins/blob/21a2ea88a5d73022a8f8079f6a710399e343113b/pstack/skills/principle-test-behavior-not-implementation/SKILL.md#L9-L16)与[关闭功能时的检查](https://github.com/cursor/plugins/blob/21a2ea88a5d73022a8f8079f6a710399e343113b/dyl-stack/skills/dyl-mode/playbooks/feature.md#L7-L10)。
+
 ## 先建立可信的原版
 
 给关键能力各留一行记录。写清公开入口、输入与前置状态、必须观察的结果、可破坏它的最小改动、原版证据和候选证据。先分离保留与退出范围的断言。若一个测试同时覆盖两者，保留原测试，另建保留部分的检查并先在原版确认。

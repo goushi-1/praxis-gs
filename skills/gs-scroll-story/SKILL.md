@@ -13,4 +13,8 @@ description: "设计或排查由网页滚动位置驱动的连续叙事，处理
 
 正滚、回滚、越段直达和恢复历史位置，停稳在同一位置时核对画面、文案及键盘可达性。布局变化后重算范围。`b ≤ a`、用户偏好减弱动态效果或媒体失效时，将正文和操作放回文档流。
 
+布局改变时先明确恢复目标。要回到同一叙事进度，在变化前记下停稳的 `s`，新范围有效时用 `a′ + s × (b′ − a′)` 求回目标位置。若约定回到某段正文，按锚点核对可见内容。旧的滚动像素值未必仍对应原来的镜头。用户继续滚动时不要强制跳回。
+
+接点有叠层交互时，分别在切换前后用点击和键盘走一遍，核对实际命中的控件、可见焦点和结果。退场层即使完全透明也可能挡住下一步。参见[真实界面操作](https://github.com/cursor/plugins/blob/21a2ea88a5d73022a8f8079f6a710399e343113b/cursor-team-kit/skills/control-ui/SKILL.md#L10-L16)与[先测布局再复验](https://github.com/cursor/plugins/blob/21a2ea88a5d73022a8f8079f6a710399e343113b/dyl-stack/skills/dyl-mode/playbooks/bug-fix.md#L7-L10)。
+
 参考 [Cinematic Scroll 的制作规格](https://github.com/Motionsites-AI/cinematic-scroll/blob/31a0f83770e50f689eb3f6c6cd28430b2f31a47f/plugins/cinematic-scroll-websites/skills/cinematic-scroll-websites/references/craft.md#L3-L11)与[按时间平滑的案例](https://github.com/Motionsites-AI/cinematic-scroll/blob/31a0f83770e50f689eb3f6c6cd28430b2f31a47f/plugins/cinematic-scroll-websites/skills/cinematic-scroll-websites/references/prompts/knitwear.md#L59-L74)。
