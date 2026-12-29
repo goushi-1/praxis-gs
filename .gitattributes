@@ -1,1 +1,4 @@
 * text=auto eol=lf
+skills/gs-agent-desktop/bin/windows-x64/*.dll binary
+skills/gs-agent-desktop/bin/windows-x64/COPYRIGHT-library.html linguist-vendored
+skills/gs-agent-desktop/bin/windows-x64/THIRD-PARTY-NOTICES.txt linguist-vendored

@@ -1,6 +1,18 @@
 # Windows x64 原生窗口快照扩展
 
-适用于可信 Python 3.11+ x64 进程连续操作已确认的窗口。只需要官方二进制时，沿用 [官方 DLL 与 EXE 的组合](../SKILL.md)。不要覆盖官方 DLL 或注册全局服务。
+## 随包版本
+
+CC Switch 安装整个技能目录。对 Windows x64 Python 3.11+，直接使用[默认入口](../SKILL.md)或 `NativeControls()`。首次打开适配器时，以脚本自身位置为基准查找 [gs_agent_window.dll](../bin/windows-x64/gs_agent_window.dll)，验证文件 SHA-256 及 ABI 7，不搜索当前工作目录或 PATH，不接受外部环境指定 DLL。升级时更新整个技能，并关闭仍持有旧库的脚本进程。安装本身不执行 DLL。
+
+| 项目 | 内容 |
+| --- | --- |
+| 文件 | `bin/windows-x64/gs_agent_window.dll`，5,627,904 字节，Windows x64，未签名 |
+| SHA-256 | `029cc89e62846f09c799c7a41eda1131e294f86f8f49c4ad336f294435c6b85c` |
+| 补丁 SHA-256 | `48d90d5959d89a4975f18d69212e47843e8af4894706fb8209c91c28f7dd7b97` |
+| 基线 | Vercel agent-desktop 1.4.1，Rust 1.89.0 MSVC，`release-ffi` |
+| 许可和修改 | [Apache 2.0](../bin/windows-x64/LICENSE) · [修改与依赖声明](../bin/windows-x64/THIRD-PARTY-NOTICES.txt) · [Rust 标准库声明](../bin/windows-x64/COPYRIGHT-library.html) |
+
+这是 Praxis GS 基于上游的独立构建。只从可信仓库安装。摘要可发现文件缺失、损坏或脚本与库版本不一致。若脚本和库同时被替换，单靠随包摘要无法证明来源。系统策略拒绝加载、运行库缺失或平台不支持时应报告错误。不要关闭保护、忽略校验或重放已派发的操作。
 
 ## 能力边界
 
@@ -48,6 +60,8 @@ $env:CARGO_TARGET_DIR = Join-Path $buildRoot 'target'
 $env:CARGO_PROFILE_RELEASE_FFI_OPT_LEVEL = '3'
 $env:CARGO_PROFILE_RELEASE_FFI_LTO = 'false'
 $env:CARGO_PROFILE_RELEASE_FFI_CODEGEN_UNITS = '8'
+$env:CARGO_HOME = Join-Path $buildRoot 'cargo'
+$env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$buildRoot=/build", "--remap-path-prefix=$env:USERPROFILE=/user", '-Clink-arg=/Brepro') -join [char]31
 Push-Location -LiteralPath $src
 try {
     cargo +1.89.0 build --locked --profile release-ffi -p agent-desktop-ffi --target x86_64-pc-windows-msvc
@@ -61,9 +75,11 @@ $output = Join-Path $buildRoot 'gs_window_ffi.dll'
 Get-FileHash -LiteralPath $output -Algorithm SHA256
 ```
 
-使用 `release-ffi` 保留上游的 Rust 异常捕获边界。该构建只用于本机验证，技能不分发 DLL。将自己已审核构建的哈希单独记录在可信配置中。构建目录、工具链或依赖变化后，输出摘要可能不同。不要把来历不明的 DLL 与其自带摘要当作可信构建，也不要在加载时直接从待加载文件生成预期值。上游源码与许可见 [agent-desktop](https://github.com/vercel-labs/agent-desktop/blob/v1.4.1/LICENSE)。
+使用 `release-ffi` 保留上游的 Rust 异常捕获边界。随包版本在独立目录中使用锁文件离线构建，并映射构建路径。工具链、依赖或系统差异可能改变输出摘要。另行构建时独立审核和记录哈希，不要覆盖官方 DLL 或用待加载文件生成自己的校验值。上游源码与许可见 [agent-desktop](https://github.com/vercel-labs/agent-desktop/blob/v1.4.1/LICENSE)。
 
-## 使用
+维护随包版本时，同步更新 DLL、脚本固定摘要、此页和许可材料。检查 `cargo tree --locked --target x86_64-pc-windows-msvc -p agent-desktop-ffi --edges normal` 的变动及 Rust 工具链版权文件。对安装后的真实副本复测加载、快照、动作和后台焦点。
+
+## 另行构建时的调用
 
 从技能的 `scripts` 目录导入。调用者提供可信 DLL 的绝对路径、事先记录的哈希和已确认的目标。示例只预检，不执行写入。
 
@@ -80,6 +96,8 @@ with NativeControls.from_window_build(dll_path, sha256=pinned_sha256) as desktop
 多窗口时仍逐个调用。确需执行且已有授权时再传 `apply=True`。预检与实际执行各取一次新快照。点击返回 `verify_effect` 时独立核对实际效果。需要会话、追踪或硬超时隔离时使用官方 CLI。
 
 ## 比较性能
+
+以下计时来自同一补丁的前期验证构建（SHA-256 为 `8bd8dac5528621fbe937566b7a9f61e88fe0a9deccdf39422dd148cee67f6c6e`）。随包 DLL 重新构建以移除本机路径。下表保留历史对照，不能作为不同二进制文件的计时。
 
 将未修改的官方 EXE 作为原版。每次按窗口 ID 获取新快照并在独立进程中执行一个完整引用动作。与通用扩展交替运行，固定输入、窗口和操作方向。再用前一版扩展检查已有场景。按轮次调整先后顺序，分开记录初始化、快照、动作和独立读回。报告中位数、P95、命中率和前台事件。检查目标状态、另一窗口和邻近控件，并将启动阶段与后台操作阶段分开。
 
