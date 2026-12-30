@@ -12,11 +12,21 @@ def _pending(job):
     return "edit" in job and job["edit"].start_wait is not None
 
 
-def _priority(lane):
+def _start_head(job, now):
+    # Exactly once per wait, including heads that have not had a turn yet.
+    if "timeout" in job:
+        job["end"] = now + job["timeout"]
+
+
+def _priority(lane, now):
     job = lane[0]
     if _pending(job):
         return (0, job["edit"].end)
-    return (1, job.get("end", float("inf")))
+    # Keep the first turn in FIFO order with calls and new edits. Starting
+    # a clock must not move every fresh wait ahead of an earlier dispatch.
+    if "end" in job and (job["polls"] or job["end"] <= now):
+        return (1, job["end"])
+    return (2, 0)
 
 
 def _check_batch(task, result):
@@ -25,14 +35,9 @@ def _check_batch(task, result):
     limited = result["pause_reason"] == "limit"
     if not limited:
         task.paused = True
-    # The failed step can have uncertain delivery even if a previous step succeeded.
-    deliveries = {item["delivery"] for item in result["failures"].values()}
-    delivery = ("unknown" if "unknown" in deliveries else
-                "acknowledged" if "acknowledged" in deliveries or (result["invalid"] and result["writes"]) else
-                "confirmed" if result["writes"] else "not_sent")
     raise TaskError("batch_limit" if limited else "batch_paused",
                     "batch reached its write limit" if limited else "batch did not complete",
-                    batch=result, delivery=delivery, recheck_before_retry=not limited)
+                    batch=result, delivery=result["delivery"], recheck_before_retry=result["recheck_before_retry"])
 
 
 class Queue:
@@ -99,13 +104,16 @@ class Queue:
         results = {}
         completed = []
         try:
+            start = time.monotonic()
             lanes = OrderedDict(self.lanes)
+            for lane in lanes.values():
+                _start_head(lane[0], start)
             while lanes:
                 # Exactly one turn per selection, including unfinished waits and polls.
                 # Rotate after each turn to preserve FIFO and fairness between equal deadlines.
                 now = time.monotonic()
                 due = (lane for lane in lanes.values() if lane[0].get("next",0) <= now)
-                lane = min(due, key=_priority, default=None)
+                lane = min(due, key=lambda q: _priority(q, now), default=None)
                 if lane is None:
                     task.counts["queue_sleeps"] += 1
                     wake = min(q[0]["next"] for q in lanes.values())
@@ -117,11 +125,14 @@ class Queue:
                 task.ready()
                 check(not task.paused, "inspect conflicting task", "input_conflict")
                 if "edit" not in job:
+                    if "end" in job:
+                        check(now < job["end"], "queued observation deadline", "timeout")
                     # Verifying a window can itself be slow. Re-select before handing
-                    # control to a callback if a confirmation became due in the meantime.
+                    # control to a callback if a save is due or a wait has expired.
                     w.verify()
                     now = time.monotonic()
-                    if any(_pending(q[0]) and q[0]["next"] <= now for q in lanes.values()):
+                    if any((_pending(q[0]) and q[0]["next"] <= now) or
+                           ("end" in q[0] and q[0]["end"] <= now) for q in lanes.values()):
                         continue
                 if "edit" in job:
                     edit = job["edit"]
@@ -141,8 +152,6 @@ class Queue:
                     _check_batch(task, results[key])
                     check(not task.paused, "check the last delivery", "input_conflict")
                 else:
-                    if "end" not in job:
-                        job["end"] = now + job["timeout"]
                     ms = int((job["end"] - now)*1000)
                     check(ms>0, "queued observation deadline", "timeout")
                     job["polls"] += 1
@@ -162,7 +171,10 @@ class Queue:
                             raise
                         ready = False
                     now = time.monotonic()
-                    check(now <= job["end"], "queued observation deadline", "timeout")
+                    if now > job["end"]:
+                        # Discard the late observation. Re-select so an overdue save
+                        # wins the tie. The expired head fails before another verify.
+                        continue
                     if not ready:
                         next_probe = job["editor"].due if "editor" in job else 0
                         job["next"] = min(job["end"], next_probe or now+job["delay"])
@@ -174,7 +186,9 @@ class Queue:
                     results[key] = dict(status="ready" if "editor" in job else "observed",
                                         polls=job["polls"])
                 lane.popleft()
-                if not lane:
+                if lane:
+                    _start_head(lane[0], time.monotonic())
+                else:
                     del lanes[w.hwnd]
                 completed.append(key)
             return results

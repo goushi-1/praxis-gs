@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from desktop_task import TaskError, View, _box, _protected, _timeout, check, digest
+from desktop_task import TaskError, View, _box, _native_error, _protected, _timeout, check, digest
 
 
 @contextmanager
@@ -34,14 +34,16 @@ def _journal(path, plan_id):
               "checkpoint does not match the exact plan, process and window", "window_changed")
 
         def mark(key, state):
-            data["steps"][key] = state
+            # Publish the state to the live report only after the atomic replace.
+            updated = dict(data, steps={**data["steps"], key: state})
             fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".gs-checkpoint-")
             try:
                 with os.fdopen(fd, "w", encoding="utf8") as f:
-                    json.dump(data, f, sort_keys=True)
+                    json.dump(updated, f, sort_keys=True)
                     f.flush()
                     os.fsync(f.fileno())
                 os.replace(tmp, path)
+                data["steps"][key] = state
             finally:
                 if os.path.exists(tmp):
                     os.unlink(tmp)
@@ -79,6 +81,33 @@ class _BatchResult(dict):
     """Distinguish an applied built-in plan from arbitrary callback dictionaries."""
 
 
+def _issue(exc, reason):
+    if isinstance(exc, TaskError):
+        return dict(exc.info)
+    return TaskError(_native_error(exc), reason).info
+
+
+def _accept_batch(window, steps, completed):
+    """Keep final read failures separate from the outcomes of individual steps."""
+    persistent = [s for s in steps if s["id"] in completed and s.get("persistent", True)]
+    try:
+        final = window.inspect()
+        check(not final.partial, "incomplete final snapshot", "unavailable")
+    except Exception as exc:
+        return [s["id"] for s in persistent], _issue(exc, "final snapshot failed")
+
+    invalid, error = [], None
+    for step in persistent:
+        try:
+            if _satisfied(final, step):
+                continue
+        except Exception as exc:
+            if error is None:
+                error = dict(_issue(exc, "final comparison failed"), step=step["id"])
+        invalid.append(step["id"])
+    return invalid, error
+
+
 def batch(window, steps, checkpoint, *, apply=False, on_failure="pause", limit=None):
     """No replay. A pending step may transition to done only by observing its postcondition."""
     from desktop_task import KINDS, FIELDS
@@ -108,23 +137,44 @@ def batch(window, steps, checkpoint, *, apply=False, on_failure="pause", limit=N
                   and set(step["expect"])<=set(FIELDS), "explicit observable outcome required")
             View._validate(step["observe"])
     window.verify()
-    check(not apply or window.task.write, "read-only task", "permission")
+    check(not apply or (window.task.write and not window.task.paused), "read-only or paused task", "permission")
     if not apply:
         view = window.inspect()
         return dict(status="planned", items=[dict(id=s["id"], matches=view.query(s["where"],limit=2))
                                              for s in steps])
+    tokens = {s["id"]: digest(s["id"]) for s in steps}
     report, errors, completed = [], {}, set()
     writes = 0
     with _journal(checkpoint, digest([window.scope,window.title,steps])) as (records, mark):
+        def record(token, state):
+            try:
+                mark(token, state)
+            except Exception:
+                # A failed journal cannot safely authorize another write, even in skip mode.
+                window.task.paused = True
+                raise
+
         # One initial read covers every already-completed row. A successful
         # action leaves its own verified observation for the next precondition.
         # perform() still obtains a fresh qualified ref before every write.
-        current = window.inspect()
+        pending = [key for key, token in tokens.items() if records.get(token) == "pending"]
+        try:
+            current = window.inspect()
+        except Exception as exc:
+            if not pending:
+                raise
+            # A failed resume read cannot establish non-delivery of an earlier write.
+            window.task.paused = True
+            for key in pending:
+                errors[key] = dict(_issue(exc, "checkpoint inspection failed"),
+                                   delivery="unknown", recheck_before_retry=True)
+        initial_failed = bool(errors)
         for step in steps:
-            key = step["id"]
-            token = digest(key)
-            if limit is not None and writes>=limit:
+            if initial_failed or (limit is not None and writes >= limit):
                 break
+            key = step["id"]
+            token = tokens[key]
+            sent = False
             try:
                 check(set(step.get("needs",[]))<=completed, "dependency not completed", "unavailable")
                 past = records.get(token)
@@ -133,7 +183,7 @@ def batch(window, steps, checkpoint, *, apply=False, on_failure="pause", limit=N
                 elif _satisfied(current,step):
                     status = "observed"
                     if past!="done":
-                        mark(token,"done")
+                        record(token,"done")
                 elif past:
                     raise TaskError("unknown" if past=="pending" else "verification_failed",
                                     "recorded step diverged, inspect instead of replaying",
@@ -144,37 +194,56 @@ def batch(window, steps, checkpoint, *, apply=False, on_failure="pause", limit=N
                     if step["verb"]=="wait":
                         window.wait(where,lambda node: _matches(node,goal),timeout_ms=timeout)
                     else:
-                        window.perform(step["where"],step["verb"],value=step.get("value"),
-                                       expected=step.get("old"),plain=step.get("plain",False),
-                                       mode=step.get("mode","background"),timeout_ms=timeout,
-                                       observe=where,verify=lambda node: _matches(node,goal),
-                                       before_send=lambda:mark(token,"pending"))
-                        writes += 1
+                        try:
+                            receipt = window.perform(
+                                step["where"], step["verb"], value=step.get("value"),
+                                expected=step.get("old"), plain=step.get("plain", False),
+                                mode=step.get("mode", "background"), timeout_ms=timeout,
+                                observe=where, verify=lambda node: _matches(node, goal),
+                                before_send=lambda: record(token, "pending"))
+                        except TaskError as exc:
+                            # Only this call can add an uncertain dispatch. Reading a
+                            # pending checkpoint from an earlier run must not count again.
+                            writes += int(exc.info["delivery"] != "not_sent")
+                            raise
+                        sent = receipt["delivery"] != "not_sent"
+                        writes += int(sent)
                     current = window.latest
-                    mark(token,"done")
+                    record(token,"done")
                     status = "verified"
                 completed.add(key)
                 report.append(dict(id=key,status=status))
-            except TaskError as exc:
-                errors[key] = exc.info
+            except Exception as exc:
+                issue = errors[key] = _issue(exc, "batch step failed")
+                if sent:  # A confirmed write followed by a failed checkpoint.
+                    issue.update(delivery="acknowledged", recheck_before_retry=True)
+                    window.task.paused = True
+                elif not isinstance(exc, TaskError):
+                    window.task.paused = True
                 if (on_failure=="pause" or window.task.paused or records.get(token) or
-                        exc.code in {"permission","input_conflict","window_changed","unknown","verification_failed"}):
+                        issue["code"] in {"permission","input_conflict","window_changed","unknown","verification_failed"}):
                     break
-        final = window.inspect()
-        invalid = []
-        for s in steps:
-            if s["id"] not in completed or not s.get("persistent",True):
-                continue
-            try:
-                if not _satisfied(final,s):
-                    invalid.append(s["id"])
-            except TaskError:
-                invalid.append(s["id"])
-        complete = not invalid and len(completed) == len(steps)
+        invalid, final_error = ([], None) if initial_failed else _accept_batch(window, steps, completed)
+        failed_final = bool(invalid or final_error)
+        if failed_final:
+            window.task.paused = True
+        complete = not failed_final and len(completed) == len(steps)
+        deliveries = {item["delivery"] for item in errors.values()}
+        unresolved = any(records[tokens[key]] == "pending" for key in pending)
+        delivery = ("unknown" if unresolved or "unknown" in deliveries else
+                    "acknowledged" if "acknowledged" in deliveries or (failed_final and writes) else
+                    "confirmed" if writes else "not_sent")
+        checkpoints = {key: records[token] for key, token in tokens.items() if token in records}
         result = _BatchResult(status="complete" if complete else "paused",
-                              items=report, failures=errors, invalid=invalid, writes=writes)
+                              items=report, failures=errors, invalid=invalid, writes=writes,
+                              checkpoints=checkpoints, delivery=delivery)
+        if final_error:
+            # A read error's default delivery describes that read, not the writes.
+            final_error.pop("delivery", None)
+            result["final_error"] = final_error
         if not complete:
-            result["pause_reason"] = "failure" if errors else "invalid" if invalid else "limit"
+            result["pause_reason"] = "failure" if errors else "invalid" if failed_final else "limit"
+            result["recheck_before_retry"] = result["pause_reason"] != "limit"
         return result
 
 
