@@ -1,10 +1,38 @@
 """Cooperative desktop waits. All adapter calls stay on the task's owner thread."""
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 import time
 
 from desktop_task import TaskError, _timeout, check
+from desktop_flow import _BatchResult
+
+
+def _pending(job):
+    return "edit" in job and job["edit"].start_wait is not None
+
+
+def _priority(lane):
+    job = lane[0]
+    if _pending(job):
+        return (0, job["edit"].end)
+    return (1, job.get("end", float("inf")))
+
+
+def _check_batch(task, result):
+    if not isinstance(result, _BatchResult) or result["status"] == "complete":
+        return
+    limited = result["pause_reason"] == "limit"
+    if not limited:
+        task.paused = True
+    # The failed step can have uncertain delivery even if a previous step succeeded.
+    deliveries = {item["delivery"] for item in result["failures"].values()}
+    delivery = ("unknown" if "unknown" in deliveries else
+                "acknowledged" if "acknowledged" in deliveries or (result["invalid"] and result["writes"]) else
+                "confirmed" if result["writes"] else "not_sent")
+    raise TaskError("batch_limit" if limited else "batch_paused",
+                    "batch reached its write limit" if limited else "batch did not complete",
+                    batch=result, delivery=delivery, recheck_before_retry=not limited)
 
 
 class Queue:
@@ -71,90 +99,89 @@ class Queue:
         results = {}
         completed = []
         try:
-            while any(self.lanes.values()):
+            lanes = OrderedDict(self.lanes)
+            while lanes:
+                # Exactly one turn per selection, including unfinished waits and polls.
+                # Rotate after each turn to preserve FIFO and fairness between equal deadlines.
                 now = time.monotonic()
-                active = [lane for lane in self.lanes.values() if lane]
-                ready = [lane for lane in active if lane[0].get("next",0) <= now]
-                if not ready:
+                due = (lane for lane in lanes.values() if lane[0].get("next",0) <= now)
+                lane = min(due, key=_priority, default=None)
+                if lane is None:
                     task.counts["queue_sleeps"] += 1
-                    time.sleep(max(0, min(lane[0]["next"] for lane in active)-time.monotonic()))
+                    wake = min(q[0]["next"] for q in lanes.values())
+                    time.sleep(max(0, wake-time.monotonic()))
                     continue
-                # Service due confirmations before starting another non-preemptible call.
-                # Keep FIFO within each HWND and stable round-robin order for equal deadlines.
-                def deadline(lane):
-                    job = lane[0]
-                    edit = job.get("edit")
-                    if edit is not None and edit.start_wait is not None:
-                        return edit.end
-                    return job.get("end",float("inf"))
-
-                for lane in sorted(ready,key=deadline):
-                    job = lane[0]
-                    w, key = job["window"], job["name"]
-                    task.ready()
-                    check(not task.paused, "inspect conflicting task", "input_conflict")
-                    # A queued job is never allowed to switch to a replacement process.
-                    if "edit" in job:
-                        edit = job["edit"]
-                        if edit.started is None:
-                            edit.dispatch()
-                        result = edit.poll()
-                        if result is None:
-                            job["next"] = edit.next_poll
-                            task.counts["yielded_waits"] += 1
-                            continue
-                        results[key] = result
-                    elif "operation" in job:
-                        w.verify()
-                        results[key] = job["operation"](w)
-                        check(not task.paused, "check the last delivery", "input_conflict")
-                    else:
-                        w.verify()
-                        now = time.monotonic()
-                        if "end" not in job:
-                            job["end"] = now + job["timeout"]
-                        ms = int((job["end"] - now)*1000)
-                        check(ms>0, "queued observation deadline", "timeout")
-                        job["polls"] += 1
-                        task.counts["async_polls"] += 1
-                        try:
-                            if "editor" in job:
-                                ready = job["editor"].poll(ms)
-                            elif "panel" in job:
-                                ready = job["test"](job["panel"].read()) is True
-                            else:
-                                v = (w.refresh(job["subtree"],depth=job["depth"],timeout_ms=ms)
-                                     if job["subtree"] is not None else w.inspect(timeout_ms=ms))
-                                node = v.one(job["where"])
-                                ready = not v.partial and job["test"](node) is True
-                        except TaskError as err:
-                            if "editor" in job or err.code not in ("missing","unavailable"):
-                                raise
-                            ready = False
-                        now = time.monotonic()
-                        check(now <= job["end"], "queued observation deadline", "timeout")
-                        if not ready:
-                            due = job["editor"].due if "editor" in job else 0
-                            job["next"] = min(job["end"], due or now+job["delay"])
-                            job["delay"] = min(.25, job["delay"]*1.7)
-                            task.counts["yielded_waits"] += 1
-                            continue
+                job = lane[0]
+                w, key = job["window"], job["name"]
+                lanes.move_to_end(w.hwnd)
+                task.ready()
+                check(not task.paused, "inspect conflicting task", "input_conflict")
+                if "edit" not in job:
+                    # Verifying a window can itself be slow. Re-select before handing
+                    # control to a callback if a confirmation became due in the meantime.
+                    w.verify()
+                    now = time.monotonic()
+                    if any(_pending(q[0]) and q[0]["next"] <= now for q in lanes.values()):
+                        continue
+                if "edit" in job:
+                    edit = job["edit"]
+                    if edit.started is None:
+                        edit.dispatch()
+                        # Dispatch can take longer than another window's save deadline.
+                        # Its first poll is already due. Re-select from all window heads.
+                        continue
+                    result = edit.poll()
+                    if result is None:
+                        job["next"] = edit.next_poll
+                        task.counts["yielded_waits"] += 1
+                        continue
+                    results[key] = result
+                elif "operation" in job:
+                    results[key] = job["operation"](w)
+                    _check_batch(task, results[key])
+                    check(not task.paused, "check the last delivery", "input_conflict")
+                else:
+                    if "end" not in job:
+                        job["end"] = now + job["timeout"]
+                    ms = int((job["end"] - now)*1000)
+                    check(ms>0, "queued observation deadline", "timeout")
+                    job["polls"] += 1
+                    task.counts["async_polls"] += 1
+                    try:
                         if "editor" in job:
-                            job["editor"].finish()
-                        results[key] = dict(status="ready" if "editor" in job else "observed",
-                                            polls=job["polls"])
-                    lane.popleft()
-                    completed.append(key)
-                    # A long operation can exhaust a pending save's deadline.
-                    # Check that lane before any more unrelated work is dispatched.
-                    if any(q and "edit" in q[0] and q[0]["edit"].start_wait is not None
-                           and q[0]["next"] <= time.monotonic() for q in active):
-                        break
+                            ready = job["editor"].poll(ms)
+                        elif "panel" in job:
+                            ready = job["test"](job["panel"].read()) is True
+                        else:
+                            v = (w.refresh(job["subtree"],depth=job["depth"],timeout_ms=ms)
+                                 if job["subtree"] is not None else w.inspect(timeout_ms=ms))
+                            node = v.one(job["where"])
+                            ready = not v.partial and job["test"](node) is True
+                    except TaskError as err:
+                        if "editor" in job or err.code not in ("missing","unavailable"):
+                            raise
+                        ready = False
+                    now = time.monotonic()
+                    check(now <= job["end"], "queued observation deadline", "timeout")
+                    if not ready:
+                        next_probe = job["editor"].due if "editor" in job else 0
+                        job["next"] = min(job["end"], next_probe or now+job["delay"])
+                        job["delay"] = min(.25, job["delay"]*1.7)
+                        task.counts["yielded_waits"] += 1
+                        continue
+                    if "editor" in job:
+                        job["editor"].finish()
+                    results[key] = dict(status="ready" if "editor" in job else "observed",
+                                        polls=job["polls"])
+                lane.popleft()
+                if not lane:
+                    del lanes[w.hwnd]
+                completed.append(key)
             return results
         except BaseException as err:
             # An unrelated lane may have failed after dispatch but before confirmation.
             pending = [j["name"] for lane in self.lanes.values() for j in lane
-                       if "edit" in j and j["edit"].start_wait is not None]
+                       if _pending(j)]
             if pending:
                 task.paused = True
             if isinstance(err, TaskError):

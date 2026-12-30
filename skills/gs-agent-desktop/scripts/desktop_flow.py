@@ -75,6 +75,10 @@ def _satisfied(view, step):
         raise
 
 
+class _BatchResult(dict):
+    """Distinguish an applied built-in plan from arbitrary callback dictionaries."""
+
+
 def batch(window, steps, checkpoint, *, apply=False, on_failure="pause", limit=None):
     """No replay. A pending step may transition to done only by observing its postcondition."""
     from desktop_task import KINDS, FIELDS
@@ -166,8 +170,12 @@ def batch(window, steps, checkpoint, *, apply=False, on_failure="pause", limit=N
                     invalid.append(s["id"])
             except TaskError:
                 invalid.append(s["id"])
-        return dict(status="complete" if not invalid and len(completed)==len(steps) else "paused",
-                    items=report, failures=errors, invalid=invalid, writes=writes)
+        complete = not invalid and len(completed) == len(steps)
+        result = _BatchResult(status="complete" if complete else "paused",
+                              items=report, failures=errors, invalid=invalid, writes=writes)
+        if not complete:
+            result["pause_reason"] = "failure" if errors else "invalid" if invalid else "limit"
+        return result
 
 
 def edit_segment(window, container, field, old, new, *, mode="read", timeout_ms=3000):

@@ -27,6 +27,8 @@ RECOVERY = {
     "not_sent": "Correct the precondition before a new explicit request.",
     "unknown": "Inspect the application. Do not replay this action.",
     "verification_failed": "Check the actual value and saved state. Do not repeat the write.",
+    "batch_paused": "Inspect the batch report and checkpoint before resuming the same plan.",
+    "batch_limit": "Continue the same plan with its checkpoint before scheduling dependent work.",
     "save_unconfirmed": "Inspect the saved document and editor separately. Do not send the edit again.",
     "timeout": "Check the latest observation or increase the individual timeout.",
 }

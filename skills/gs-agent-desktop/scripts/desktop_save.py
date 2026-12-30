@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 import json
 import os
 from pathlib import Path
@@ -41,6 +42,38 @@ def _unique(pairs):
     obj = dict(pairs)
     check(len(obj) == len(pairs), "duplicate saved key", "ambiguous")
     return obj
+
+
+def _decimal(token):
+    # Decimal(text) is exact. Never pass through float, normalize() or a rounded context.
+    try:
+        number = Decimal(token)
+    except InvalidOperation as exc:
+        raise TaskError("unsupported", "unverifiable JSON number") from exc
+    check(number.is_finite(), "non-finite JSON number", "unsupported")
+    return number
+
+
+def _document_digest(value):
+    """Keep decimals distinct from all JSON values, including look-alike arrays."""
+    def encode(v):
+        if type(v) is dict:
+            return {key: encode(item) for key, item in v.items()}
+        if type(v) is list:
+            return ["array", [encode(item) for item in v]]
+        if type(v) is Decimal:
+            sign, digits, exponent = v.as_tuple()
+            if v.is_zero():
+                return ["decimal", sign, [0], 0]
+            # Only decimal trailing zeroes are immaterial. Keep all significant digits.
+            end = len(digits)
+            while digits[end-1] == 0:
+                end -= 1
+            return ["decimal", sign, digits[:end], exponent + len(digits) - end]
+        # Unmodified JSON strings, integers, booleans and null retain their types.
+        return v
+
+    return digest(encode(value))
 
 
 def _identity(meta):
@@ -83,8 +116,9 @@ class SavedFile:
 
     def _value(self, old=None, new=None):
         raw = _read(Path(self.path))
-        obj = json.loads(raw, object_pairs_hook=_unique) if self.keys else raw
-        before = digest(obj)
+        obj = (json.loads(raw, object_pairs_hook=_unique, parse_float=_decimal,
+                          parse_constant=_decimal) if self.keys else raw)
+        before = _document_digest(obj)
         if old is None:
             return before
         if not self.keys:
@@ -98,8 +132,8 @@ class SavedFile:
                 current = parent[key]
                 container, parent = parent, current
             container[key] = new
-        check(current == old, "document and editor disagree before writing", "window_changed")
-        return before, digest(obj)
+        check(type(current) is str and current == old, "document and editor disagree before writing", "window_changed")
+        return before, _document_digest(obj)
 
     def prepare(self, view, old, new):
         check(type(self.keys) is tuple and len(self.keys) <= 32, "use an explicit JSON path")
