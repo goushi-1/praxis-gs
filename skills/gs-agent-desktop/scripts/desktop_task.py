@@ -27,6 +27,7 @@ RECOVERY = {
     "not_sent": "Correct the precondition before a new explicit request.",
     "unknown": "Inspect the application. Do not replay this action.",
     "verification_failed": "Check the actual value and saved state. Do not repeat the write.",
+    "save_unconfirmed": "Inspect the saved document and editor separately. Do not send the edit again.",
     "timeout": "Check the latest observation or increase the individual timeout.",
 }
 
@@ -816,7 +817,8 @@ class Window:
                 self.task.paused = True
 
     def perform(self, where, verb, *, mode="read", value=None, expected=None,
-                plain=False, verify=None, observe=None, timeout_ms=3000, before_send=None, local=None):
+                plain=False, verify=None, observe=None, timeout_ms=3000, before_send=None, local=None,
+                _saving=None):
         """A fresh unique match per write. Returns a receipt or raises TaskError."""
         sent = ack = False
         t = self.task
@@ -850,7 +852,8 @@ class Window:
                         check(plain is True and isinstance(expected,str) and isinstance(node["value"],str)
                               and node["editable"] and node["role"] in {"textfield","text_field","textbox","edit",
                                                                        "search_field","searchbox","combobox"}
-                              and not view._nodes[path].get("children") and "\ufffc" not in node["value"],
+                              and not view._nodes[path].get("children") and "\ufffc" not in node["value"]
+                              and "\ufffc" not in value,
                               "plain leaf and readable old value required", "unsupported")
                         check(node["value"]==expected, "text changed", "window_changed")
                         check("value" not in where, "use a stable selector independent of the old value")
@@ -870,6 +873,11 @@ class Window:
                     if (mode=="background" and verb=="select" and "collapsed" in node["states"]
                             and "haspopup" in node["states"]):
                         raise TaskError("unsupported","collapsed popup may require foreground interaction")
+                    if _saving is not None:
+                        check(_saving.win is self and node["id"] == _saving.probe["id"]
+                              and node["role"]=="textfield" and "SetValue" in node["actions"],
+                              "saved editor mismatch", "unsupported")
+                        _saving.arm(view)
                     if mode=="read":
                         return dict(status="planned", delivery="not_sent", node={k:node[k] for k in DEFAULT_FIELDS})
                     if verify is None:
@@ -892,6 +900,8 @@ class Window:
                           "field identity must match", "unsupported")
                     local_before = _fields(self,[probe])[0]
                     check(local_before["value"]==expected,"text changed before dispatch","window_changed")
+                    if _saving is not None:
+                        _saving.proof = local_before["proof"]
                 guard()
                 if before_send is not None:
                     before_send()
@@ -954,10 +964,28 @@ class Window:
                 raise
             raise error from exc
 
-    def replace_text(self, where, old, new, *, mode="read", timeout_ms=3000, **hooks):
+    def replace_text(self, where, old, new, *, mode="read", timeout_ms=3000, save=None, **hooks):
         """Caller must first verify the field is plain text. No clipboard or simulated typing."""
+        if save is not None:
+            from desktop_save import SavedEdit
+            check(mode in {"background", "read"} and not hooks,
+                  "save confirmation needs a plain background edit", "unsupported")
+            edit = SavedEdit(self, where, old, new, save, timeout_ms)
+            if mode == "background":
+                return edit.run()
+            hooks["_saving"] = edit
         return self.perform(where, "set_value", expected=old, value=new, plain=True, mode=mode,
                             timeout_ms=timeout_ms, **hooks)
+
+    def patch_text(self, where, old, changes, *, mode="read", timeout_ms=3000, save=None):
+        """Replace several non-overlapping unique literals with one guarded SetValue."""
+        from desktop_save import replacements
+        from desktop_series import _field_probe
+        check(mode in {"background","read"}, "plain background editing only")
+        _field_probe(where)
+        options = {"local":True} if save is None and mode=="background" else {}
+        return self.replace_text(where, old, replacements(old, changes), mode=mode,
+                                 timeout_ms=timeout_ms, save=save, **options)
 
 
 @contextmanager

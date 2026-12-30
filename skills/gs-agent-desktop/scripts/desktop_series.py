@@ -176,9 +176,12 @@ def _field_probe(where):
         row = _field_selector(where,set())
         check(len(row["id"].encode()) <= 512, "automation ID too long")
         return row
-    check(set(where) == {"role","name"} and where["role"] == "textfield"
-          and 0 < len(where["name"].encode()) <= 512, "exact ID or unique ID-less field name required")
-    return dict(id=None,name=where["name"],within=None)
+    within = where.get("within")
+    check(set(where) - {"within"} == {"role","name"} and where["role"] == "textfield"
+          and 0 < len(where["name"].encode()) <= 512
+          and (within is None or set(within)=={"name"} and within["name"]),
+          "exact ID or globally unique ID-less field name required")
+    return dict(id=None,name=where["name"],within=within and within["name"])
 
 
 def _title(win):

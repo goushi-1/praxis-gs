@@ -252,7 +252,7 @@ class TaskTests(unittest.TestCase):
     def test_nontext_embeds_require_preservation(self):
         self.backend.fault="attachment"
         self.error("verification_failed",f.edit_segment,self.window,{"id":"g0"},{"id":"field0"},
-                   "old-1","updated",mode="background",timeout_ms=35)
+                   "old-1","updated",mode="background",timeout_ms=500)
         self.assertEqual(len(self.backend.log),1)
 
     def test_canvas_measurement_and_explicit_edges(self):

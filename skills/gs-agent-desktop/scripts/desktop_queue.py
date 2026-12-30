@@ -42,6 +42,13 @@ class Queue:
         return self._add(name, panel.win, panel=panel, test=predicate,
                          timeout=_timeout(timeout_ms)/1000, delay=.012, next=0, polls=0)
 
+    def edit_saved(self, name, window, where, old, new, save, *, timeout_ms=5000):
+        """One serial background edit. Other windows may proceed while its save is pending."""
+        from desktop_save import SavedEdit
+        check(self.task.write, "write task required", "permission")
+        edit = SavedEdit(window, where, old, new, save, timeout_ms)
+        return self._add(name, window, edit=edit, next=0)
+
     def call(self, name, window, operation):
         """One trusted synchronous function using the supplied Window's guarded APIs."""
         check(callable(operation), "pass a synchronous window function")
@@ -67,11 +74,25 @@ class Queue:
                     task.ready()
                     check(not task.paused, "inspect conflicting task", "input_conflict")
                     # A queued job is never allowed to switch to a replacement process.
-                    w.verify()
-                    if "operation" in job:
+                    if "edit" in job:
+                        edit = job["edit"]
+                        if time.monotonic() < job["next"]:
+                            continue
+                        if edit.started is None:
+                            edit.dispatch()
+                        result = edit.poll()
+                        if result is None:
+                            job["next"] = min(edit.end, time.monotonic()+.04)
+                            task.counts["yielded_waits"] += 1
+                            progressed = True
+                            continue
+                        results[key] = result
+                    elif "operation" in job:
+                        w.verify()
                         results[key] = job["operation"](w)
                         check(not task.paused, "check the last delivery", "input_conflict")
                     else:
+                        w.verify()
                         now = time.monotonic()
                         if job["next"] > now:
                             continue
@@ -109,10 +130,18 @@ class Queue:
                     due = min(q[0]["next"] for q in self.lanes.values() if q)
                     time.sleep(max(0, due-time.monotonic()))
             return results
-        except TaskError as err:
-            err.info.update(step=key, completed=completed)
-            if err.code in {"input_conflict","window_changed","unknown","verification_failed"}:
+        except BaseException as err:
+            # An unrelated lane may have failed after dispatch but before confirmation.
+            pending = [j["name"] for lane in self.lanes.values() for j in lane
+                       if "edit" in j and j["edit"].start_wait is not None]
+            if pending:
                 task.paused = True
+            if isinstance(err, TaskError):
+                err.info.update(step=key, completed=completed)
+                if pending:
+                    err.info.update(unconfirmed_saves=pending, recheck_before_retry=True)
+                if err.code in {"input_conflict","window_changed","unknown","verification_failed"}:
+                    task.paused = True
             raise
         finally:
             task._running = False

@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from desktop_task import TaskError, View, _box, _timeout, check, digest
+from desktop_task import TaskError, View, _box, _protected, _timeout, check, digest
 
 
 @contextmanager
@@ -184,19 +184,41 @@ def edit_segment(window, container, field, old, new, *, mode="read", timeout_ms=
             node = view._values(path)
             if path==leaf:
                 check(not view._nodes[path].get("children") and node["editable"], "no plain segment", "unsupported")
-            elif not node["id"] and not node["name"] and not view._nodes[path].get("children"):
+            elif (not node["id"] and not node["name"] and not view._nodes[path].get("children")
+                  or any(_protected(view._nodes[path[:i]]) for i in range(len(parent),len(path)+1))):
                 raise TaskError("unsupported", "opaque embedded reference")
             items.append((path[len(parent):],node["role"],node["id"],node["name"],
                           None if path==leaf else node["value"]))
         return digest(items)
 
+    from desktop_series import _SETTLE
+    import time
+    check(mode == "read" or _timeout(timeout_ms) > _SETTLE*1000,
+          "timeout too short for a second attachment check", "timeout")
     original = structure(window.inspect(timeout_ms=timeout_ms))
 
     def protect():
         check(structure(window.latest)==original,"embedded items changed","window_changed")
 
+    # A delayed render can restore old content or replace an attachment after SetValue.
+    # Take a fresh second observation even when the first sample already agrees.
+    matched = False
+
+    def intact(node):
+        nonlocal matched
+        check(structure(window.latest)==original, "embedded items changed","window_changed")
+        if not matched:
+            if node["value"] == old:
+                return False
+            check(node["value"] == new, "unexpected text","verification_failed")
+            matched = True
+            time.sleep(_SETTLE)
+            return False
+        check(node["value"] == new, "text reverted","verification_failed")
+        return True
+
     return window.replace_text(target,old,new,mode=mode,timeout_ms=timeout_ms,
-                               before_send=protect,verify=lambda _:structure(window.latest)==original)
+                               before_send=protect,verify=intact)
 
 
 @dataclass(frozen=True)
@@ -237,7 +259,9 @@ def canvas_index(view, nodes, *, transform=None, groups=None, markers=None, link
     markers = markers or {}
     check(set(markers)<={"main","history","input","asset","prompt","name"}, "unknown marker")
     entries = {}
-    for path in view._find(nodes):
+    paths = view._find(nodes)
+    owners = set(paths)
+    for path in paths:
         row = view._values(path)
         uid = row["id"]
         check(uid and uid not in entries and _box(row["bounds"]), "need unique IDs and bounds","ambiguous")
@@ -255,6 +279,8 @@ def canvas_index(view, nodes, *, transform=None, groups=None, markers=None, link
             View._validate(q)
             result = []
             for child in view._paths[view._start[path]+1:view._end[path]]:
+                if any(child[:i] in owners for i in range(len(path)+1,len(child)+1)):
+                    continue  # nested node markers belong to their nearest owner
                 if view._match(child,q):
                     item = view._values(child)
                     result.append(dict(id=item["id"],name=item["name"],role=item["role"]))

@@ -1,6 +1,6 @@
 ---
 name: gs-agent-desktop
-description: "Windows 桌面自动化和 agent-desktop 维护。后台优先，按窗口和控件层级定位，操作按钮、三态框、文本、选项及部分自绘画布。支持多窗口队列、局部读取、原生批处理、Electron 节点检查、任务内复用、断点批量改名和明确授权的前台交互。可核对官方程序版本、权限和耗时。"
+description: "Windows 桌面自动化和 agent-desktop 维护。后台优先，按窗口和控件层级定位，操作按钮、三态框、文本、选项及部分自绘画布。支持多窗口队列、局部读取、原生批处理、Electron 文本局部修改、应用保存验证、画布语义核对、任务内复用、断点批量改名和明确授权的前台交互。可核对官方程序版本、权限和耗时。"
 ---
 
 # gs-agent desktop
@@ -24,8 +24,10 @@ python -I -B scripts/native_controls.py --app Demo.exe --window-id w-123 --pid 4
 
 连续读取、定位和编辑优先在同一进程内使用 [DesktopTask](scripts/desktop_task.py)。先读[任务用法](references/task-flow.md)。一次任务建立一个适配器。利用同一观察做多个查询，按父子关系、标识、区域和状态定位。遇到歧义返回候选差异。通过 [desktop_flow.py](scripts/desktop_flow.py) 编排独立文本叶子编辑、依赖步骤、断点续做和统一验收。节点画布需要可验证的语义和坐标依据。
 
+- Electron 普通字段里有多处要改时，用 `win.patch_text` 按原文精确合并。若任务要求实际保存，使用 [SavedFile 或 SavedRevision](scripts/desktop_save.py) 和[独立保存确认](references/task-flow.md)。区分界面已验证、应用报告新版本、本地文件已回读。保存不确定就暂停，不补发。
+- 只有标签而缺少节点 ID 的画布，可用 [Graph](scripts/desktop_graph.py) 核对已确认图源和可见标签。连线来自图源。标签边界只供检查。嵌套素材标记归属最近的节点。无语义像素、同名无法消歧或文档未核实时，不推断节点关系。
 - 多窗口任务用 [task.queue()](scripts/desktop_queue.py) 交替检查等待条件，同窗按顺序执行。写入串行，前台互斥。每次调用必须在适配器所属线程发起，不并发操作同一个适配器。
-- 首次读取已确认的后台普通文本框，优先用 `win.read_plain(q)`，也可用 `FieldPanel(win,[q]).initial` 获取第一次读数。需要控件层级、候选或写入引用时使用完整观察。具备稳定 ID、精确名称和 `textfield` 角色的单项后台替换默认局部复核。无 ID 必须先确认整窗名称唯一，再显式选择 `local=True`。文本值吻合不能证明应用已保存。
+- 首次读取已确认的后台普通文本框，优先用 `win.read_plain(q)`，也可用 `FieldPanel(win,[q]).initial` 获取第一次读数。需要控件层级、候选或写入引用时使用完整观察。具备稳定 ID、精确名称和 `textfield` 角色的单项后台替换默认局部复核。无 ID 必须先确认整窗名称唯一，直接替换再显式选择 `local=True`。文本值吻合不能证明应用已保存。
 - 重复查找优先复用同一份 `View` 的索引。需要实际最新状态时用 `win.refresh`、`FieldPanel` 或 `CheckboxPanel`。局部读数不能作为已核实的写入引用。
 - 在已核实的标准自动二态框或具备唯一 ID 的独立纯文本框上，优先用[原生批处理](scripts/desktop_series.py)及独立检查点。对不适用的控件先做只读判断。需要依赖或临时编辑器时使用通用流程。
 

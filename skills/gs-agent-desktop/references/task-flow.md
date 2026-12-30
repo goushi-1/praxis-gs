@@ -2,6 +2,75 @@
 
 适用于安装了完整技能的 Windows x64 环境。沿用随包 DLL 和 Python 标准库。下面的调用从本技能 `scripts` 目录导入。只有开头的只读代码适合直接检查。写入和前台授权示例必须对应用户当前任务。
 
+## Electron 文本、保存与画布
+
+### 一次写入多处修改
+
+```python
+from desktop_save import SavedFile, SavedRevision, replacements
+
+# 先从目标窗口确认这是一个独立的普通文本叶子
+q = {"role":"textfield", "name":"Prompt", "within":{"name":"Shot 03"}}
+old = win.read_plain(q)
+# 绝对路径和字段路径来自用户授权的本地项目，先核对窗口对应此文件
+proof = SavedFile(project_path, ("shots", 2, "prompt"))
+changes = [("冬季", "春季"), ("镜头03", "镜头04")]
+preview = win.patch_text(q, old, changes, save=proof)
+# 仅在已经审查原值、替换项和保存位置后，使用显式写入任务
+receipt = win.patch_text(q, old, changes, mode="background", save=proof, timeout_ms=6500)
+```
+
+- `patch_text` 对同一份旧值做 1 至 64 处精确字面替换，旧片段必须各自唯一且区间不重叠。替换不级联，保留没动到的空白和换行，只发一次 `SetValue`。这会设置整个普通字段，不保证保留光标、选择范围或撤销历史。中文、表情与换行按原字符串核对。应用自动规范化文本时，先核对实际内容。
+- 无自动化 ID 时要求名称在整窗唯一，可加 `within={"name":...}` 复核所属祖先，仍然检查全窗唯一性。已知 ID 的字段应提供精确 ID 和名称。不能把画布的节点标签直接当作可编辑控件。
+- 结构化内容要先识别普通文本叶子。可用 `edit_segment(win, container, field, old, replacements(old, changes), mode="background")` 检查其他叶子、附件及顺序。第一次匹配后间隔至少 130 毫秒再观察一次。单体富文本、不明附件和图片占位符保持只读。这条路径只核对结构和文本。
+
+### 应用保存确认
+
+`win.replace_text` 和 `win.patch_text` 可指定 `save=`。保存确认适用于明确支持后台设置值的普通文本框，使用相同的原生交互锁、焦点检查、整窗预检和实时身份复核。省略 `save` 时，`verified` 只表示控件回读通过。指定证据时不发送快捷键、不点保存按钮、不直接写项目文件。若应用不自动保存，需要单独规划已授权的提交与验收步骤。
+
+| 证据 | 要求与结果 |
+| --- | --- |
+| `SavedFile(text_path)` | 已有本地 UTF-8 纯文本文件，全文对应这个字段。先匹配旧文本，修改后要求全文等于预期。 |
+| `SavedFile(project_path, ("shots", 2, "prompt"))` | 现有 UTF-8 严格 JSON 对象或数组，字符串键或从零开始的数组下标。指定叶子是字符串。预先构造目标文档，仅允许该叶子改变。格式缩进和对象键顺序可变。重复键、额外修改、错误路径或旧值不符会停止。 |
+| `SavedRevision({"role":"status","id":"draft-revision"}, "Saved r3", "Saved r4", saving="Saving")` | 应用提供的独立、唯一、可见的文档保存版本，按名称核验。先确认旧版本，等待预期新版本，可指定过渡提示。结果为 `app_reported`，单独列出。不能把同一个常驻“已保存”图标、输入框、未变化的版本或任意计时器作为证据。 |
+
+只使用调用方明确核实的文件和文档身份。文件上限 4 MiB，Windows 要求本地固定磁盘绝对路径，拒绝链接、重解析路径和特殊文件。应用原子替换文件时允许短暂缺失。已匹配后丢失、回滚或改变就暂停。文件结果 `saved` 代表观测时已从本地文件读取目标内容。不能据此确认写入来源、之后的回滚、云端同步或远端持久化。保存时会同步更新其他字段的应用优先使用有文档身份和版本的应用信号，或独立核对完整导出。
+
+确认编辑器后开始独立保存等待。可用 `SavedFile(path, keys, timeout_ms=10000)` 或 `SavedRevision(..., timeout_ms=10000)` 单独设置保存期限，省略时沿用编辑的 `timeout_ms`。预检、编辑器验证与保存确认分别计时。底层同步调用无法抢占。保存证据初次匹配后，间隔至少 130 毫秒再次核验，重查窗口、进程、编辑器运行时身份和当前值，最后再查保存证据。保存未确认时 `save_unconfirmed` 携带 `editor_verified`、`cause` 与 `recheck_before_retry`。先检查应用及文件，不重发。计时和计数见 `save_wait`、`save_polls`、`save_confirmed`、`save_pending`。后台动作的 `background_success` 仍只统计界面确认。
+
+```python
+jobs = task.queue()
+jobs.edit_saved("A-save", win, q, old, replacements(old, changes), proof, timeout_ms=6500)
+jobs.call("A-next", win, lambda w: w.read_plain(q))
+jobs.call("B-read", other_window, lambda w: w.read_plain(other_field))
+results = jobs.run()
+```
+
+同一窗口只有上一项完成后才能继续。其他窗口在等待保存期间可以前进，前提是它们的任务互不依赖、不会共同修改同一文档。写入仍串行。另一窗口中止时，错误中的 `unconfirmed_saves` 列出待核实的任务名。队列不会自动重试，队列内存状态不跨进程恢复。不要把普通批次的编辑成功记录作为持久化证明。
+
+### 从图源核对没有 ID 的画布标签
+
+```python
+from desktop_graph import Graph
+
+# 使用调用方已确认与当前画布对应的图源正文，不传 Markdown 围栏
+graph = Graph.flowchart("""flowchart LR
+subgraph Shot_1
+A[Source] --> B[Render]
+end
+B --> C[Preview]""")
+root = {"role":"group", "name":"Mermaid Diagram"}
+view = win.inspect(depth=42)
+board = graph.observe(view, root)
+# 只有已核实刷新范围、画布锚点能重新解析时才用局部复查
+updated = graph.observe(win.refresh(root, depth=10), root)
+```
+
+- 支持受限的 Mermaid `flowchart` 或 `graph`，方向 LR、RL、TB、TD、BT。每行只写一种声明或有向链。用英文字母、数字和下划线命名 ID，首字符不能为数字。节点首次出现需写 `ID[标签]`，后续可引用 ID。分组用 `subgraph 标识` 和 `end`。不运行脚本或指令，遇到未支持的语法停止。
+- 也可用 `Graph.workflow(data)` 传入显式结构。每个 `nodes` 成员需有 `id` 和 `data.label`，可用 `type="group"`、`parentId`。每个 `edges` 成员需有 `source` 和 `target`，可用 `sourceHandle`、`targetHandle` 表示端口。只解析这些字段。复杂素材用途继续用下文的 `canvas_index` 和已核实的后代标记。
+- 默认核对唯一画布下全部 `statictext` 标签，包括分组。需要时用 `labels` 明确标签角色和范围。同名标签为每项提供 `pins={"a":{"id":"text-a"},"b":{"within":{"id":"node-b"}}}` 等额外证据。匹配要求无缺失、无额外标签且一一对应。部分观察、裁剪、隐藏、受保护、重名无法区分时停止。
+- `topology="document"` 的分组、端口和入出边来自图源。界面独立核对标签与屏幕位置。标签完全相同但连线不同的两个版本，仅凭标签无法区分，须核对文档版本。结果的 `label_bounds` 只覆盖文字，不能当作整块节点边界或点击坐标。不会据此生成、发布、替换素材或拖动节点。
+
 ## 先用一次观察定位
 
 ```python
@@ -77,7 +146,7 @@ if initial == expected:
 ```
 
 - 只读入口按 ID 核实整窗唯一性，再检查精确名称、可选具名祖先、父链和进程归属。无 ID 时 `q = {"role":"textfield","name":label}` 要求控件自身确实没有 ID 且完整非空名称在整窗唯一。拒绝密码、只读、禁用、不可见、包含子控件或对象替换符的编辑器。只用于已知普通文本。查不到、重名、标题或控件身份变化时，重新做整窗只读检查。
-- 单项写入保留完整预检、唯一引用、旧值比较和原生交互保护。后台 `replace_text` 的精确角色、ID、名称及可选具名祖先选择器默认使用局部复核。无 ID 的唯一名称须显式传 `local=True`。`local=False` 或调用方自定义验证使用通用完整观察。只有不带自定义结果验证的后台纯文本动作能选择局部复核。
+- 单项写入保留完整预检、唯一引用、旧值比较和原生交互保护。后台 `replace_text` 的精确角色、ID、名称及可选具名祖先选择器默认使用局部复核。无 ID 的唯一名称支持可选的具名祖先，直接替换须显式传 `local=True`。使用 `save` 时会自动启用局部复核。`local=False` 或调用方自定义验证使用通用完整观察。只有不带自定义结果验证的后台纯文本动作能选择局部复核。
 - 首次读数可以来自原生 `delivered_verified` 且范围是 `element_value`、值严格相等的动作回执。其余情况重新查询，允许在首次匹配前读到旧值。每次都重新按窗口、唯一性、父链运行时标识和值独立核验，第一次匹配后至少等 130 毫秒才发起最终查询，避免把查询本身的耗时算入稳定观察。局部写入验证的超时须大于 130 毫秒，并预留查询时间。若回滚、出现意外值、目标被替换或超时，暂停并检查状态。只轮询读取，禁止补发。此检查只代表采样时的控件状态，自动保存、素材关联或持久化须独立验证。
 - `task.metrics()` 的 `receipt_reads`、`field_reads` 分别统计单项回执采信和局部读取。原生批次的 `native_receipt_reads`、`native_field_reads`（字段数）、`native_field_queries`（局部查询次数）、`native_snapshots`（整窗观察次数） 单独统计。批次内耗时可看 `native_preflight`、`native_dispatch` 和 `native_verify`。它们已计入批次总时间，原生派发本身包含焦点监测和原生回读。
 
