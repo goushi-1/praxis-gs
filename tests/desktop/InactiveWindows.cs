@@ -41,6 +41,13 @@ class InactiveWindows {
   }
   [DllImport(U)] static extern bool DrawFrameControl(IntPtr dc, ref Rect r, uint type, uint state);
   [DllImport(U, CharSet=CharSet.Unicode)] static extern int DrawText(IntPtr dc, string text, int n, ref Rect rect, uint format);
+  [DllImport(U)] static extern bool SetScrollRange(IntPtr h, int bar, int min, int max, bool redraw);
+  [DllImport(U)] static extern int SetScrollPos(IntPtr h, int bar, int pos, bool redraw);
+  [DllImport(U)] static extern int GetScrollPos(IntPtr h, int bar);
+  [DllImport(U)] static extern IntPtr GetDC(IntPtr h);
+  [DllImport(U)] static extern int ReleaseDC(IntPtr h, IntPtr dc);
+  [DllImport(U)] static extern bool InvalidateRect(IntPtr h, IntPtr rect, bool erase);
+  static readonly Dictionary<IntPtr,string> surfaces = new Dictionary<IntPtr,string>();
   static readonly Dictionary<IntPtr,string> buttons = new Dictionary<IntPtr,string>();
   const uint WM_DRAWITEM = 43, WM_ACTIVATE = 6, WM_COMMAND = 273, WM_TIMER = 275, WM_DESTROY = 2;
   const uint BS_AUTOCHECKBOX = 3, BS_AUTO3STATE = 6, BS_3STATE = 5, BS_OWNERDRAW = 11;
@@ -52,6 +59,24 @@ class InactiveWindows {
 
   static IntPtr ProcessMsg(IntPtr h, uint msg, IntPtr w, IntPtr l) {
     string site;
+    if (surfaces.TryGetValue(h, out site)) {
+      // Single self-painted client area. No descendant controls.
+      if (msg == 15) {
+        DefWindowProc(h, msg, w, l);
+        IntPtr dc = GetDC(h);
+        var rect = new Rect { r = 155, b = 50 };
+        DrawText(dc, "Row " + GetScrollPos(h, 1), -1, ref rect, 37);
+        ReleaseDC(h, dc);
+        return IntPtr.Zero;
+      }
+      if (msg == 277 && l == IntPtr.Zero && (w == IntPtr.Zero || w.ToInt64() == 1)) {
+        int row = GetScrollPos(h, 1) + (w == IntPtr.Zero ? -1 : 1);
+        SetScrollPos(h, 1, row, true);
+        InvalidateRect(h, IntPtr.Zero, true);
+        File.AppendAllText(site + ".events", "scroll/" + GetScrollPos(h, 1) + "\n");
+        return IntPtr.Zero;
+      }
+    }
     if (sites.TryGetValue(h, out site)) {
       if (msg == WM_ACTIVATE && (w.ToInt64() & 65535) != 0)
         File.WriteAllText(site + ".activated", "1");
@@ -87,12 +112,14 @@ class InactiveWindows {
     IntPtr module = GetModuleHandle(null);
     var c = new ClassInfo { fn = handler, module = module, name = "GsControls", brush = new IntPtr(6) };
     if (RegisterClass(ref c) == 0) return 2;
+    c.name = "GsScrollSurface";
+    if (RegisterClass(ref c) == 0) return 2;
     string[] names = { "Count", "Preview", "Three states", "Duplicate", "Another", "Drawn", "Manual", "Same", "Same" };
     uint[] styles = { 0, BS_AUTOCHECKBOX, BS_AUTO3STATE, 0, 0, BS_OWNERDRAW, BS_3STATE, 0, 0 };
     int[] ids = { 101, 102, 103, 104, 104, 105, 106, 107, 107 };
     for (int i = 0; i < 2; i++) {
       string site = i == 0 ? "A" : "B";
-      IntPtr h = CreateWindowEx(0, c.name, "GS test", 0x00c80000, 32+300*i, 50, 275, 365,
+      IntPtr h = CreateWindowEx(0, "GsControls", "GS test", 0x00c80000, 32+300*i, 50, 275, 445,
                                 IntPtr.Zero, IntPtr.Zero, module, IntPtr.Zero);
       if (h == IntPtr.Zero) return 3;
       sites.Add(h, site);
@@ -100,8 +127,12 @@ class InactiveWindows {
         var ctl = CreateWindowEx(0, "BUTTON", names[j], 0x50010000u + styles[j], 10, 8+33*j,
                                  190, 29, h, new IntPtr(ids[j]), module, IntPtr.Zero);
         if (ctl == IntPtr.Zero) return 4;
-        buttons.Add(ctl, site + "-" + names[j]);
+        buttons.Add(ctl, site + "-" + names[j] + (ids[j] == 107 ? "-" + j : ""));
       }
+      IntPtr view = CreateWindowEx(0, "GsScrollSurface", "", 0x50200000, 10, 315, 205, 72,
+                                   h, new IntPtr(108), module, IntPtr.Zero);
+      if (view == IntPtr.Zero || !SetScrollRange(view, 1, 0, 10, true)) return 6;
+      surfaces.Add(view, site);
       CheckDlgButton(h, 103, 2);
       CheckDlgButton(h, 106, 2);
       ShowWindow(h, SW_SHOWNOACTIVATE);

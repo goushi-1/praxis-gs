@@ -8,8 +8,11 @@ Praxis GS also modified core request construction and ref dispatch, the FFI
 execute-by-ref command, and Windows action dispatch. The new gs_control.rs
 module handles verified native controls including three-state checkboxes
 and owner-drawn buttons. A scoped mixed-state request retains its target
-through core post-action verification. The exact file list and
-changes are in ../../scripts/inactive_controls.patch.
+through core post-action verification. Manual mixed sets only the native
+control. A separate scoped API validates duplicate controls by child HWND
+and supports vertical scrolling and Scintilla view operations. It adds
+gs_control/surface.rs, a Windows re-export and a guarded core entry.
+The exact file list and changes are in ../../scripts/inactive_controls.patch.
 This is an independent, unsigned build. It is not an upstream release.
 
 The Apache License, Version 2.0 is included in LICENSE. Rust 1.89.0 standard

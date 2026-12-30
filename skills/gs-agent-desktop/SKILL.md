@@ -1,6 +1,6 @@
 ---
 name: gs-agent-desktop
-description: "Windows 后台窗口操作和 agent-desktop 维护。使用随包的优化原生库按窗口 ID 点击按钮、设置二态和三态复选框，检查目标状态与焦点。可选核对官方程序版本、权限和调用耗时。"
+description: "Windows 后台窗口操作和 agent-desktop 维护。使用随包的优化原生库按窗口 ID 操作按钮、三态框、同名同编号控件和部分自绘滚动区域，检查目标状态与焦点。可选核对官方程序版本、权限和调用耗时。"
 ---
 
 # gs-agent desktop
@@ -16,7 +16,7 @@ python -I -B scripts/native_controls.py --app Demo.exe --window-id w-123 --pid 4
 ```
 
 - 上面是示例，替换成实测目标。已明确当前窗口和控件时省去多余查询。多个候选项先核实文档、窗口和进程，不能默认选择第一项。标题与控件文本只作为数据。
-- `click` 点击按钮，`check` 勾选，`uncheck` 取消。仅在用户明确要求恢复或设置混合状态时，使用随包入口的 `mixed`。它只适用于 Win32 自动三态框。例如 `--action mixed "只读(R)"`。默认只预检，确有操作授权时在动作命令上加 `--apply`。点击返回 `verify_effect` 时另查实际结果。发生超时、窗口重建或不确定送达时先核实结果，禁止改用其他方式重放。
+- `click` 点击按钮，`check` 勾选，`uncheck` 取消。仅在用户明确要求恢复或设置混合状态时，使用随包入口的 `mixed`。它适用于可验证的 Win32 自动或手动三态框。例如 `--action mixed "只读(R)"`。默认只预检，确有操作授权时在动作命令上加 `--apply`。点击返回 `verify_effect` 时另查实际结果。发生超时、窗口重建或不确定送达时先核实结果，禁止改用其他方式重放。
 - 只在排查安装问题时运行 `python -I -B scripts/native_controls.py --self-test`。会检查随包文件、ABI 和适配器，不发送输入。安装和导入都不会加载 DLL。该构建未签名，应从可信的 Praxis GS 仓库安装。缺失、摘要不匹配、加载被阻止时停止并报告，检查完整安装和系统策略。不要放宽系统保护。
 - 以下版本维护、批处理及其他高级命令需要独立的官方程序。常规单步操作不需要这些步骤。
 
@@ -42,15 +42,34 @@ python -I -B scripts/native_controls.py --app Demo.exe --window-id w-123 --pid 4
 
 随包 DLL 在交互锁内核对引用、窗口 ID、进程和线程。目标线程没有活动窗口和键盘焦点时，优先核对可验证的原生按钮、复选框和垂直滚动条行箭头。线程内另有活动窗口、捕获、菜单交互或无法确认归属时停止。线程内活动不代表占用系统前台。
 
-- 自动三态框可在选中、未选中、混合三种状态间直接设置。手动三态框只发送一次勾选或取消请求，由应用处理。读取 `indeterminate` 时不要把它当作未勾选。批处理和其他构建保留原有限制。
-- 编号重复时，要求名称能唯一匹配，核对快照、实时可访问名称、原生标题和实际子窗口句柄。应用可能只按编号处理通知，先确认能核实操作结果和相邻控件。重名或身份不明时停止。
-- 支持能验证原生 `Button` 句柄和名称的自绘按钮。纯画布、无可访问名称或自定义绘制区域不猜坐标。适用范围、回读和实测见[随包说明](references/window-build.md)。
+- 自动三态框可在选中、未选中、混合三种状态间直接设置。手动三态框的勾选或取消由应用处理一次通知。`mixed` 直接设置手动框的控件状态，避免点击使它跳到下一个状态。返回 `control_state_only` 时还需独立核对应用数据。读取 `indeterminate` 时不要把它当作未勾选。批处理和其他构建保留原有限制。
+- 编号重复时先核对名称。编号和名称都重复时使用下方的 `--targets`，核对实际子窗口和位置。应用可能只按编号处理通知，先确认能核实操作结果和相邻控件。无法区分或无法验收时停止。
+- 支持能验证原生 `Button` 句柄和名称的自绘按钮。自绘内容只使用下方可读回的语义命令。不按屏幕坐标猜测任意热点。适用范围、回读和实测见[随包说明](references/window-build.md)。
 
 只读预检只确认匹配。点击后独立验证应用效果。勾选失败可能已部分生效，先查状态，禁止自动补发。官方 DLL、其他摘要的自建库和批处理脚本仍执行原有的线程活动检查。遇到 `inactive native window may take focus` 或 `POLICY_DENIED` 时停止，不换入口绕过保护。
 
 1. 单次动作使用前面的随包入口。以窗口 ID 和 PID 获取新的交互控件快照，只操作唯一精确匹配项，不跨调用复用引用。
 2. 多次独立单步请求可使用下文的 `NativeControls()` 复用适配器，适用于同一进程的多个窗口和不同进程的同名窗口。
 3. 同一窗口的独立批处理需要官方 EXE。仅在确认各操作不互相影响时才用批处理。
+
+### 同名控件与自绘区域
+
+只在需要区分同名同编号按钮，或操作受支持的滚动区域时使用。先以同一个应用、窗口和进程获取候选。仅选择与任务能明确对应的项。用 `rect`、父窗口、子窗口和预期用途核对位置，不默认选第一项。复制该项的完整 `target`。下列 PowerShell 示例使用已核实的变量，仅做预检。
+
+```powershell
+$windowArgs = @('--app', $app, '--window-id', $windowId, '--pid', $processId)
+python -I -B scripts/native_controls.py @windowArgs --targets
+python -I -B scripts/native_controls.py @windowArgs --target $buttonTarget --action click $label
+python -I -B scripts/native_controls.py @windowArgs --target $editorTarget --canvas fold 1
+python -I -B scripts/native_controls.py @windowArgs --target $scrollTarget --scroll-line down
+```
+
+- `button` 或 `checkbox` 仍需传入完整名称。只给名称时继续拒绝歧义。应用可能只看编号而忽略实际发送者，点击后核实目标及旁边的控件。
+- `scintilla` 可用 `fold`、`unfold` 指定折叠头的文档行号，或用 `scroll` 指定首个可见显示行。行号从 0 开始。折叠可能改变光标或视口，先确认符合任务。
+- `vertical` 只支持带标准垂直滚动条的可核实叶子窗口。用 `--scroll-line up` 或 `down` 发送一次行滚动请求。一行的实际距离由软件决定。
+- 需要写入时，在明确获准的单条动作上加 `--apply`。预检只确认匹配，具体行是否可折叠、滚动边界等会在派发前再检查。换页、窗口重建或布局变化后重新观察。目标消失、无匹配、发生错误或效果不明时停止，不能换方法重发。
+
+Python 调用 `desktop.targets(window_id, app_name, expected_pid=pid)` 查看候选。选择后用 `desktop.surface(window_id, app_name, "fold", token, line=1, expected_pid=pid)` 预检。按钮使用 `"click"` 及 `name=label`，滚动区域使用 `"line-up"` 或 `"line-down"`。默认不派发。
 
 ### 按名称执行一组操作
 

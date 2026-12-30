@@ -85,7 +85,42 @@ class InactiveWindowTests(unittest.TestCase):
                             verify()
                     for side in windows:
                         self.assertTrue((root / f"{side}.drawn").is_file())
-                    for name in ("Preview", "Manual"):
+                    for side, hwnd in windows.items():
+                        wid = f"w-{hwnd}"
+                        # Setting manual mixed must not invoke the host's binary toggle.
+                        for answer in ("control_state_only", "already_in_state"):
+                            out = api.single(wid, exe.name, "mixed", "Manual", apply=True, expected_pid=proc.pid)
+                            self.assertEqual(out, {"apply": True, "results": [answer]})
+                            verify()
+                        targets = api.targets(wid, exe.name, expected_pid=proc.pid)
+                        twins = sorted((x for x in targets if x["kind"] == "button"), key=lambda x: x["rect"][1])
+                        self.assertEqual([x["id"] for x in twins], [107, 107])
+                        self.assertNotEqual(twins[0]["target"], twins[1]["target"])
+                        for index in (1, 0):
+                            token = twins[index]["target"]
+                            out = api.surface(wid, exe.name, "click", token, name="Same",
+                                              expected_pid=proc.pid, apply=True)
+                            self.assertEqual(out, {"apply": True, "results": ["verify_effect"]})
+                            expected[side].append(f"107/{side}-Same-{7 + index}/0/2/2")
+                            verify()
+                        peer = windows["B" if side == "A" else "A"]
+                        wrong = api.surface(f"w-{peer}", exe.name, "click", token, name="Same",
+                                            expected_pid=proc.pid, apply=True)
+                        self.assertFalse(wrong["recheck_before_retry"])
+                        verify()
+                        view, = [x for x in targets if x["kind"] == "vertical"]
+                        for cmd, pos in (("line-down", 1), ("line-up", 0)):
+                            out = api.surface(wid, exe.name, cmd, view["target"], expected_pid=proc.pid, apply=True)
+                            self.assertEqual(out, {"apply": True, "results": ["state_verified"]})
+                            expected[side].append(f"scroll/{pos}")
+                            verify()
+                        # An application may override a manual binary request. Never retry it.
+                        out = api.single(wid, exe.name, "uncheck", "Manual", apply=True, expected_pid=proc.pid)
+                        self.assertIn("ACTION_FAILED", out["error"])
+                        self.assertTrue(out["recheck_before_retry"])
+                        expected[side].append(f"106/{side}-Manual/0/2/1")
+                        verify()
+                    for name in ("Preview",):
                         out = api.single(f"w-{windows['A']}", exe.name, "mixed", name, apply=True, expected_pid=proc.pid)
                         self.assertIn("POLICY_DENIED", out.get("error", ""))
                         verify()
@@ -163,6 +198,7 @@ class NativeControlTests(unittest.TestCase):
         self.assertIn(b"ad_gs_snapshot_window_v1", data)
         self.assertIn(b"ad_gs_execute_control_v1", data)
         self.assertIn(b"ad_gs_set_mixed_v1", data)
+        self.assertIn(b"ad_gs_surface_v1", data)
         for filename in ("LICENSE", "THIRD-PARTY-NOTICES.txt", "COPYRIGHT-library.html"):
             self.assertTrue((base / filename).is_file())
 
@@ -176,6 +212,92 @@ class NativeControlTests(unittest.TestCase):
             cli.assert_not_called()
         with self.assertRaises(ValueError):
             module.NativeControls(window_exe="untrusted.exe")
+
+    def test_explicit_surface_rechecks_snapshot_target_and_result(self):
+        other = self.scoped(direct=True)
+        api = self.enterContext(module.NativeControls())
+        snapshot = self.direct
+        snapshot.side_effect = self.reply("snapshot", self.snap)
+        self.enterContext(patch.object(module, "_candidate_handles", return_value=[55]))
+        probe = self.lib.ad_gs_surface_v1
+        item = dict(window=9, pid=120, app="Demo.exe", hwnd=55, parent=9, id=44, instance="gen1",
+                    kind="scintilla", rect=[10, 20, 60, 120], document="doc1", lines=12, first=0)
+        probe.side_effect = self.reply("gs_surface", item)
+        selected, = api.targets("w-9", "Demo.exe", expected_pid=120)
+        token = selected["target"]
+        self.assertNotIn("instance", selected)
+        self.assertNotIn("document", selected)
+
+        def attempt(client=api, verb="fold", apply=True, **changes):
+            kwargs = dict(line=3, expected_pid=120, apply=apply)
+            return client.surface("w-9", "Demo.exe", verb, token, **(kwargs | changes))
+
+        self.assertEqual(attempt(apply=False), dict(apply=False, results=["planned"]))
+        for change in (dict(line=True), dict(line=-1), dict(line=12), dict(expected_pid=130),
+                       dict(name="text"), dict(verb="message"), dict(client=other)):
+            self.assertFalse(attempt(**change)["recheck_before_retry"])
+        for field, value in (("parent", 7), ("instance", "gen2"), ("document", "doc2"), ("rect", [0, 0, 1, 1])):
+            probe.side_effect = self.reply("gs_surface", dict(item, **{field: value}))
+            self.assertFalse(attempt()["recheck_before_retry"])
+        self.assertTrue(all(c.args[-2] is None for c in probe.call_args_list))
+        self.snap["complete"] = False
+        with self.assertRaisesRegex(ValueError, "incomplete snapshot"):
+            api.targets("w-9", "Demo.exe", expected_pid=120)
+        self.snap["complete"] = True
+        snapshot.reset_mock()
+        for changed, ok in (({}, True), ({"line": 4}, False), ({"hwnd": 11}, False),
+                            ({"status": "verify_effect"}, False), ({"op": 6}, False)):
+            reply = dict(hwnd=55, op=5, line=3, status="state_verified") | changed
+            probe.side_effect = lambda *args: self.reply("gs_surface", item if args[-2] is None else reply)(*args)
+            before = probe.call_count
+            result = attempt()
+            self.assertEqual(probe.call_count, before + 2)
+            self.assertEqual(probe.call_args.args[1:7], (9, 120, 55, b"Demo.exe", 5, 3))
+            self.assertEqual(json.loads(probe.call_args.args[-2]), item)
+            if ok:
+                self.assertEqual(result["results"], ["state_verified"])
+            else:
+                self.assertTrue(result["recheck_before_retry"])
+        self.act.assert_not_called()
+        self.lib.ad_gs_execute_control_v1.assert_not_called()
+        snapshot.assert_not_called()  # Explicit canvas operations reobserve the native child.
+
+    def test_twins_require_snapshot_and_explicit_identity(self):
+        self.scoped(direct=True)
+        api = self.enterContext(module.NativeControls())
+        self.enterContext(patch.object(module, "_candidate_handles", return_value=[31, 32]))
+        self.direct.side_effect = self.reply("snapshot", self.snap)
+        hit = dict(role="button", name="Same", native_id=dict(kind="automation_id", value="107"),
+                   available_actions=["Click"])
+        self.snap["tree"] = {"children": [hit, dict(hit, states=["disabled"])]}
+        probe = self.lib.ad_gs_surface_v1
+
+        def reply(*args):
+            child = args[3]
+            out = dict(window=9, pid=120, app="Demo.exe", hwnd=child, kind="button",
+                       name="Same", id=107, parent=9, rect=[0, child, 5, child+1])
+            if args[-2] is not None:
+                out = dict(hwnd=child, status="verify_effect", op=1, line=0)
+            return self.reply("gs_surface", out)(*args)
+        probe.side_effect = reply
+        self.assertEqual(api.targets("w-9", "Demo.exe", expected_pid=120), [])
+        self.snap["tree"]["children"][1] = hit.copy()
+        a, b = api.targets("w-9", "Demo.exe", expected_pid=120)
+        self.assertNotEqual(a["target"], b["target"])
+        out = api.surface("w-9", "Demo.exe", "click", b["target"], expected_pid=120, name="Other", apply=True)
+        self.assertFalse(out["recheck_before_retry"])
+        out = api.surface("w-9", "Demo.exe", "click", b["target"], expected_pid=120, name="Same", apply=True)
+        self.assertEqual(out, {"apply": True, "results": ["verify_effect"]})
+        self.assertEqual([c.args[3] for c in probe.call_args_list if c.args[-2] is not None], [32])
+
+    def test_manual_mixed_claim_stops_at_control_state(self):
+        reply = checked()
+        reply.update(action="toggle", steps=[dict(label="Win32.ManualMixedControlOnly")])
+        reply["post_state"]["states"] = ["indeterminate"]
+        self.assertEqual(controls.outcome("mixed", reply), "control_state_only")
+        reply["post_state"]["states"] = ["checked"]
+        with self.assertRaises(ValueError):
+            controls.outcome("mixed", reply)
 
     def test_bundled_action_binds_ref_window_and_pid_without_fallback(self):
         self.scoped(direct=True)

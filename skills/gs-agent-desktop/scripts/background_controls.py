@@ -134,6 +134,9 @@ def outcome(cmd, data):
             and post["enabled"] is True and post["offscreen"] is False and isinstance(states, list)
             and bool({"mixed", "indeterminate"}.intersection(states)) == (cmd == "mixed")
             and ("checked" in states) == (cmd == "check"), "unconfirmed checkbox state")
+    if cmd == "mixed" and not already and any(
+            step.get("label") == "Win32.ManualMixedControlOnly" for step in data.get("steps", [])):
+        return "control_state_only"
     return "already_in_state" if already else "state_verified"
 
 
