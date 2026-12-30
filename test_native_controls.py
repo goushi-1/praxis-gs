@@ -156,6 +156,32 @@ class InactiveWindowTests(unittest.TestCase):
                     self.assertIn("ambiguous", out.get("error", ""))
                     self.assertFalse(out["recheck_before_retry"])
                     verify()
+                    # A and B contain the same motif in different places and different states.
+                    args = {}
+                    marks = {}
+                    for side, x in (("A", 20), ("B", 112)):
+                        child = int((root / f"{side}.canvas").read_text())
+                        args[side] = (f"w-{windows[side]}", exe.name, child)
+                        marks[side] = api.raster_mark(*args[side], (x, 18, 64, 64), expected_pid=proc.pid)
+                    for side, cx in (("A", 52), ("B", 144)):
+                        other = "B" if side == "A" else "A"
+                        request = (*args[side], marks[side], marks[other])
+                        match = api.raster_locate(*request, expected_pid=proc.pid)
+                        self.assertEqual(match["point"], [cx, 50])
+                        options = dict(release_only=True, expected_pid=proc.pid)
+                        plan = api.raster_select(*request, match["target"], **options)
+                        self.assertEqual(plan["results"], ["planned"])
+                        self.assertFalse((root / f"{side}.tile").exists())
+                        result = api.raster_select(*request, match["target"], apply=True, **options)
+                        if side == "A":
+                            self.assertEqual(result["results"], ["patch_verified"], result)
+                            old = api.raster_select(*request, match["target"], apply=True, **options)
+                            self.assertFalse(old["recheck_before_retry"])
+                        else:
+                            self.assertEqual(result["results"], ["unknown"], result)
+                            self.assertTrue(result["recheck_before_retry"])
+                        self.assertEqual((root / f"{side}.tile").read_text(), f"514/{cx}/50\n")
+                        verify()
                 finally:
                     (root / "done").touch()
                     proc.wait(timeout=8)
@@ -379,6 +405,61 @@ class NativeControlTests(unittest.TestCase):
         self.assertEqual((result["previous_state"], result["observed_state"]), ("unchecked", "mixed"))
         self.assertEqual(result["next_target"], module._public_target(dict(item, state=2))["target"])
         self.assertEqual(writes, [(12, 0)] * 6)
+        self.act.assert_not_called()
+
+    def test_selection_binds_the_appearance_location_and_foreground_safe_route(self):
+        self.scoped(direct=True)
+        api = self.enterContext(module.NativeControls())
+        probe = self.lib.ad_gs_surface_v1
+        canvas = ("w-9", "Demo.exe", 55)
+        view = dict(window=9, pid=120, hwnd=55, app="Demo.exe", parent=9, kind="raster",
+                    frame="a" * 16, size=[320, 240], rect=[0, 0, 320, 240])
+        point = [80, 64]
+        calls = []
+        ack = dict(hwnd=55, op=15, line=0, point=point, status="patch_verified")
+
+        def reply(*args):
+            op, mode, payload = args[5:8]
+            query = json.loads(payload)
+            if op:
+                self.assertEqual((op, mode), (15, 0))
+                self.assertEqual(query, dict(view, pair=dict(before="b" * 16, after="c" * 16), point=point))
+                calls.append(op)
+                return self.reply("gs_surface", ack)(*args)
+            if mode == 2:
+                return self.reply("gs_surface", dict(view, mark="b" * 16 if query["region"][0] == 1 else "c" * 16))(*args)
+            self.assertEqual(mode, 3)
+            return self.reply("gs_surface", dict(view, pair=query, point=point))(*args)
+        probe.side_effect = reply
+        for region in ([True, 1, 50, 50], [1, 2, 23, 50], [1, 2, 50, 193], [-1, 2, 50, 50], [1, 2, 3]):
+            with self.assertRaises(ValueError):
+                api.raster_mark(*canvas, region, expected_pid=120)
+        probe.assert_not_called()
+        a, b = [api.raster_mark(*canvas, (x, 32, 64, 64), expected_pid=120) for x in (1, 2)]
+        loc = api.raster_locate(*canvas, a, b, expected_pid=120)
+        self.assertEqual(loc["point"], point)
+        self.assertNotIn("pair", loc)
+
+        def request(before=a, after=b, release=True, apply=True):
+            return api.raster_select(*canvas, before, after, loc["target"], expected_pid=120,
+                                     release_only=release, apply=apply)
+        self.assertEqual(request(apply=False)["results"], ["planned"])
+        for bad in (request(release=False), request(release=1), request(apply=1),
+                    request(a, a), request(b, a), request(after="d" * 16)):
+            self.assertFalse(bad["recheck_before_retry"])
+        view["frame"] = "d" * 16
+        self.assertFalse(request()["recheck_before_retry"])
+        view["frame"] = "a" * 16
+        point[0] += 1
+        self.assertFalse(request()["recheck_before_retry"])
+        point[0] -= 1
+        self.assertFalse(calls)
+        self.assertEqual(request()["results"], ["patch_verified"])
+        ack["point"] = [103, 28]
+        mismatch = request()
+        self.assertEqual(mismatch["results"], ["unknown"])
+        self.assertTrue(mismatch["recheck_before_retry"])
+        self.assertEqual(calls, [15, 15])
         self.act.assert_not_called()
 
     def test_visual_scroll_is_explicit_fresh_and_direction_checked(self):

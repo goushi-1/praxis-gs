@@ -18,6 +18,9 @@ The additional open transition reports the state chosen by the application.
 gs_control/raster.rs uses client-only rendering via a bounded worker and a
 helper in system/capture/capture_window.rs to check vertical displacement
 after a single scroll request. No pixel buffers leave the native library.
+gs_control/selection.rs matches a unique motif against two observed states
+for a narrowly scoped background selection. It verifies the local appearance
+after one client-area release notification, without moving the system pointer.
 The exact file list and changes are in ../../scripts/inactive_controls.patch.
 This is an independent, unsigned build. It is not an upstream release.
 

@@ -20,7 +20,7 @@ from background_controls import CONTROLS, check_background_window, outcome, plan
 
 # Only the bundled path gets the GS pin. Explicit DLL paths retain the upstream pin.
 BUNDLED_DLL = Path(__file__).resolve().parents[1] / "bin/windows-x64/gs_agent_window.dll"
-BUNDLED_SHA256 = "a961de27a7f39d7769ee0ede380c54edf51ce0febe9368e43831b71551bf6b45"
+BUNDLED_SHA256 = "c636d7c84d1d937555d5db681d8c853e936d55c42c776b10fb22a79f96cbe0b9"
 DLL_SHA256 = "ffcea7ea9a9a4a4d85802b78ca08af0d437ba09b59d4bd5d3e299927eccba798"
 EXE_SHA256 = "48a53a92809ea506985ae67d3961327474670964899307e0657ca65ae811192c"
 KINDS = {"click": 0, "check": 10, "uncheck": 11}
@@ -218,6 +218,7 @@ class NativeControls:
         u = C.c_uint32
         self._surface = (_bind(lib, "gs_surface_v1", i, p, u, u, u, s, u, u, s, out)
                          if self._control is not None else None)
+        self._marks = {}
         self._destroy = _bind(lib, "adapter_destroy", None, p)
         self._lib = lib
         self.owner = threading.current_thread()
@@ -357,7 +358,7 @@ class NativeControls:
         _check_owner(window, expected_pid)
         return items
 
-    def _raster(self, window, app, child, pid):
+    def _raster(self, window, app, child, pid, *, mode=1, query=None):
         self._ready()
         require(self._surface is not None and re.fullmatch(r"w-[1-9][0-9]*", window)
                 and isinstance(app, str) and re.fullmatch(r"[^/\\\x00]+\.exe", app, re.IGNORECASE)
@@ -365,7 +366,8 @@ class NativeControls:
                 "expected a specific canvas HWND, window ID and EXE name")
         hwnd = _check_owner(window, pid)
         require(hwnd != child, "select a child canvas only")
-        item = self._read("gs_surface", self._surface, hwnd, pid, child, app.encode(), 0, 1, None)
+        item = self._read("gs_surface", self._surface, hwnd, pid, child, app.encode(), 0, mode,
+                          _ticket_bytes(query) if query is not None else None)
         require((item["window"], item["pid"], item["hwnd"], item["app"], item["kind"]) ==
                 (hwnd, pid, child, app, "raster") and re.fullmatch(r"[0-9a-f]{16}", item["frame"])
                 and len(item["size"]) == 2 and all(type(x) is int and 96 <= x <= 4096 for x in item["size"]),
@@ -376,6 +378,66 @@ class NativeControls:
     def raster_target(self, window, app, child, *, expected_pid):
         """Explicitly sample one authorized canvas. No frame data leaves the DLL."""
         return _public_target(self._raster(window, app, child, expected_pid))
+
+    def raster_mark(self, window, app, child, region, *, expected_pid):
+        """Sample one authorized client rectangle (x, y, width, height). No pixel export."""
+        require(type(region) in (tuple, list) and len(region) == 4 and
+                all(type(v) is int and 0 <= v <= 4096 for v in region) and
+                all(24 <= v <= 192 for v in region[2:]), "expected a bounded selection sample")
+        x, y, width, height = region
+        item = self._raster(window, app, child, expected_pid, mode=2, query={"region": list(region)})
+        mark = item["mark"]
+        require(x + width <= item["size"][0] and y + height <= item["size"][1] and
+                type(mark) is str and re.fullmatch(r"[0-9a-f]{16}", mark), "invalid selection sample")
+        self._marks.pop(mark, None)
+        self._marks[mark] = (app, width, height)
+        if len(self._marks) > 16:
+            del self._marks[next(iter(self._marks))]
+        return mark
+
+    def _selection(self, window, app, child, before, after, pid):
+        self._ready()
+        require(type(before) is str and type(after) is str and before != after and
+                before in self._marks and self._marks.get(after) == self._marks[before] and
+                self._marks[before][0] == app, "expected two matching in-session visual samples")
+        pair = {"before": before, "after": after}
+        item = self._raster(window, app, child, pid, mode=3, query=pair)
+        point = item["point"]
+        require(item["pair"] == pair and type(point) is list and len(point) == 2 and
+                all(type(v) is int and d//2 <= v <= limit - d + d//2
+                    for v, d, limit in zip(point, self._marks[before][1:], item["size"])),
+                "inconsistent selection match")
+        return item
+
+    def raster_locate(self, window, app, child, before, after, *, expected_pid):
+        """Find one unchanged visual motif and bind its position and intended appearance."""
+        item = self._selection(window, app, child, before, after, expected_pid)
+        return dict(_public_target(item), point=item["point"])
+
+    def raster_select(self, window, app, child, before, after, target, *, expected_pid,
+                      release_only=False, apply=False):
+        """Only for verified release-driven selection handlers. No generic coordinate clicks."""
+        report = {"apply": apply is True, "results": []}
+        sent = False
+        try:
+            require(type(apply) is bool and release_only is True and type(target) is str and
+                    re.fullmatch(r"[0-9a-f]{64}", target), "confirm release-only behavior and target")
+            item = self._selection(window, app, child, before, after, expected_pid)
+            require(_public_target(item)["target"] == target, "canvas, match or expected appearance changed")
+            if not apply:
+                return dict(apply=False, results=["planned"], point=item["point"])
+            encoded = _ticket_bytes(item)
+            hwnd = _check_owner(window, expected_pid)
+            report["results"] = ["unknown"]
+            sent = True
+            data = self._read("gs_surface", self._surface, hwnd, expected_pid, child, app.encode(), 15, 0, encoded)
+            require((data["hwnd"], data["op"], data["line"], data["status"]) == (child, 15, 0, "patch_verified")
+                    and data["point"] == item["point"], "unconfirmed local selection")
+            report.update(results=["patch_verified"], point=data["point"])
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, C.ArgumentError) as exc:
+            report.update(error=str(exc) if isinstance(exc, ValueError) else type(exc).__name__,
+                          recheck_before_retry=sent)
+        return report
 
     def raster_scroll(self, window, app, child, direction, target, *, expected_pid, apply=False):
         """Request one line. A change alone cannot establish the intended displacement."""

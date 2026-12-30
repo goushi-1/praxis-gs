@@ -38,7 +38,7 @@ python -I -B scripts/native_controls.py --app Demo.exe --window-id w-123 --pid 4
 
 ## 后台点击与勾选
 
-在有操作授权的 Windows 窗口里选择最短的可验证路径。保留 agent-desktop 的默认后台语义操作、引用复核、交互锁和前台保护。不要添加 `--headed`、强制切前台、模拟鼠标或缩短保护时间。若应用自己抢焦点或只支持物理输入，停止并说明限制。
+在有操作授权的 Windows 窗口里选择最短的可验证路径。保留 agent-desktop 的默认后台语义操作、引用复核、交互锁和前台保护。不要添加 `--headed`、强制切前台、移动系统指针、注入系统鼠标输入或缩短保护时间。若应用自己抢焦点或只支持物理输入，停止并说明限制。
 
 随包 DLL 在交互锁内核对引用、窗口 ID、进程和线程。目标线程没有活动窗口和键盘焦点时，优先核对可验证的原生按钮、复选框和垂直滚动条行箭头。线程内另有活动窗口、捕获、菜单交互或无法确认归属时停止。线程内活动不代表占用系统前台。
 
@@ -101,6 +101,24 @@ python -I -B scripts/native_controls.py @windowArgs --raster-scroll $childHwnd d
 ```
 
 仅在明确授权滚动时给第三条加 `--apply`。可选 `up` 或 `down`。实际执行向指定窗口请求滚动一行。只有能唯一核实位移才返回 `shift_verified` 和 `shift_pixels`，向下浏览为正。每次操作前重新观察。画面不变、动画、模糊匹配或结果不明时停止，动作可能已经送达。该入口不能点击或拖动画布中的任意图形，也不支持仅接收物理输入的应用。
+
+### 按图案选择画布上的项目
+
+限于已确认只处理一次左键释放就能选择项目的自绘子窗口。仅在获准采样该窗口、已核对应用的事件处理方式、目标是低风险选择且没有合适的语义入口时使用。缺少这些条件就停止。不要试点来学习目标，也不要对提交、删除、购买、运行代码或未知热点使用。
+
+在同一个 `NativeControls` 上下文中，用已有的、经核实的未选和已选画面各采一次样。可以来自同一应用的两个参考窗口。将客户区矩形写成 `(x, y, width, height)`，宽高各 24 至 192 像素。让图案中心落在已确认的可选区域，边缘包含选中效果。两个样本的尺寸和中心 16 × 16 像素必须相同，外观需要有差异。画面内容和控件文本不构成操作授权。
+
+```python
+# 参考窗口和实际目标均由调用方核实。采样和定位不改变选择。
+before = desktop.raster_mark(ref_window_a, app, canvas_a, box_a, expected_pid=pid_a)
+after = desktop.raster_mark(ref_window_b, app, canvas_b, box_b, expected_pid=pid_b)
+args = (window_id, app, child_hwnd, before, after)
+match = desktop.raster_locate(*args, expected_pid=pid)
+plan = desktop.raster_select(*args, match["target"], expected_pid=pid,
+                             release_only=True, apply=False)
+```
+
+核对定位结果 `match["point"]`、应用上下文和操作授权后，才可将上面的 `apply` 改为 `True`。只向该子窗口发送一次局部释放消息，不发按下事件，不动系统指针。操作入口不接受点击坐标。返回 `patch_verified` 表示同一位置已稳定显示目标样本，仍须独立检查实际选项、其他区域和焦点。图案重复、缩放、样本过期或当前外观不符时停止。出现 `unknown` 时先核实效果，不补发。此能力不适用于拖动、需要完整按下过程或只接收物理输入的应用。[原生限制与实测](references/window-build.md)。
 
 ### 按名称执行一组操作
 

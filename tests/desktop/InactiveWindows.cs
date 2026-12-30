@@ -58,8 +58,39 @@ class InactiveWindows {
   static readonly Stopwatch elapsed = Stopwatch.StartNew();
   static Process parent;
 
+  [DllImport("gdi32.dll")] static extern bool SetPixelV(IntPtr dc, int x, int y, uint rgb);
+  [DllImport(U)] static extern int FillRect(IntPtr dc, ref Rect r, IntPtr brush);
+  static readonly Dictionary<IntPtr,string> tiles = new Dictionary<IntPtr,string>();
+  static readonly Dictionary<IntPtr,bool> chosen = new Dictionary<IntPtr,bool>();
+
+  static IntPtr DrawTile(IntPtr h, string site, uint msg, IntPtr w, IntPtr l) {
+    int left = site == "A" ? 20 : 112;
+    if (msg == 20 || msg == 791 || msg == 792) { // WM_ERASEBKGND / WM_PRINT / WM_PRINTCLIENT
+      var r = new Rect { r = 205, b = 110 };
+      FillRect(w, ref r, new IntPtr(6));
+      for (int y = 0; y < 64; ++y)
+        for (int x = 0; x < 64; ++x)
+          SetPixelV(w, left+x, 18+y, chosen[h] && x < 5 ? 0x4040d0u : (uint)(x*3 + y*1024));
+      return msg == 20 ? new IntPtr(1) : IntPtr.Zero;
+    }
+    if (msg == 0x201 || msg == 0x202) {
+      int x = (int)(l.ToInt64() & 65535);
+      int y = (int)(l.ToInt64() >> 16);
+      File.AppendAllText(site + ".tile", msg + "/" + x + "/" + y + "\n");
+      // B deliberately ignores the release. Delivery alone cannot be success.
+      if (site == "A" && msg == 0x202 && w == IntPtr.Zero && x == left+32 && y == 50)
+      {
+        chosen[h] = !chosen[h];
+        InvalidateRect(h, IntPtr.Zero, true);
+      }
+      return IntPtr.Zero;
+    }
+    return DefWindowProc(h, msg, w, l);
+  }
+
   static IntPtr ProcessMsg(IntPtr h, uint msg, IntPtr w, IntPtr l) {
     string site;
+    if (tiles.TryGetValue(h, out site)) return DrawTile(h, site, msg, w, l);
     if (surfaces.TryGetValue(h, out site)) {
       // Single self-painted client area. No descendant controls.
       if (msg == 15) {
@@ -122,12 +153,14 @@ class InactiveWindows {
     if (RegisterClass(ref c) == 0) return 2;
     c.name = "GsScrollSurface";
     if (RegisterClass(ref c) == 0) return 2;
+    c.name = "GsPixelSurface";
+    if (RegisterClass(ref c) == 0) return 2;
     string[] names = { "Count", "Preview", "Three states", "Duplicate", "Another", "Drawn", "Manual", "Same", "Same", "Rule" };
     uint[] styles = { 0, BS_AUTOCHECKBOX, BS_AUTO3STATE, 0, 0, BS_OWNERDRAW, BS_3STATE, 0, 0, BS_3STATE };
     int[] ids = { 101, 102, 103, 104, 104, 105, 106, 107, 107, 109 };
     for (int i = 0; i < 2; i++) {
       string site = i == 0 ? "A" : "B";
-      IntPtr h = CreateWindowEx(0, "GsControls", "GS test", 0x00c80000, 32+300*i, 50, 275, 445,
+      IntPtr h = CreateWindowEx(0, "GsControls", "GS test", 0x00c80000, 32+300*i, 50, 275, 575,
                                 IntPtr.Zero, IntPtr.Zero, module, IntPtr.Zero);
       if (h == IntPtr.Zero) return 3;
       sites.Add(h, site);
@@ -141,6 +174,12 @@ class InactiveWindows {
                                    h, new IntPtr(108), module, IntPtr.Zero);
       if (view == IntPtr.Zero || !SetScrollRange(view, 1, 0, 10, true)) return 6;
       surfaces.Add(view, site);
+      IntPtr tile = CreateWindowEx(0, "GsPixelSurface", "", 0x50000000, 10, 410, 205, 110,
+                                   h, new IntPtr(110), module, IntPtr.Zero);
+      if (tile == IntPtr.Zero) return 7;
+      tiles.Add(tile, site);
+      chosen.Add(tile, i == 1);
+      File.WriteAllText(site + ".canvas", tile.ToInt64().ToString());
       model.Add(h, 0u);
       File.WriteAllText(site + ".model", "0");
       CheckDlgButton(h, 103, 2);

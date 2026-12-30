@@ -6,10 +6,10 @@ CC Switch 安装整个技能目录。对 Windows x64 Python 3.11+，直接使用
 
 | 项目 | 内容 |
 | --- | --- |
-| 文件 | `bin/windows-x64/gs_agent_window.dll`，5,785,088 字节，Windows x64，未签名 |
-| SHA-256 | `a961de27a7f39d7769ee0ede380c54edf51ce0febe9368e43831b71551bf6b45` |
+| 文件 | `bin/windows-x64/gs_agent_window.dll`，5,837,312 字节，Windows x64，未签名 |
+| SHA-256 | `c636d7c84d1d937555d5db681d8c853e936d55c42c776b10fb22a79f96cbe0b9` |
 | 快照补丁 SHA-256 | `48d90d5959d89a4975f18d69212e47843e8af4894706fb8209c91c28f7dd7b97` |
-| 控件补丁 SHA-256 | `47633be28369da9831931b088d63d7f498a3dc31437640c33e3429df2b60eab6` |
+| 控件补丁 SHA-256 | `58f89a13c23b2ea65299f570e5092537e7bc1d55808d352b029327c2e77a0240` |
 | 基线 | Vercel agent-desktop 1.4.1，Rust 1.89.0 MSVC，`release-ffi` |
 | 许可和修改 | [Apache 2.0](../bin/windows-x64/LICENSE) · [修改与依赖声明](../bin/windows-x64/THIRD-PARTY-NOTICES.txt) · [Rust 标准库声明](../bin/windows-x64/COPYRIGHT-library.html) |
 
@@ -85,6 +85,20 @@ AdResult ad_gs_surface_v1(const struct AdAdapter *adapter, uint32_t root, uint32
 
 没有可验证命令或状态的像素区域仍不支持任意点击。软件可在通知后弹窗、改变选区或自行激活，调用方须检查应用侧效果。
 
+### 按图案选择的范围
+
+观察和写入沿用 `ad_gs_surface_v1`。原有命令和 ABI 保持不变。新增的两种只读查询在 `expected` 中传递 JSON，写入仍在原有交互锁和前台检测内完成。
+
+| 调用 | 输入与验证 |
+| --- | --- |
+| `op=0, line=2` | `{"region":[x,y,width,height]}` 只在指定客户区取样。返回不透明的 `mark`。同线程保留最近 16 个不同样本的特征摘要，不缓存原始像素。Python 只接受当前适配器上下文获取的标记。 |
+| `op=0, line=3` | 用 `{"before":a,"after":b}` 指定一对已观察的样本。两个样本必须来自相同应用名及窗口类，尺寸相同，中心一致且局部外观不同。定位唯一的中心图案，校验整个未选样本。结果绑定两个样本、位置、进程实例、根窗口标题摘要、完整客户区画面和目标线程焦点。 |
+| `op=15, line=0` | 只接受前一步的完整观察结果。在锁内重新定位并复核当前画面。只有目标匹配且未检测到鼠标按键或修饰键按住时，才向该窗口发送一次 [WM_LBUTTONUP](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-lbuttonup)。不发送按下、移动、双击或系统级输入。 |
+
+像素选择只支持至多 2,097,152 像素的指定叶子窗口。样本宽高各 24 至 192。只比较可见颜色，保留边缘。中心 16 × 16 区域须有一行含至少 6 种颜色。先按该行过滤，候选超过 512 处即拒绝。中心和整个局部图案按摘要精确匹配。第二份相同中心即使边框不同也会导致拒绝。标记只用于匹配，不能证明用户已授权，也无法自动判断应用是否按释放事件完成选择。
+
+请求发出后，同一位置须匹配目标外观，且两次读取客户区画面一致，窗口与焦点身份不变。仅确认局部图案，不保证应用内部数据、画面其他区域或持久化结果。需要独立读回。若应用不处理单独的释放消息、画面未更新或出现未确认结果，不重放。只提供显式 Python 调用，默认预检。
+
 ## 可选构建
 
 需要 Git、带 Windows SDK 的 MSVC x64 构建工具和 Rust 1.89.0 MSVC 工具链。以下 PowerShell 示例从技能根目录开始，在可信的独立空目录中构建。先将 `$buildRoot` 设为这个目录的绝对路径。在新 PowerShell 会话中执行，环境变量只对当前会话有效。首次构建可能需要联网下载锁定依赖。
@@ -93,7 +107,7 @@ AdResult ad_gs_surface_v1(const struct AdAdapter *adapter, uint32_t root, uint32
 $ErrorActionPreference = 'Stop'
 $patch = (Resolve-Path -LiteralPath '.\scripts\window_snapshot.patch').Path
 $controls = (Resolve-Path -LiteralPath '.\scripts\inactive_controls.patch').Path
-if ((Get-FileHash -LiteralPath $controls).Hash -ne '47633BE28369DA9831931B088D63D7F498A3DC31437640C33E3429DF2B60EAB6') { throw 'Unexpected control patch' }
+if ((Get-FileHash -LiteralPath $controls).Hash -ne '58F89A13C23B2EA65299F570E5092537E7BC1D55808D352B029327C2E77A0240') { throw 'Unexpected control patch' }
 $src = Join-Path $buildRoot 'agent-desktop'
 if (Test-Path -LiteralPath $src) { throw 'Use a fresh build directory' }
 git -c core.autocrlf=false clone --depth 1 --branch v1.4.1 --single-branch https://github.com/vercel-labs/agent-desktop.git $src
@@ -158,24 +172,29 @@ with NativeControls.from_window_build(dll_path, sha256=pinned_sha256) as desktop
 
 | 场景 | 原版 | 随包版 |
 | --- | --- | --- |
-| RisohEditor 同窗、同编号、同名的复选框 | 24 次歧义拒绝，0 次误选 | 343.8 / 354.1，24/24 |
-| RisohEditor 唯一名称及编号对照 | 661.0 / 717.7，24/24 | 372.4 / 386.8，24/24 |
-| wxGlade 手动三态框，应用选择下一状态 | 957.6 / 1016.2，24/24 | 320.9 / 326.1，24/24 |
-| wxPython 隐藏滚动条的自绘画布 | 快照没有滚动动作，未计分 | 357.4 / 360.0，24/24 |
+| wxPython 缩略图画布，重新定位并选择 | 只有 SetFocus，未计分 | 387.6 / 391.0，24/24 |
+| RisohEditor 同窗、同编号、同名的复选框 | 24 次歧义拒绝，0 次误选 | 345.7 / 360.2，24/24 |
+| RisohEditor 唯一名称及编号对照 | 646.8 / 674.3，24/24 | 372.6 / 376.5，24/24 |
+| wxGlade 手动三态框，应用选择下一状态 | 1008.7 / 1187.6，24/24 | 322.8 / 326.0，24/24 |
+| wxPython 隐藏滚动条的自绘画布 | 快照没有滚动动作，未计分 | 356.1 / 360.0，24/24 |
 
-**同窗复选框。** [RisohEditor 6.2.4 便携版](https://github.com/katahiromz/RisohEditor/releases/tag/6.2.4) 自身的[资源测试对话框](https://github.com/katahiromz/RisohEditor/blob/6.2.4/src/MMainWnd_Command.cpp)加载特制的 .res 文档。界面运行于原版 RisohEditorPortable64.exe 进程内。两项都直接隶属于同一对话框，类名 Button、原生 ID 107、标签 Preview。上下两项的 HWND 和矩形不同。两次重新启动软件，交替顺序，逐次读取两个原生勾选状态。原版快照按边界匹配正确引用后，动作被 AMBIGUOUS_TARGET 拒绝，中位数 275.7 毫秒。确认两项都未改变后独立测量随包版。实际软件负责加载资源、创建控件和处理消息。重复内容来自测试文档，未将其称为软件内置设置。
+**缩略图选择。** 使用 wxPython 4.2.5 [官方 ScrolledThumbnail 示例](https://github.com/wxWidgets/Phoenix/blob/640ed28b3d0fa2ade76359743f28bea658ce6bd8/demo/agw/ScrolledThumbnail.py) 以及原有的[绘制与选择逻辑](https://github.com/wxWidgets/Phoenix/blob/640ed28b3d0fa2ade76359743f28bea658ce6bd8/wx/lib/agw/scrolledthumbnail.py)。使用第三方库提供的示例程序。两轮各启动三个进程，加载随示例提供的图片。每个画布只暴露一个组，原版看不到可选择的子项目，未通过前台点击强行对照。先由宿主设置两个不同初始选项并采集四份参考外观。随后将两个画布的宽度从 300 改为 349 和 391 像素，旧位置全部失效。第三个画布放入两张相同图片，验证歧义拒绝。
 
-**可比操作。** 另一份资源只把第二项改为 Guides、108。两版都完成 24 次，随包版中位耗时降低 43.7%。[wxGlade 1.1.1](https://github.com/wxGlade/wxGlade/blob/58ea93724aa12c0c68cdf1ee5ac3890c105da766/new_properties.py#L707) 加载两份独立计算器项目，使用内置复选框标签兼容选项。用原版 click 与随包 advance 对照。不给 DLL 指定目标值或顺序。分别核对 Name arg 控件、应用属性、原有序列化器输出的项目 XML 及另一窗口。两版进入混合态均为 8/8，全部转换的中位耗时降低 66.5%。观察的是内存模型和序列化结果，不包括重启后的持久化。
+两轮参考采样各耗时 64.0 和 60.2 毫秒，另计。重新定位中位数 20.5 毫秒，已包含在单次总耗时中。每次都核对应用选中索引、实际选中集合、原有事件日志和另外两个窗口。记录到 24/24 次正确选择，未发现多余通知。该结果只适用于已知可单独处理释放消息、可取得两种稳定外观且中心图案唯一的控件。
 
-**计时。** 同一任务从调用开始计到结果返回，排除启动和预热。原版每次取新快照并使用完整引用。随包版复用已加载的库和明确目标，动作再次检查身份和状态。随包版重复控件的首次目标发现用时 88.2 至 92.2 毫秒，手动框为 198.8 至 229.9 毫秒，均另计。三态两边都包含独立业务数据核对。唯一编号、三态任务交换调用顺序。统计包含 CLI 进程启动和驻留 DLL 的调用差异。
+**同窗复选框。** [RisohEditor 6.2.4 便携版](https://github.com/katahiromz/RisohEditor/releases/tag/6.2.4) 自身的[资源测试对话框](https://github.com/katahiromz/RisohEditor/blob/6.2.4/src/MMainWnd_Command.cpp)加载特制的 .res 文档。界面运行于原版 RisohEditorPortable64.exe 进程内。两项都直接隶属于同一对话框，类名 Button、原生 ID 107、标签 Preview。上下两项的 HWND 和矩形不同。两次重新启动软件，交替顺序，逐次读取两个原生勾选状态。原版快照按边界匹配正确引用后，动作被 AMBIGUOUS_TARGET 拒绝，中位数 285.3 毫秒。确认两项都未改变后独立测量随包版。实际软件负责加载资源、创建控件和处理消息。重复内容来自测试文档，未将其称为软件内置设置。
+
+**可比操作。** 另一份资源只把第二项改为 Guides、108。两版都完成 24 次，随包版中位耗时降低 42.4%。[wxGlade 1.1.1](https://github.com/wxGlade/wxGlade/blob/58ea93724aa12c0c68cdf1ee5ac3890c105da766/new_properties.py#L707) 加载两份独立计算器项目，使用内置复选框标签兼容选项。用原版 click 与随包 advance 对照。不给 DLL 指定目标值或顺序。分别核对 Name arg 控件、应用属性、原有序列化器输出的项目 XML 及另一窗口。两版进入混合态均为 8/8，全部转换的中位耗时降低 68.0%。观察的是内存模型和序列化结果，不包括重启后的持久化。
+
+**计时。** 同一任务从调用开始计到结果返回，排除启动和预热。原版每次取新快照并使用完整引用。随包版复用已加载的库和明确目标，动作再次检查身份和状态。随包版重复控件的首次目标发现用时 91.0 至 101.1 毫秒，手动框为 188.9 至 248.2 毫秒，均另计。三态两边都包含独立业务数据核对。唯一编号、三态任务交换调用顺序。统计包含 CLI 进程启动和驻留 DLL 的调用差异。
 
 **画布边界。** 两个 [wxPython 4.2.5 自绘滚动示例](https://github.com/wxWidgets/Phoenix/blob/640ed28b3d0fa2ade76359743f28bea658ce6bd8/demo/ScrolledWindow.py) 用工具包选项隐藏滚动条，沿用原有绘制和滚动实现。原生样式无 WS_VSCROLL，两个快照仅有 SetFocus。随包版计时包含每次重新采样。每次测到的正负 20 像素位移均与独立读取的应用视口一致，另一个窗口不变。这仍要求窗口处理标准行滚动并支持客户区绘制。另测 [DragImage 绘图示例](https://github.com/wxWidgets/Phoenix/blob/640ed28b3d0fa2ade76359743f28bea658ce6bd8/demo/DragImage.py)，一次请求没有可验证的位移，结果为 `unknown`，未补发。没有增加任意像素点击。
 
-七轮操作期间的前台事件和 7,264 次轮询均未发现目标抢占前台。应用启动准备阶段曾切换前台，临时启动辅助程序在计时前已退出。另有 22 次保护性拒绝，覆盖跨窗口、旧目标、模型缺失或矛盾、画面变化。以上结果只适用于本次观察的软件和任务。
+九轮正式样本中随包版共完成 120/120 次。操作期间的前台事件和 8,551 次轮询均未发现目标抢占前台。应用启动准备阶段记录到 24 次目标前台事件，临时启动辅助程序在计时前已退出。另有 44 次保护性拒绝，覆盖重复图案、未确认处理方式、跨窗口、旧目标、模型缺失或矛盾和画面变化。以上结果只适用于本次观察的软件和任务。
 
 ### 可选的 Windows 回归测试
 
-在仓库根目录、可交互的 Windows x64 桌面上运行。使用系统的 .NET Framework 4.x C# 编译器在临时目录构建两个同进程、同名的测试窗口。测试检查通知次数、相邻窗口、勾选状态和窗口激活消息，覆盖三态框、同编号同名按钮、实际自绘的按钮和自绘滚动区域，同时核对跨窗口目标、二态框混合请求和手动框的应用侧拒绝。两个窗口各有一个单独维护应用状态的手动框，分别按逆序三态和二态切换。核对每条通知、应用值和相邻窗口。默认测试发现会跳过这项实机测试。
+在仓库根目录、可交互的 Windows x64 桌面上运行。使用系统的 .NET Framework 4.x C# 编译器在临时目录构建两个同进程、同名的测试窗口。测试检查通知次数、相邻窗口、勾选状态和窗口激活消息，覆盖三态框、同编号同名按钮、实际自绘的按钮和自绘滚动区域，同时核对跨窗口目标、二态框混合请求和手动框的应用侧拒绝。两个窗口各有一个单独维护应用状态的手动框，分别按逆序三态和二态切换。核对每条通知、应用值和相邻窗口。两张独立自绘画布还会记录局部释放消息。A 完成选择，B 故意忽略，验证一次送达后停止。默认测试发现会跳过这项实机测试。
 
 ```powershell
 $previous = $env:GS_DESKTOP_LIVE_TEST
