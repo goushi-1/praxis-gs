@@ -32,6 +32,9 @@ watch and the guarded by-ref command. It adds the gs_series_v1 export
 in crates/ffi/src/commands/gs_series.rs and live Windows checkbox and
 text field reads in crates/windows/src/actions/gs_control/series.rs.
 The FFI command registry and surface module register these additions.
+Praxis GS added scoped UIA discovery for exact text fields and Win32
+checkboxes, local post-state validation, and full-plan verification at
+the boundaries of a text series. The changes are in task_batch.patch.
 This is an independent, unsigned build. It is not an upstream release.
 
 The Apache License, Version 2.0 is included in LICENSE. Rust 1.89.0 standard

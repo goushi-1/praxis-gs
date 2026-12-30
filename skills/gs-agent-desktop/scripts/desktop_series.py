@@ -2,6 +2,11 @@
 from __future__ import annotations
 
 import ctypes as C
+import time
+
+# Start the last independent probe after a quiet interval. Query time itself
+# is not evidence of stability; an earlier read can return stale UIA data.
+_SETTLE = .130
 
 from desktop_task import TaskError, View, check, digest, nc, _native_error, _timeout
 from desktop_flow import _journal
@@ -54,7 +59,15 @@ def _write(win, mode, data, tokens, records, mark):
             check(fault is None and pending is None and len(completed) == len(tokens)
                   and result.get("writes") == writes, "incomplete native receipt")
             if mode == 2:
-                check(result.get("observations") == writes+1, "missing observations")
+                check(result.get("observations") == 2 and type(result.get("field_reads")) is int
+                      and type(result.get("receipt_reads")) is int
+                      and 0 <= result["receipt_reads"] <= writes
+                      and result["field_reads"] >= 3*writes - result["receipt_reads"], "missing field verification")
+                task.counts["native_field_queries"] += result["field_queries"]
+                task.counts["native_receipt_reads"] += result["receipt_reads"]
+                task.counts["native_field_reads"] += result["field_reads"]
+                for stage in ("preflight","dispatch","verify"):
+                    task.spans.setdefault("native_"+stage,[]).append(result[stage+"_us"]/1000)
                 task.counts["native_snapshots"] += result["observations"]
             task.counts["background_verified"] += writes
             return result
@@ -91,6 +104,7 @@ def _text_rows(entries):
     rows = []
     for where, old, new in entries:
         row = _field_selector(where, seen)
+        check(len(row["id"].encode()) <= 512, "automation ID too long")
         check(old != new and all(type(s) is str and "\0" not in s and "\ufffc" not in s
                                  and len(s.encode()) <= 65535 for s in (old,new)), "explicit plain changes only")
         rows.append(dict(row, old=old, new=new))
@@ -115,6 +129,7 @@ def native_renames(win, entries, checkpoint, *, apply=False, timeout_ms=5000):
     win.verify()
     rows = _text_rows(entries)
     _timeout(timeout_ms)
+    check(not apply or timeout_ms > 130, "timeout too short to verify a plain edit", "timeout")
     check(type(apply) is bool, "explicit apply required")
     if not apply:
         view = win.inspect(timeout_ms=timeout_ms)
@@ -134,9 +149,10 @@ def native_renames(win, entries, checkpoint, *, apply=False, timeout_ms=5000):
             else:
                 todo.append(row)
                 tokens.append(token)
+        receipt = dict(observations=0,field_reads=0)
         if todo:
             data = dict(rows=todo, depth=win.depth, title=win.title, timeout=timeout_ms)
-            _write(win, 2, data, tokens, records, mark)
+            receipt = _write(win, 2, data, tokens, records, mark)
         if current is not None and todo:
             try:
                 final = win.inspect(timeout_ms=timeout_ms)
@@ -146,11 +162,96 @@ def native_renames(win, entries, checkpoint, *, apply=False, timeout_ms=5000):
                 raise TaskError("verification_failed", "check resumed plan", delivery="acknowledged",
                                 recheck_before_retry=True) from e
         return dict(status="complete", writes=len(todo), verified=len(rows),
-                    observations=(len(todo)+1 if todo else 0)+int(current is not None)*(1+int(bool(todo))))
+                    observations=receipt["observations"]+int(current is not None)*(1+int(bool(todo))),
+                    field_reads=receipt["field_reads"])
 
 
 def _fingerprint(tickets):
     return digest([{k:v for k,v in item.items() if k not in {"checked", "active", "focus"}} for item in tickets])
+
+
+def _field_probe(where):
+    View._validate(where)
+    if "id" in where:
+        row = _field_selector(where,set())
+        check(len(row["id"].encode()) <= 512, "automation ID too long")
+        return row
+    check(set(where) == {"role","name"} and where["role"] == "textfield"
+          and 0 < len(where["name"].encode()) <= 512, "exact ID or unique ID-less field name required")
+    return dict(id=None,name=where["name"],within=None)
+
+
+def _title(win):
+    titles = [i.get("title") for i in win.task.windows(win.scope[1])
+              if i["window_id"] == win.scope[0] and i["pid"] == win.scope[2]]
+    check(titles == [win.title], "document changed", "window_changed")
+
+
+def _local(win, mode, rows):
+    win.verify()
+    if win.title is not None:
+        _title(win)
+    with win.task.timed("local_fields" if mode == 3 else "checkbox_discovery"):
+        try:
+            reply = win.backend.series(win.scope,mode,dict(rows=rows))
+        except (ValueError,OSError) as e:
+            raise TaskError(_native_error(e), "local query refused, inspect the full window") from e
+    win.verify()
+    if win.title is not None:
+        _title(win)
+    return reply
+
+
+def _fields(win, rows):
+    items = _local(win,3,rows)["fields"]
+    check([t["id"] for t in items] == [r["id"] for r in rows] and all(
+        type(t["value"]) is str and not any(c in t["value"] for c in ("\0","\ufffc"))
+        and type(t.get("proof")) is str and t["proof"] for t in items),
+        "field mismatch", "window_changed")
+    win.task.counts["field_reads"] += 1
+    return items
+
+
+def read_plain(win, where):
+    """One fresh read of a confirmed ordinary background editor, without a write reference."""
+    return _fields(win,[_field_probe(where)])[0]["value"]
+
+
+def _confirm(win, row, before, wanted, guard, timeout_ms, receipt):
+    # An explicit canonical element-value readback can serve as sample one.
+    # An acknowledgement alone cannot. Always take another live, scoped sample.
+    end = time.monotonic() + _timeout(timeout_ms)/1000
+    first = None
+    if ((receipt.get("disposition") or {}).get("delivery") == "delivered_verified"
+            and (receipt.get("details") or {}).get("verification_scope") == "element_value"):
+        check((receipt.get("post_state") or {}).get("value") == wanted, "unexpected verified value",
+              "verification_failed")
+        first = time.monotonic()
+        win.task.counts["receipt_reads"] += 1
+    while True:
+        guard()
+        if first is not None:
+            left = first + _SETTLE - time.monotonic()
+            if left > 0:
+                check(first + _SETTLE < end, "text did not settle", "timeout")
+                time.sleep(min(left, .020))
+                continue
+        check(time.monotonic() < end, "text did not settle", "timeout")
+        item = _fields(win,[row])[0]
+        guard()
+        now = time.monotonic()
+        check(now <= end, "field observation deadline", "timeout")
+        check(item["proof"] == before["proof"], "editor replaced", "window_changed")
+        if item["value"] == wanted:
+            if first is None:
+                first = now
+            else:
+                return
+        else:
+            check(first is None and item["value"] == before["value"], "field reverted or diverged",
+                  "verification_failed")
+        if first is None:
+            time.sleep(min(.008,end-now))
 
 
 class FieldPanel:
@@ -160,36 +261,18 @@ class FieldPanel:
         self.win = win
         self._rows = []
         self._proof = None
-        view = win.inspect()
-        expected = {}
         seen = set()
         for q in selectors:
             row = _field_selector(q,seen)
             check(len(row["id"].encode()) <= 512, "automation ID too long")
-            expected[row["id"]] = _text_value(view, row)
             self._rows.append(row)
-        check(self.read() == expected, "local field differs from observation", "window_changed")
+        self.initial = self.read()
 
     def read(self):
-        w = self.win
-        w.verify()
-        if w.title is not None:
-            titles = [i.get("title") for i in w.task.windows(w.scope[1])
-                      if i["window_id"] == w.scope[0] and i["pid"] == w.scope[2]]
-            check(titles == [w.title], "document changed", "window_changed")
-        with w.task.timed("local_fields"):
-            try:
-                reply = w.backend.series(w.scope,3,dict(rows=self._rows))
-            except (ValueError,OSError) as e:
-                raise TaskError(_native_error(e), "local fields unavailable, inspect before rediscovery") from e
-        w.verify()
-        items = reply["fields"]
-        check([t["id"] for t in items] == [r["id"] for r in self._rows] and all(
-              type(t["value"]) is str and t.get("proof") for t in items), "field mismatch","window_changed")
+        items = _fields(self.win,self._rows)
         proof = tuple(t["proof"] for t in items)
         check(self._proof is None or proof == self._proof, "field was replaced","window_changed")
         self._proof = proof
-        w.task.counts["field_reads"] += 1
         return {t["id"]:t["value"] for t in items}
 
 
@@ -206,8 +289,20 @@ class CheckboxPanel:
 
     @classmethod
     def locate(cls, win, selectors):
-        """Resolve once from a complete observation, then use exact native child identities."""
+        """Resolve exact native IDs directly, or use a complete observation for compound selectors."""
         check(type(selectors) in (list,tuple) and 1 <= len(selectors) <= 32, "expected 1..32 selectors")
+        for q in selectors:
+            View._validate(q)
+        if all(set(q)=={"id","name","role"} and q["role"] == "checkbox" and q["id"].isascii()
+               and q["id"].isdigit() and len(q["id"]) <= 10 for q in selectors):
+            check(len({q["id"] for q in selectors}) == len(selectors), "duplicate checkbox IDs")
+            tickets = _local(win,4,selectors)["targets"]
+            check(len(tickets)==len(selectors) and all(
+                str(t["id"])==q["id"] and t["name"]==q["name"] for t,q in zip(tickets,selectors)),
+                "checkbox mismatch","window_changed")
+            panel = cls(win,[t["hwnd"] for t in tickets])
+            check(panel._tickets == tickets,"panel changed during discovery","window_changed")
+            return panel
         view = win.inspect()
         nodes = [view._values(view._one(q,full=True)) for q in selectors]
         check(all(v["role"] == "checkbox" and v["id"] and v["bounds"] and v["visible"]
@@ -239,9 +334,7 @@ class CheckboxPanel:
         w = self.win
         w.verify()
         if w.title is not None:
-            titles = [i.get("title") for i in w.task.windows(w.scope[1])
-                      if i["window_id"] == w.scope[0] and i["pid"] == w.scope[2]]
-            check(titles == [w.title], "document changed", "window_changed")
+            _title(w)
         with w.task.timed("local_panel"):
             try:
                 data = w.backend.series(w.scope,0,dict(rows=[dict(hwnd=h) for h in self.handles]))

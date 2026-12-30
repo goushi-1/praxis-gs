@@ -373,6 +373,8 @@ def _make_action(verb, value):
 
 
 class Windows:
+    local_fields = True
+
     def __enter__(self):
         self.native = nc.NativeControls().__enter__()
         try:
@@ -715,6 +717,11 @@ class Window:
             delay = min(.20, delay*1.7)
             self.task.counts["relocations"] += 1
 
+    def read_plain(self, where):
+        """Exact, background-only field query. No persistent refs or writes."""
+        from desktop_series import read_plain
+        return read_plain(self, where)
+
     def read_text(self, where, *, timeout_ms=3000):
         view = self.inspect(timeout_ms=timeout_ms)
         path = view._one(where,full=True)
@@ -809,7 +816,7 @@ class Window:
                 self.task.paused = True
 
     def perform(self, where, verb, *, mode="read", value=None, expected=None,
-                plain=False, verify=None, observe=None, timeout_ms=3000, before_send=None):
+                plain=False, verify=None, observe=None, timeout_ms=3000, before_send=None, local=None):
         """A fresh unique match per write. Returns a receipt or raises TaskError."""
         sent = ack = False
         t = self.task
@@ -822,6 +829,12 @@ class Window:
             if observe is not None:
                 View._validate(observe)
                 check(observe and (verb!="set_value" or observe==where), "confirm the edited field")
+            check(local is None or type(local) is bool, "explicit local verification option")
+            probe = None
+            eligible = (mode=="background" and verb=="set_value" and verify is None and observe is None
+                        and plain is True and getattr(self.backend, "local_fields", False))
+            if local is True:
+                check(eligible, "local verification requires an exact background plain edit", "unsupported")
             a = _make_action(verb, value)
             with self._guard(headed) if mode!="read" else _readonly_guard(self) as guard:
                 view = self.inspect(timeout_ms=timeout_ms)
@@ -864,13 +877,35 @@ class Window:
                               "supply an independent result check")
                     else:
                         check(callable(verify), "verification callback required")
+                if local is True or (eligible and local is None and set(where) in (
+                        {"id","role","name"},{"id","role","name","within"})
+                        and where.get("role")=="textfield" and where.get("id")
+                        and len(where["id"].encode())<=512 and set(where.get("within",{}))<={"name"}
+                        and node["id_kind"]=="automation_id"):
+                    from desktop_series import _field_probe, _fields, _confirm
+                    check("\ufffc" not in value, "embedded objects are not plain text", "unsupported")
+                    check(timeout_ms > 130, "timeout too short to verify a plain edit", "timeout")
+                    probe = _field_probe(where)
+                    check(node["role"]=="textfield" and "SetValue" in node["actions"]
+                          and node["id"] == probe["id"]
+                          and (not node["id"] or node["id_kind"]=="automation_id"),
+                          "field identity must match", "unsupported")
+                    local_before = _fields(self,[probe])[0]
+                    check(local_before["value"]==expected,"text changed before dispatch","window_changed")
                 guard()
                 if before_send is not None:
                     before_send()
                     guard()
+                    if probe is not None:
+                        check(_fields(self,[probe])[0] == local_before, "field changed in callback",
+                              "window_changed")
+                        guard()
                 with t.timed("action"):
                     t.counts[mode] += 1
                     sent = True
+                    if probe is not None:
+                        self.latest = None
+                        self._subroots.clear()
                     result = self.backend.send(self.scope,ref,a,headed)
                     check(isinstance(result,dict), "missing native receipt", "unknown")
                     ack = True
@@ -893,7 +928,10 @@ class Window:
                         if verb=="focus":
                             return n["focused"]
                         return True
-                    self.wait(observe or where, verified, timeout_ms=timeout_ms)
+                    if probe is not None:
+                        _confirm(self,probe,local_before,value,guard,timeout_ms,result)
+                    else:
+                        self.wait(observe or where, verified, timeout_ms=timeout_ms)
                     guard()
             t.counts[mode+"_verified"] += 1
             return dict(status="verified", delivery="confirmed", mode=mode)

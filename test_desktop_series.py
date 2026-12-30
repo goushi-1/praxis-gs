@@ -68,7 +68,8 @@ class Panels(Fake):
                 raise ValueError("paused")
         if self.fault == "late":
             self.checks[0] = not self.checks[0]
-        return dict(writes=n,observations=n+1,targets=tickets())
+        return dict(writes=n,observations=2,targets=tickets(),field_reads=3*n,field_queries=3*n,receipt_reads=0,
+                    preflight_us=1,dispatch_us=1,verify_us=1)
 
 
 class SeriesTests(unittest.TestCase):
@@ -233,3 +234,168 @@ sys.exit(1)"""
         self.error("verification_failed",panel.set,[True,True],self.file,apply=True)
         self.assertTrue(self.t.paused)
         self.assertEqual(self.b.sent,[0,1])
+
+    def test_initial_read_returns_a_value_without_a_snapshot(self):
+        panel = series.FieldPanel(self.w, [self.q])
+        self.assertEqual(panel.initial, {"field0":"old-1"})
+        panel.initial["field0"] = "bogus"
+        self.assertEqual(self.w.read_plain(self.q), "old-1")
+        self.assertEqual(panel.read(), {"field0":"old-1"})
+        self.assertFalse(self.b.observations)
+        self.assertEqual(self.t.counts["field_reads"], 3)
+        self.error("not_sent", self.w.read_plain, {"name":"Name"})
+        self.error("not_sent", self.w.read_plain, dict(self.q, id="x"*513))
+        self.error("not_sent", self.w.read_plain, dict(self.q, has={"role":"image"}))
+        self.assertFalse(self.b.log)
+
+    def test_read_only_narrow_scope_and_wrong_title(self):
+        win=self.t.window("w-9","demo.exe",100,title="other")
+        self.error("window_changed",win.read_plain,self.q)
+        with patch.object(self.b,"series",return_value={"fields":[{"id":"field0","proof":"a","value":"\ufffc"}]}):
+            self.error("window_changed",self.w.read_plain,self.q)
+        with patch.object(self.b,"series",side_effect=ValueError("POLICY_DENIED")):
+            self.error("unsupported",self.w.read_plain,self.q)
+        self.assertFalse(self.b.observations)
+
+    def test_local_dry_run_and_protected_preflight(self):
+        self.b.local_fields=True
+        q=dict(self.q,role="textfield")
+        self.assertEqual(self.w.replace_text(q,"old-1","next")["status"],"planned")
+        self.error("unsupported",self.w.replace_text,q,"old-1","\ufffc",mode="background")
+        self.b.fault="protected"
+        self.error("permission",self.w.replace_text,{"id":"field0"},"old-1","next",mode="background",local=True)
+        self.assertFalse(self.b.log)
+
+    def test_field_change_inside_before_send(self):
+        self.b.local_fields=True
+        q=dict(self.q,role="textfield")
+        self.error("window_changed",self.w.replace_text,q,"old-1","next",mode="background",
+                   before_send=lambda:setattr(self.b,"group","different"))
+        self.assertFalse(self.b.log)
+        self.assertTrue(self.t.paused)
+
+    def test_guarded_readback_discards_stale_snapshot(self):
+        self.b.local_fields=True
+        q=dict(self.q,role="textfield")
+        receipt=self.w.replace_text(q,"old-1","next",mode="background")
+        self.assertEqual(receipt["status"],"verified")
+        self.assertEqual(len(self.b.observations),1)
+        self.assertIsNone(self.w.latest)
+        self.assertEqual(len(self.b.log),1)
+        self.assertGreaterEqual(self.t.counts["field_reads"],3)
+        self.assertEqual(self.t.counts["receipt_reads"],0)
+
+    def test_custom_verifier_keeps_full_observation(self):
+        self.b.local_fields=True
+        q=dict(self.q,role="textfield")
+        self.w.replace_text(q,"old-1","next",mode="background",verify=lambda x:x["value"]=="next")
+        self.assertEqual(self.t.counts["field_reads"],0)
+        self.assertEqual(len(self.b.observations),2)
+
+    def _responses(self, *values):
+        items=[{"fields":[dict(id="field0",value=v,proof=p)]} for v,p in values]
+        def sample(scope,mode,payload):
+            self.assertEqual(mode,3)
+            return items.pop(0) if len(items)>1 else items[0]
+        return patch.object(self.b,"series",side_effect=sample)
+
+    def test_late_delivery_only_polls(self):
+        self.b.local_fields=True
+        with self._responses(("old-1","p"),("old-1","p"),("next","p")):
+            self.w.replace_text(self.q,"old-1","next",mode="background",local=True)
+        self.assertEqual(len(self.b.log),1)
+        self.assertGreaterEqual(self.t.counts["field_reads"],4)
+
+    def test_replacement_or_rollback_stops_the_task(self):
+        self.b.local_fields=True
+        for late in [("next","new-element"),("old-1","p"),("normalized","p")]:
+            with self.subTest(late=late), self._responses(("old-1","p"),("next","p"),late):
+                self.b.values[0]="old-1"
+                self.b.log.clear()
+                info=self.error("verification_failed",self.w.replace_text,self.q,"old-1","next",
+                                mode="background",local=True)
+                self.assertEqual(info["delivery"],"acknowledged")
+                self.assertTrue(info["recheck_before_retry"] and self.t.paused)
+                self.assertEqual(len(self.b.log),1)
+                self.t.resume(inspected=True)
+
+    def test_exact_native_receipt_needs_an_independent_read(self):
+        self.b.local_fields=True
+        receipt={"disposition":{"delivery":"delivered_verified"},
+                 "details":{"verification_scope":"element_value"},"post_state":{"value":"next"}}
+        with patch.object(self.b,"send",return_value=receipt) as send:
+            # The live editor stayed unchanged. The receipt cannot mask a rollback.
+            self.error("verification_failed",self.w.replace_text,self.q,"old-1","next",
+                       mode="background",local=True)
+            send.assert_called_once()
+        self.assertEqual(self.t.counts["field_reads"],2)
+        self.assertEqual(self.t.counts["receipt_reads"],1)
+
+    def test_local_timeout_never_replays(self):
+        self.b.local_fields=True
+        self.b.fault="ignored"
+        self.error("verification_failed",self.w.replace_text,self.q,"old-1","next",
+                   mode="background",timeout_ms=170,local=True)
+        self.assertEqual(len(self.b.log),1)
+        self.assertTrue(self.t.paused)
+
+    def test_local_counters_and_missing_evidence(self):
+        send=self.b.series
+        def missing(*args):
+            r=send(*args)
+            r["field_reads"]=1
+            return r
+        with patch.object(self.b,"series",side_effect=missing):
+            self.error("verification_failed",series.native_renames,self.w,self.edits,self.file,apply=True)
+        self.assertTrue(self.t.paused)
+        self.assertEqual(self.b.sent,[0,1])
+        self.t.resume(inspected=True)
+        self.assertEqual(series.native_renames(self.w,self.edits,self.file,apply=True)["writes"],0)
+
+    def test_checkboxes_require_matching_native_identity(self):
+        q={"id":"1","name":"Preview","role":"checkbox"}
+        with patch.object(self.b,"series",return_value={"targets":[dict(id=1,name="Other")]}):
+            self.error("window_changed",series.CheckboxPanel.locate,self.w,[q])
+        self.error("not_sent",series.CheckboxPanel.locate,self.w,[q,q])
+        self.assertFalse(self.b.observations)
+        self.assertFalse(self.b.sent)
+
+    def test_original_receipt_cannot_confirm_before_late_rollback(self):
+        # A lookup begun immediately after the receipt can still be reading
+        # the previous renderer frame when it finishes. Gate its start time.
+        from types import SimpleNamespace
+        now=[0.]
+        def advance(sec):
+            now[0]+=sec
+        clock=SimpleNamespace(monotonic=lambda:now[0], sleep=advance)
+        seen=[]
+        def sample(scope,mode,payload):
+            seen.append(now[0])
+            value="old-1" if now[0]>=.1 else "next"
+            advance(.055)
+            return {"fields":[dict(id="field0",proof="same",value=value)]}
+        receipt=dict(disposition={"delivery":"delivered_verified"},
+                     details={"verification_scope":"element_value"},post_state={"value":"next"})
+        with patch.object(series,"time",clock), patch.object(self.b,"series",side_effect=sample):
+            self.error("verification_failed",series._confirm,self.w,self.q,
+                       {"proof":"same","value":"old-1"},"next",lambda:None,3000,receipt)
+        self.assertEqual(len(seen),1)
+        self.assertGreaterEqual(seen[0],.130)
+
+    def test_unachievable_deadline_fails_before_sending(self):
+        self.b.local_fields=True
+        self.error("timeout",self.w.replace_text,self.q,"old-1","next",mode="background",
+                   local=True,timeout_ms=130)
+        self.error("timeout",series.native_renames,self.w,self.edits,self.file,apply=True,timeout_ms=100)
+        self.assertFalse(self.file.exists() or self.b.log or self.b.sent)
+
+    def test_no_id_requires_exact_unique_name(self):
+        selector={"role":"textfield","name":"Name"}
+        with patch.object(self.b,"series",return_value={
+                "fields":[{"id":None,"proof":"a","value":"old-1"}]}) as call:
+            self.assertEqual(self.w.read_plain(selector),"old-1")
+            self.assertIsNone(call.call_args.args[2]["rows"][0]["id"])
+        self.error("not_sent",self.w.read_plain,{"role":"textfield","name":""})
+        self.error("not_sent",self.w.read_plain,dict(selector,visible=True))
+        self.error("ambiguous",self.w.replace_text,selector,"old-1","next",mode="background")
+        self.assertFalse(self.b.log)
