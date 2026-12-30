@@ -56,13 +56,14 @@ gs-Artifex 是库中首个发布的 Skill，面向数字艺术与视觉创作。
 
 - `$gs-artifex 为这张双色海报调整图形与文字的层次，保留粗糙的套印效果，给出可编辑的 SVG。`
 - `$gs-artifex 让这组抽象图形按音乐重拍聚散，保留手绘抖动，检查循环衔接。`
+- `$gs-artifex 分析这段三维搭建过程片，说明哪些状态需提前保存，哪些分解动画能在完工后补做。只给方案。`
 - `$gs-artifex 保持这个空间的洁净和冷白色调，查清为什么金属看起来像塑料。先给诊断，不修改。`
 - `$gs-artifex 这是一个没有大气的低重力环境。在 Blender 里按已有模型验证接触、散布和尺度，保留可编辑控制。`
 - `$gs-artifex 在 UE 中检查这段移动视角的高光闪烁，区分材质、反射和采样原因。`
 - `$gs-artifex 用 Blender 制作可编辑的模块化展厅，在 UE 中检查移动视角下的反射和接缝。`
 - `$gs-artifex 仅用 Three.js 生成可在浏览器中自由探索的空间。提供可重复的随机种子，并检查窄屏画幅与材质细节。`
 
-[Skill 入口](skills/gs-artifex/SKILL.md) · [现场制作](skills/gs-artifex/references/live.md) · [尺度与表面](skills/gs-artifex/references/form.md) · [环境分布与光](skills/gs-artifex/references/fields.md) · [镜头与交付](skills/gs-artifex/references/view.md)
+[Skill 入口](skills/gs-artifex/SKILL.md) · [现场制作](skills/gs-artifex/references/live.md) · [尺度与表面](skills/gs-artifex/references/form.md) · [环境分布与光](skills/gs-artifex/references/fields.md) · [三维分解动画](skills/gs-artifex/references/breakdown.md) · [镜头与交付](skills/gs-artifex/references/view.md)
 
 [Three.js 制作与验收](skills/gs-artifex/references/threejs.md) · [着色器迁移](skills/gs-artifex/references/shaders.md)
 
