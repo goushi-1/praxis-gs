@@ -52,9 +52,9 @@ python -I -B scripts/native_controls.py --app Demo.exe --window-id w-123 --pid 4
 2. 多次独立单步请求可使用下文的 `NativeControls()` 复用适配器，适用于同一进程的多个窗口和不同进程的同名窗口。
 3. 同一窗口的独立批处理需要官方 EXE。仅在确认各操作不互相影响时才用批处理。
 
-### 同名控件与自绘区域
+### 同名控件、手动三态框与自绘区域
 
-只在需要区分同名同编号按钮，或操作受支持的滚动区域时使用。先以同一个应用、窗口和进程获取候选。仅选择与任务能明确对应的项。用 `rect`、父窗口、子窗口和预期用途核对位置，不默认选第一项。复制该项的完整 `target`。下列 PowerShell 示例使用已核实的变量，仅做预检。
+需要区分同名同编号控件、交给应用推进三态框或操作支持的画布时使用。先以同一个应用、窗口和进程获取候选。仅选择与任务能明确对应的项。用 `rect`、父窗口、子窗口和预期用途核对位置，不默认选第一项。复制该项的完整 `target`。下列 PowerShell 示例使用已核实的变量，仅做预检。
 
 ```powershell
 $windowArgs = @('--app', $app, '--window-id', $windowId, '--pid', $processId)
@@ -62,14 +62,21 @@ python -I -B scripts/native_controls.py @windowArgs --targets
 python -I -B scripts/native_controls.py @windowArgs --target $buttonTarget --action click $label
 python -I -B scripts/native_controls.py @windowArgs --target $editorTarget --canvas fold 1
 python -I -B scripts/native_controls.py @windowArgs --target $scrollTarget --scroll-line down
+python -I -B scripts/native_controls.py @windowArgs --target $manualTarget --cycle-to mixed $label
+python -I -B scripts/native_controls.py @windowArgs --target $editorTarget --caret $clientX $clientY
 ```
 
 - `button` 或 `checkbox` 仍需传入完整名称。只给名称时继续拒绝歧义。应用可能只看编号而忽略实际发送者，点击后核实目标及旁边的控件。
+- `manual` 要求应用按未选中（0）→选中（1）→混合（2）→未选中的顺序循环。确认宿主规则与当前状态后，用 `--cycle-to unchecked|checked|mixed` 加完整名称。只允许当前状态或下一步。已满足时不派发，其余只通知应用一次。需要更新业务数据时不要用控件直设代替。混合态从选中进入，不能跳过中间状态。
+- `notification_verified` 表示通知后原生控件和 UI Automation 状态一致。另查应用属性、项目输出或日志。数据不符时停止，不能补点。确认成功后下一次独立请求使用 `next_target` 或重新发现。
 - `scintilla` 可用 `fold`、`unfold` 指定折叠头的文档行号，或用 `scroll` 指定首个可见显示行。行号从 0 开始。折叠可能改变光标或视口，先确认符合任务。
+- `--caret X Y` 只在已确认的 Scintilla 子窗口中定位文本插入点。坐标为该编辑区客户区左上角起算的像素。先确认文档、视口和目标位置未变。已有选区、多插入点及无法命中文本时停止。它不会点击画布上的图标或发送物理鼠标事件。
 - `vertical` 只支持带标准垂直滚动条的可核实叶子窗口。用 `--scroll-line up` 或 `down` 发送一次行滚动请求。一行的实际距离由软件决定。
 - 需要写入时，在明确获准的单条动作上加 `--apply`。预检只确认匹配，具体行是否可折叠、滚动边界等会在派发前再检查。换页、窗口重建或布局变化后重新观察。目标消失、无匹配、发生错误或效果不明时停止，不能换方法重发。
 
 Python 调用 `desktop.targets(window_id, app_name, expected_pid=pid)` 查看候选。选择后用 `desktop.surface(window_id, app_name, "fold", token, line=1, expected_pid=pid)` 预检。按钮使用 `"click"` 及 `name=label`，滚动区域使用 `"line-up"` 或 `"line-down"`。默认不派发。
+
+使用 `desktop.surface(window_id, app_name, "cycle", token, expected_pid=pid, name=label, state="mixed", read_model=read_app_state)` 可同时核对业务数据。由调用方提供只读函数，从同一目标的独立应用数据读取 `"unchecked"`、`"checked"` 或 `"mixed"`。预检只读当前数据。执行时前后均核对，通过才返回 `model_verified=True`。避免把控件本身的再次读数当成应用数据。
 
 ### 按名称执行一组操作
 

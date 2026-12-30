@@ -6,10 +6,10 @@ CC Switch 安装整个技能目录。对 Windows x64 Python 3.11+，直接使用
 
 | 项目 | 内容 |
 | --- | --- |
-| 文件 | `bin/windows-x64/gs_agent_window.dll`，5,733,888 字节，Windows x64，未签名 |
-| SHA-256 | `672497b4b02a40661da2e10a82ff2bbf9e6c2d0fb1f525e3edae8ac5836e0398` |
+| 文件 | `bin/windows-x64/gs_agent_window.dll`，5,769,728 字节，Windows x64，未签名 |
+| SHA-256 | `8fc9b927ffeb8c569e6488deffaad3d702f10cf79b1c0c1ec9e6a054d035d43e` |
 | 快照补丁 SHA-256 | `48d90d5959d89a4975f18d69212e47843e8af4894706fb8209c91c28f7dd7b97` |
-| 控件补丁 SHA-256 | `de6006eb802180ccad5b7b329512f8f3d882af64acde6aacfee4cf93112ad7cb` |
+| 控件补丁 SHA-256 | `420f57676d90ee9563aa8c3d9d29055a27d15fdd2e08a9b8e1f90270691fda94` |
 | 基线 | Vercel agent-desktop 1.4.1，Rust 1.89.0 MSVC，`release-ffi` |
 | 许可和修改 | [Apache 2.0](../bin/windows-x64/LICENSE) · [修改与依赖声明](../bin/windows-x64/THIRD-PARTY-NOTICES.txt) · [Rust 标准库声明](../bin/windows-x64/COPYRIGHT-library.html) |
 
@@ -63,15 +63,19 @@ AdResult ad_gs_surface_v1(const struct AdAdapter *adapter, uint32_t root, uint32
     uint32_t child, const char *app, uint32_t op, uint32_t line, const char *expected, char **out);
 ```
 
-先用 `--targets` 读取整窗快照和合格的原生子窗口。观察请求使用 `op=0`、`line=0` 和空指针 `expected`。Python 根据应用、进程实例、窗口及父链、控件身份、矩形和文档标识等生成 `target`。滚动位置是可变状态，不计入这个目标标记。标记只用于再次匹配，没有授权含义。预检不发送写入请求。调用方式见 [SKILL.md](../SKILL.md)。
+先用 `--targets` 读取整窗快照和合格的原生子窗口。观察请求使用 `op=0`、`line=0` 和空指针 `expected`。Python 根据应用、进程实例、窗口及父链、控件身份、矩形和文档标识等生成 `target`。滚动位置是可变状态，不计入这个目标标记。手动三态框将当前状态计入标记。标记只用于再次匹配，没有授权含义。预检不发送写入请求。调用方式见 [SKILL.md](../SKILL.md)。
 
-写入时重新读取目标。重名控件仍要求完整快照，有效的同名同角色同编号候选和实际同级控件必须相符。指定画布时直接观察子窗口，并核对 UI Automation 元素、应用、进程、根窗口、父链和画布状态。取本次完整原生观察值作为 `expected` 传入 DLL，DLL 在交互锁和上游前台监测下再检查一次，包含此时的滚动位置。写入只接受下表的命令，无法从外部指定任意消息。超时、布局变化或读回不符时不重试。
+写入时重新读取目标。重名控件仍要求完整快照，有效的同名同角色同编号候选和实际同级控件必须相符。指定手动框或画布时直接观察子窗口，并核对 UI Automation 元素、应用、进程、根窗口、父链和实时状态。取本次完整原生观察值作为 `expected` 传入 DLL，DLL 在交互锁和上游前台监测下再检查一次，包含此时的滚动位置。写入只接受下表的命令，无法从外部指定任意消息。超时、布局变化或读回不符时不重试。
 
 | 目标 | 指令和限制 |
 | --- | --- |
 | 同编号同名的原生按钮或复选框 | `op=1/2/3/4` 分别为点击、勾选、取消、混合。需要明确的子窗口身份及完整名称，`line=0`。拒绝同名且矩形相同的目标，不能用遍历顺序区分。 |
 | Scintilla 自绘内容 | `op=5/6` 按从零开始的文档行折叠或展开。检查折叠头、展开状态和下一行可见性。`op=7` 指定第一条可见显示行。行号受文档行数限制。自动换行、已折叠内容和靠近末尾的位置可能无法按指定数值定位。见 [Scintilla 折叠](https://www.scintilla.org/ScintillaDoc.html#SCI_FOLDLINE)和[显示行](https://www.scintilla.org/ScintillaDoc.html#SCI_SETFIRSTVISIBLELINE)。 |
 | 有标准垂直滚动条的自绘窗口 | `op=8/9` 表示向上或向下一行，`line=0`。仅接受可验证的无子窗口窗格、文档、组或自定义控件。核实 `WS_VSCROLL`、范围、边界和实际位置变化方向。参见 [WM_VSCROLL](https://learn.microsoft.com/en-us/windows/win32/controls/wm-vscroll)。 |
+| 应用管理的手动三态框 | `op=10`，`line=0/1/2`。要求无同编号兄弟的 `BS_3STATE`、非空名称和可无歧义编码的编号，支持有符号 16 位编号。只允许 0 → 1 → 2 → 0 的单步转换，已满足时不发通知。向实际父窗口发送一次 `BN_CLICKED`，由应用更新控件。复核完整身份、原生状态与 UI Automation。 |
+| Scintilla 文本像素位置 | `op=11`，`line = x \| (y << 16)`，两个客户区坐标均为 0 至 32767。两次用 [SCI_POSITIONFROMPOINTCLOSE](https://www.scintilla.org/ScintillaDoc.html#SCI_POSITIONFROMPOINTCLOSE) 确认同一位置，仅允许单一空选区且无虚拟空格。用 [SCI_SETEMPTYSELECTION](https://www.scintilla.org/ScintillaDoc.html#SCI_SETEMPTYSELECTION) 定位，复核位置、锚点及窗口和文档标记。 |
+
+只有确认宿主采用该循环时才使用 `--cycle-to`。不要在 `control_state_only` 后假定应用数据已同步。Python 的 `read_model` 可在派发前后独立读取宿主数据，详见 [SKILL.md](../SKILL.md)。调用方负责保证读取的是同一对象。前值不符则不发通知，后值不符或不可读时返回未知，不能重试。仅 `notification_verified` 不足以证明持久化。没有把任意回调或消息开放给命令行。
 
 没有可验证命令或状态的像素区域仍不支持任意点击。软件可在通知后弹窗、改变选区或自行激活，调用方须检查应用侧效果。
 
@@ -83,7 +87,7 @@ AdResult ad_gs_surface_v1(const struct AdAdapter *adapter, uint32_t root, uint32
 $ErrorActionPreference = 'Stop'
 $patch = (Resolve-Path -LiteralPath '.\scripts\window_snapshot.patch').Path
 $controls = (Resolve-Path -LiteralPath '.\scripts\inactive_controls.patch').Path
-if ((Get-FileHash -LiteralPath $controls).Hash -ne 'DE6006EB802180CCAD5B7B329512F8F3D882AF64ACDE6AACFEE4CF93112AD7CB') { throw 'Unexpected control patch' }
+if ((Get-FileHash -LiteralPath $controls).Hash -ne '420F57676D90EE9563AA8C3D9D29055A27D15FDD2E08A9B8E1F90270691FDA94') { throw 'Unexpected control patch' }
 $src = Join-Path $buildRoot 'agent-desktop'
 if (Test-Path -LiteralPath $src) { throw 'Use a fresh build directory' }
 git -c core.autocrlf=false clone --depth 1 --branch v1.4.1 --single-branch https://github.com/vercel-labs/agent-desktop.git $src
@@ -142,26 +146,29 @@ with NativeControls.from_window_build(dll_path, sha256=pinned_sha256) as desktop
 
 ## 本版实测
 
-### 第三方软件配对结果
+### 第三方软件实测
 
-在 Windows x64 上使用 7-Zip 26.06 和 [SciTE 5.7.0](https://www.scintilla.org/SciTEDownload.html)。每项使用两个同名窗口、两轮反向顺序，交替窗口和操作方向。按原版 1.4.1 Windows EXE 取新快照并执行完整引用，与固定摘要的随包 DLL 复用 Python 适配器比较。已知目标下从调用开始到返回计时。7-Zip 双方每次取整窗快照。SciTE 原版重新查找编辑窗格并按引用滚动一行，随包版对已指定的画布重新观察原生子窗口和 UI Automation 状态，再在交互锁内核对。两版均不计应用启动、首次定位、初始化、预热和外部读回。
+在 Windows x64 上以固定的 1.4.1 原版 EXE 和本页随包 DLL 做两轮测试。表中为中位数 / P95（毫秒）及达到目标状态的次数。每组 24 次，P95 取第 23 个样本。拒绝不算误操作，拒绝耗时单列。
 
-| 操作 | 原版中位数 | 随包中位数 | 耗时降幅 | 原版 P95 | 随包 P95 | 原版正确 | 随包正确 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 7-Zip 勾选和取消“压缩共享文件” | 1625.1 | 595.1 | 63.4% | 1689.6 | 624.4 | 24/24 | 24/24 |
-| SciTE 自绘编辑器上下滚动一行 | 344.3 | 319.1 | 7.3% | 370.2 | 332.7 | 24/24 | 24/24 |
+| 场景 | 原版 1.4.1 | 随包 DLL |
+| --- | --- | --- |
+| wxGlade 手动三态转换 | 971.7 / 1027.5，24/24 | 322.2 / 329.4，24/24 |
+| Notepad++ 同窗双编辑区分别滚动 | 24 次均拒绝，0 次误滚 | 322.6 / 328.5，24/24 |
+| Notepad++ 两区分别按点定位插入点 | 没有相同的语义命令，未计分 | 325.2 / 326.9，24/24 |
 
-单位为毫秒，P95 为每组排序后第 23 个样本。两版均为 48/48，随包版在 47/48 组配对中较快。降幅按未取整的中位数计算，包含两种调用方式的差异。初版对 SciTE 每次重复遍历整棵控件树，随包版中位数 392.2 毫秒，原版 380.5 毫秒。该开发轮次单独记录，没有混入表中。
+[wxGlade 1.1.1](https://github.com/wxGlade/wxGlade/blob/58ea93724aa12c0c68cdf1ee5ac3890c105da766/new_properties.py#L707) 使用 wxPython 4.2.5，加载两份独立的计算器示例，启用自带的复选框标签兼容选项。每轮两个窗口的 `Name arg` 均为相同编号的 `BS_3STATE`，两轮编号分别为 −31747 和 −31689。外部测试程序打开属性页，在应用线程读取属性及原有序列化器生成的项目 XML，保留原有事件处理。未选中写 0，选中写 1，混合时省略该属性。每次对照原生状态、属性、XML 和另一个窗口。其中进入混合态两版均为 8/8。原版用 `click`，另测 `toggle` 曾从选中经过混合后落到未选中，未混入对照。
 
-SciTE 折叠标记没有独立的可操作引用。随包版另测折叠和展开共 24 次，正确 24/24，中位数 320.0 毫秒，P95 为 332.4 毫秒。未把缺少对等入口的项目计作原版失败。
+原版每次取新快照、按完整引用调用 CLI。随包版复用已加载的库与明确目标，每次重读原生身份、状态并在锁内复核。两边均计入应用数据核对。排除启动、预热和首次发现，wxGlade 单窗首次发现 191.6 至 219.9 毫秒。交换窗口和两种调用方式的先后顺序。三态请求中位耗时降低 **66.8%**，24 对均较快。结果包含调用方式差异。
 
-启动测试应用时有前台切换，准备程序在操作前解除临时保护并退出。最终四轮的前台事件和 7,831 次轮询（含预热、专项及验证）均未记录目标进入前台。逐次核对另一窗口、目标及相邻状态，SciTE 同时检查光标、选区端点和文件内容，7-Zip 取消后没有生成压缩包。只能说明此次测试的应用和操作未触发抢焦点。
+[Notepad++ 8.8.8](https://github.com/notepad-plus-plus/notepad-plus-plus/releases/tag/v8.8.8) 的两个 Scintilla 窗格有同一父窗口，原生标题均为 `Notepad++`，编号均为 0。UI Automation 未给出名称或独立编号。每次先按快照边界找到原版引用，滚动返回 `AMBIGUOUS_TARGET`，拒绝中位数 371.6 毫秒。确认两个窗格都未移动后，独立测量随包版对同一目标的滚动。逐次检查两区的首行、插入点、选区端点及修改标记，退出后核对文件摘要。首次发现整窗两个目标用时 199.7 至 246.6 毫秒。
 
-### 同进程 Win32 测试窗口
+四轮测试在应用启动和临时前台保护解除后才计量。准备阶段有前台切换。操作阶段前台事件及 5,515 次轮询均未发现测试进程进入前台。另有 36 次预期拒绝，覆盖跨窗口、过期目标、跳步、应用值不符、无效点等。单独测试已选文本及多个插入点均保持原状。结果仅覆盖这些软件和动作。
 
-两个同名窗口使用真实自绘、滚动处理和通知日志。32 次正向请求中有 28 次状态变化或点击及 4 次已满足请求。另有 12 次预期拒绝。覆盖同名同编号子窗口的反序点击、手动混合态、自动三态、同编号异名按钮、自绘按钮和没有子控件的自绘滚动区域。核对每条通知的发送句柄，检查另一窗口的记录及激活消息。
+### 补充窗口和不支持的画布
 
-模拟应用的手动三态框只按自身规则切换二态。从混合态发出取消通知后，应用将控件设成选中。单独的回归测试确认会报告失败，不自动重放。直接请求混合态时控件读回正确，未触发该点击回调。重名按钮和手动三态的这些验证来自测试程序，尚未在第三方软件中验证。
+- 用 wxGlade 生成的独立对话框含两个同父窗口、编号均为 107、标签均为 `Preview` 的原生复选框。随包版 12/12 命中且另一项未变，中位数 340.2 毫秒。原版 12 次拒绝，中位数 262.7 毫秒。此组来自专用测试项目。第三方软件中的同窗实测样本为上述零编号编辑区。
+- [wxPython DragImage](https://github.com/wxWidgets/Phoenix/blob/640ed28b3d0fa2ade76359743f28bea658ce6bd8/demo/DragImage.py) 的图形由画布绘制，没有受支持的对象命中和状态读回接口。测试发现 0 个合格目标，原生观察被拒绝。没有派发点击。
+- 同进程 Win32 测试窗口记录通知和激活事件。其手动框只执行二态切换，从混合请求转为未选中时会变成选中。通用入口和新入口均报告未达预期，日志验证各自仅有一次通知。
 
 ### 可选的 Windows 回归测试
 

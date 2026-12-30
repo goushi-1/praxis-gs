@@ -115,8 +115,16 @@ class InactiveWindowTests(unittest.TestCase):
                             expected[side].append(f"scroll/{pos}")
                             verify()
                         # An application may override a manual binary request. Never retry it.
-                        out = api.single(wid, exe.name, "uncheck", "Manual", apply=True, expected_pid=proc.pid)
-                        self.assertIn("ACTION_FAILED", out["error"])
+                        if side == "A":
+                            out = api.single(wid, exe.name, "uncheck", "Manual", apply=True, expected_pid=proc.pid)
+                            self.assertIn("ACTION_FAILED", out["error"])
+                        else:
+                            manual, = [x for x in targets if x["kind"] == "manual"]
+                            self.assertEqual(manual["state"], 2)
+                            out = api.surface(wid, exe.name, "cycle", manual["target"], name="Manual",
+                                              expected_pid=proc.pid, state="unchecked", apply=True)
+                            self.assertIn("error", out)
+                            self.assertNotIn("next_target", out)
                         self.assertTrue(out["recheck_before_retry"])
                         expected[side].append(f"106/{side}-Manual/0/2/1")
                         verify()
@@ -261,6 +269,88 @@ class NativeControlTests(unittest.TestCase):
         self.act.assert_not_called()
         self.lib.ad_gs_execute_control_v1.assert_not_called()
         snapshot.assert_not_called()  # Explicit canvas operations reobserve the native child.
+
+    def test_manual_cycle_requires_one_known_step_and_independent_readback(self):
+        self.scoped(direct=True)
+        api = self.enterContext(module.NativeControls())
+        self.enterContext(patch.object(module, "_candidate_handles", return_value=[55]))
+        self.snap["tree"] = dict(role="checkbox", name="Sample", available_actions=["Toggle"],
+                                 native_id=dict(kind="automation_id", value="-120"))
+        self.direct.side_effect = self.reply("snapshot", self.snap)
+        probe = self.lib.ad_gs_surface_v1
+        item = dict(window=9, pid=120, app="Demo.exe", hwnd=55, parent=21, name="Sample", state=1,
+                    id=-120, instance="gen1", kind="manual", rect=[0, 0, 20, 40])
+        writes = []
+        ack = dict(hwnd=55, status="notification_verified", op=10, line=2)
+
+        def reply(*args):
+            if args[-2] is not None:
+                writes.append((args[5], args[6]))
+                self.assertEqual(json.loads(args[-2]), item)
+                return self.reply("gs_surface", ack)(*args)
+            return self.reply("gs_surface", item)(*args)
+
+        probe.side_effect = reply
+        c, = api.targets("w-9", "Demo.exe", expected_pid=120)
+        self.assertEqual(c["state"], 1)
+        self.direct.reset_mock()
+
+        def run(**changes):
+            kw = dict(name="Sample", expected_pid=120, state="mixed", apply=True)
+            return api.surface("w-9", "Demo.exe", "cycle", c["target"], **(kw | changes))
+
+        self.assertEqual(run(apply=False)["results"], ["planned"])
+        for invalid in (dict(name="Other"), dict(state="unchecked"), dict(state=2), dict(point=(1, 1)),
+                        dict(read_model=lambda: "mixed"), dict(read_model=lambda: True)):
+            self.assertFalse(run(**invalid)["recheck_before_retry"])
+        self.assertEqual(writes, [])
+        self.assertNotIn("model_verified", run())
+        for values in (["checked", "checked"], ["checked"]):
+            out = run(read_model=iter(values).__next__)
+            self.assertTrue(out["recheck_before_retry"])
+            self.assertNotIn("next_target", out)
+            self.assertEqual(out["results"], ["unknown"])
+        good = run(read_model=iter(["checked", "mixed"]).__next__)
+        self.assertTrue(good["model_verified"])
+        self.assertEqual(good["next_target"], module._public_target(dict(item, state=2))["target"])
+        ack["status"] = "control_state_only"
+        self.assertTrue(run()["recheck_before_retry"])
+        item["state"] = 2
+        self.assertFalse(run()["recheck_before_retry"])
+        self.assertEqual(writes, [(10, 2)] * 5)
+        self.direct.assert_not_called()
+        self.act.assert_not_called()
+
+    def test_caret_accepts_only_bounded_scintilla_points(self):
+        self.scoped(direct=True)
+        api = self.enterContext(module.NativeControls())
+        self.enterContext(patch.object(module, "_candidate_handles", return_value=[55]))
+        probe = self.lib.ad_gs_surface_v1
+        item = dict(window=9, pid=120, app="Demo.exe", hwnd=55, parent=9, kind="scintilla", document="doc")
+        writes = []
+
+        def reply(*args):
+            out = item
+            if args[-2] is not None:
+                writes.append((args[5], args[6]))
+                out = dict(hwnd=55, status="state_verified", op=11, line=(8 << 16) | 2)
+            return self.reply("gs_surface", out)(*args)
+
+        probe.side_effect = reply
+
+        def attempt(point, **kw):
+            return api.surface("w-9", "Demo.exe", "caret", module._public_target(item)["target"],
+                               expected_pid=120, point=point, apply=True, **kw)
+
+        for bad in (None, [1], [-1, 0], (0, 32768), [False, 1], "12", [1, 2, 3]):
+            self.assertFalse(attempt(bad)["recheck_before_retry"])
+        self.assertFalse(attempt((2, 8), line=1)["recheck_before_retry"])
+        self.assertEqual(attempt((2, 8))["results"], ["state_verified"])
+        for kind in ("vertical", "button", "manual", "pixels"):
+            item["kind"] = kind
+            self.assertFalse(attempt((2, 8))["recheck_before_retry"])
+        self.assertEqual(writes, [(11, (8 << 16) | 2)])
+        self.act.assert_not_called()
 
     def test_twins_require_snapshot_and_explicit_identity(self):
         self.scoped(direct=True)

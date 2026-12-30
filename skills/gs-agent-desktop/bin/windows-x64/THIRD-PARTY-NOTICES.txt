@@ -10,7 +10,9 @@ module handles verified native controls including three-state checkboxes
 and owner-drawn buttons. A scoped mixed-state request retains its target
 through core post-action verification. Manual mixed sets only the native
 control. A separate scoped API validates duplicate controls by child HWND
-and supports vertical scrolling and Scintilla view operations. It adds
+and supports vertical scrolling and Scintilla view operations, including
+point-to-position caret placement. An opt-in manual cycle notifies the
+parent once and verifies the resulting native and UIA state. It adds
 gs_control/surface.rs, a Windows re-export and a guarded core entry.
 The exact file list and changes are in ../../scripts/inactive_controls.patch.
 This is an independent, unsigned build. It is not an upstream release.

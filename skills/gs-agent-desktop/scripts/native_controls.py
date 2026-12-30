@@ -20,7 +20,7 @@ from background_controls import CONTROLS, check_background_window, outcome, plan
 
 # Only the bundled path gets the GS pin. Explicit DLL paths retain the upstream pin.
 BUNDLED_DLL = Path(__file__).resolve().parents[1] / "bin/windows-x64/gs_agent_window.dll"
-BUNDLED_SHA256 = "672497b4b02a40661da2e10a82ff2bbf9e6c2d0fb1f525e3edae8ac5836e0398"
+BUNDLED_SHA256 = "8fc9b927ffeb8c569e6488deffaad3d702f10cf79b1c0c1ec9e6a054d035d43e"
 DLL_SHA256 = "ffcea7ea9a9a4a4d85802b78ca08af0d437ba09b59d4bd5d3e299927eccba798"
 EXE_SHA256 = "48a53a92809ea506985ae67d3961327474670964899307e0657ca65ae811192c"
 KINDS = {"click": 0, "check": 10, "uncheck": 11}
@@ -97,10 +97,11 @@ def _check_scope():
 
 
 _SURFACE_OP = {"click": 1, "check": 2, "uncheck": 3, "mixed": 4, "fold": 5,
-               "unfold": 6, "scroll": 7, "line-up": 8, "line-down": 9}
+               "unfold": 6, "scroll": 7, "line-up": 8, "line-down": 9, "cycle": 10, "caret": 11}
+_STATES = ("unchecked", "checked", "mixed")
 
 
-def _candidate_handles(hwnd, pid, twins):
+def _candidate_handles(hwnd, pid, twins, *, manual_only=False, canvas_only=False):
     # Only enumerate visible descendants of this HWND. Never pick by order.
     user = C.WinDLL("user32", winmode=0x800)
     callback = C.WINFUNCTYPE(C.c_int, C.c_void_p, C.c_ssize_t)
@@ -124,9 +125,12 @@ def _candidate_handles(hwnd, pid, twins):
             owner = C.c_uint32()
             if thread(h, C.byref(owner)) and owner.value == pid and visible(h):
                 buf = C.create_unicode_buffer(128)
-                if name(h, buf, len(buf)) and (buf.value == "Scintilla" or style(h, -16) & 0x00200000 or
-                        (buf.value.lower() == "button" and str(control_id(h)) in twins)):
-                    items.append(h)
+                if name(h, buf, len(buf)):
+                    if buf.value.lower() == "button":
+                        if not canvas_only and (str(control_id(h)) in twins or style(h, -16) & 15 == 5):
+                            items.append(h)
+                    elif not manual_only and (buf.value == "Scintilla" or style(h, -16) & 0x00200000):
+                        items.append(h)
             return len(items) <= 64
         except Exception:
             failed.append(True)
@@ -137,12 +141,21 @@ def _candidate_handles(hwnd, pid, twins):
     return items
 
 
+def _read_model(reader):
+    try:
+        value = reader()
+    except Exception as exc:
+        raise ValueError("application model unavailable") from exc
+    require(type(value) is str and value in _STATES, "invalid application model response")
+    return value
+
+
 def _ticket_bytes(item):
     return json.dumps(item, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
 
 
 def _public_target(item):
-    fields = ("kind", "hwnd", "parent", "id", "rect", "name", "lines", "first", "range")
+    fields = ("kind", "hwnd", "parent", "id", "rect", "name", "lines", "first", "range", "state")
     view = {k: item[k] for k in fields if k in item}
     # Scroll position is state. The fresh ticket still binds it at dispatch.
     identity = {k: v for k, v in item.items() if k != "first"}
@@ -286,18 +299,18 @@ class NativeControls:
             counts[key] = counts.get(key, 0) + 1
         return counts
 
-    def _targets(self, window, app, pid, *, canvas_only=False):
+    def _targets(self, window, app, pid, *, canvas_only=False, manual_only=False):
         self._ready()
         require(self._surface is not None and re.fullmatch(r"w-[1-9][0-9]*", window)
                 and isinstance(app, str) and re.fullmatch(r"[^/\\\x00]+\.exe", app, re.IGNORECASE),
                 "expected bundled library, window ID and EXE name")
         hwnd = _check_owner(window, pid)
-        # Discovery and twins need the whole UIA tree. A selected canvas uses
-        # fresh HWND, UIA, document and scroll snapshots before and under lease.
-        counts = {} if canvas_only else self._snapshot_counts(window, app, pid, hwnd)
+        # Discovery and twins need the full snapshot. For a selected manual
+        # control or canvas the DLL re-reads the HWND, UIA and state under lease.
+        counts = {} if canvas_only or manual_only else self._snapshot_counts(window, app, pid, hwnd)
         twins = {key[2] for key, count in counts.items() if count >= 2}
         tickets = []
-        for child in _candidate_handles(hwnd, pid, twins):
+        for child in _candidate_handles(hwnd, pid, twins, manual_only=manual_only, canvas_only=canvas_only):
             require(0 < child <= 0xffffffff, "invalid native child")
             try:
                 item = self._read("gs_surface", self._surface, hwnd, pid, child, app.encode(), 0, 0, None)
@@ -307,18 +320,22 @@ class NativeControls:
                 raise
             require((item["window"], item["pid"], item["hwnd"], item["app"]) == (hwnd, pid, child, app),
                     "inconsistent child identity")
-            if item["kind"] in ("scintilla", "vertical") or counts.get(
+            if item["kind"] == "manual":
+                if manual_only or counts.get(("checkbox", item.get("name"), str(item["id"]))) == 1:
+                    tickets.append(item)
+            elif item["kind"] in ("scintilla", "vertical") or counts.get(
                     (item["kind"], item.get("name"), str(item["id"])), 0) >= 2:
                 tickets.append(item)
         _check_owner(window, pid)
         return tickets
 
     def targets(self, window, app, *, expected_pid):
-        """Inspect identical native controls, Scintilla editors and vertical scroll surfaces."""
+        """Inspect native twins, manual three-state controls and supported canvases."""
         return [_public_target(t) for t in self._targets(window, app, expected_pid)]
 
-    def surface(self, window, app, command, target, *, expected_pid, name=None, line=None, apply=False):
-        """Use one explicit identity, never an ordinal, coordinate, or stored ref."""
+    def surface(self, window, app, command, target, *, expected_pid, name=None, line=None, apply=False,
+                point=None, state=None, read_model=None):
+        """Use a fresh typed target. A model reader must observe independent application data."""
         report = {"apply": apply is True, "results": []}
         dispatch = False
         try:
@@ -326,22 +343,40 @@ class NativeControls:
                     and re.fullmatch(r"[0-9a-f]{64}", target), "expected an inspected target")
             canvas = command in ("fold", "unfold", "scroll")
             step = command in ("line-up", "line-down")
-            if step:
+            cycle, caret = command == "cycle", command == "caret"
+            require(cycle or (state is None and read_model is None), "model options require cycle")
+            require(caret or point is None, "only caret accepts a client point")
+            if caret:
+                require(name is None and line is None and isinstance(point, (list, tuple)) and len(point) == 2
+                        and all(type(v) is int and 0 <= v <= 32767 for v in point), "invalid client point")
+                line = point[0] | (point[1] << 16)
+            elif step:
                 require(name is None and line is None, "scroll step takes no line or name")
             elif canvas:
                 require(name is None and type(line) is int and 0 <= line <= 0x7fffffff, "expected zero-based line")
             else:
                 require(line is None and isinstance(name, str) and name.strip(), "expected exact control label")
-            items = self._targets(window, app, expected_pid, canvas_only=canvas or step)
+            if cycle:
+                require(state in _STATES and (read_model is None or callable(read_model)), "bad cycle options")
+                line = _STATES.index(state)
+            items = self._targets(window, app, expected_pid, canvas_only=canvas or step or caret, manual_only=cycle)
             matches = [t for t in items if _public_target(t)["target"] == target]
             require(len(matches) == 1, "target missing, changed or ambiguous")
             item = matches[0]
             expected = "button" if command == "click" else "checkbox"
-            if canvas or step:
-                expected = "scintilla" if canvas else "vertical"
+            if canvas or step or caret:
+                expected = "vertical" if step else "scintilla"
+            elif cycle:
+                expected = "manual"
             require(item["kind"] == expected and item.get("name") == name, "wrong role or label")
             if canvas:
                 require(line < item["lines"], "line beyond document")
+            if cycle:
+                before = item["state"]
+                require(type(before) is int and 0 <= before <= 2 and line in (before, (before + 1) % 3),
+                        "only the current or next declared cycle state is allowed")
+                if read_model is not None:
+                    require(_read_model(read_model) == _STATES[before], "model and control disagree before dispatch")
             if not apply:
                 return {"apply": False, "results": ["planned"]}
             self._ready()
@@ -353,10 +388,18 @@ class NativeControls:
             data = self._read("gs_surface", self._surface, hwnd, expected_pid, item["hwnd"],
                               app.encode(), op, line or 0, encoded)
             valid = {"verify_effect"} if command == "click" else {"state_verified", "already_in_state"}
+            if cycle:
+                valid = {"already_in_state" if line == before else "notification_verified"}
             if command == "mixed":
                 valid.add("control_state_only")
             require((data["hwnd"], data["op"], data["line"]) == (item["hwnd"], op, line or 0)
                     and data["status"] in valid, "unconfirmed surface response")
+            if cycle:
+                if read_model is not None:
+                    require(_read_model(read_model) == state, "model not confirmed after dispatch")
+                    report["model_verified"] = True
+                # Rust rechecked the entire ticket with only state changed.
+                report["next_target"] = _public_target(dict(item, state=line))["target"]
             report["results"] = [data["status"]]
         except (OSError, ValueError, TypeError, KeyError, AttributeError, C.ArgumentError) as exc:
             report.update(error=str(exc) if isinstance(exc, ValueError) else type(exc).__name__,
@@ -428,6 +471,9 @@ def main(argv=None):
     mode.add_argument("--action", nargs=2, metavar=("click|check|uncheck|mixed", "EXACT_NAME"))
     mode.add_argument("--targets", action="store_true", help="List native twins and supported canvases")
     mode.add_argument("--canvas", nargs=2, metavar=("fold|unfold|scroll", "ZERO_BASED_LINE"))
+    mode.add_argument("--cycle-to", nargs=2, metavar=("unchecked|checked|mixed", "EXACT_NAME"),
+                      help="One app-managed step, only for a known unchecked -> checked -> mixed cycle")
+    mode.add_argument("--caret", type=int, nargs=2, metavar=("X", "Y"), help="Scintilla client pixels")
     mode.add_argument("--scroll-line", choices=("up", "down"), help="Step a native vertical scroll surface")
     parser.add_argument("--target", help="Exact token from --targets for a duplicate control or canvas")
     parser.add_argument("--app")
@@ -435,13 +481,16 @@ def main(argv=None):
     parser.add_argument("--pid", type=int)
     parser.add_argument("--apply", action="store_true", help="Execute the action (default: preview)")
     args = parser.parse_args(argv)
-    target = args.controls or args.targets or args.action or args.canvas or args.scroll_line
-    if args.apply and not (args.action or args.canvas or args.scroll_line):
+    operation = args.action or args.canvas or args.scroll_line or args.cycle_to or args.caret
+    target = args.controls or args.targets or operation
+    if args.apply and not operation:
         parser.error("--apply requires an action")
-    if args.target is not None and not (args.canvas or args.action or args.scroll_line):
+    if args.target is not None and not operation:
         parser.error("--target requires an action")
-    if args.scroll_line and not args.target:
-        parser.error("--scroll-line requires --target")
+    if (args.scroll_line or args.caret or args.cycle_to) and not args.target:
+        parser.error("surface action requires --target")
+    if args.cycle_to and args.cycle_to[0] not in _STATES:
+        parser.error("invalid cycle state")
     if args.canvas and (not args.target or args.canvas[0] not in ("fold", "unfold", "scroll")
                         or not re.fullmatch("[0-9]{1,10}", args.canvas[1])):
         parser.error("--canvas requires an operation, zero-based line and --target")
@@ -462,9 +511,15 @@ def main(argv=None):
             elif args.targets:
                 report = dict(targets=desktop.targets(args.window_id, args.app, expected_pid=args.pid))
             elif args.target is not None:
-                command, value = args.action or args.canvas or ("line-" + args.scroll_line, None)
+                if args.cycle_to:
+                    command, value = "cycle", args.cycle_to[1]
+                elif args.caret:
+                    command, value = "caret", None
+                else:
+                    command, value = args.action or args.canvas or ("line-" + args.scroll_line, None)
                 report = desktop.surface(args.window_id, args.app, command, args.target,
-                                         name=value if args.action else None,
+                                         name=value if args.action or args.cycle_to else None, point=args.caret,
+                                         state=args.cycle_to[0] if args.cycle_to else None,
                                          line=int(value) if args.canvas else None,
                                          expected_pid=args.pid, apply=args.apply)
             elif args.controls:
