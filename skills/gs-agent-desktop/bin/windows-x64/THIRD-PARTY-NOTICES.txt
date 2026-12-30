@@ -14,6 +14,10 @@ and supports vertical scrolling and Scintilla view operations, including
 point-to-position caret placement. An opt-in manual cycle notifies the
 parent once and verifies the resulting native and UIA state. It adds
 gs_control/surface.rs, a Windows re-export and a guarded core entry.
+The additional open transition reports the state chosen by the application.
+gs_control/raster.rs uses client-only rendering via a bounded worker and a
+helper in system/capture/capture_window.rs to check vertical displacement
+after a single scroll request. No pixel buffers leave the native library.
 The exact file list and changes are in ../../scripts/inactive_controls.patch.
 This is an independent, unsigned build. It is not an upstream release.
 

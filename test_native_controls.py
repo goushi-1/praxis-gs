@@ -93,6 +93,26 @@ class InactiveWindowTests(unittest.TestCase):
                             self.assertEqual(out, {"apply": True, "results": [answer]})
                             verify()
                         targets = api.targets(wid, exe.name, expected_pid=proc.pid)
+                        rule, = [x for x in targets if x["kind"] == "manual" and x["id"] == 109]
+                        token = rule["target"]
+                        peer_site = "A" if side == "B" else "B"
+                        neighbor = (root / f"{peer_site}.model").read_text()
+
+                        def read_rule():
+                            return ["unchecked", "checked", "mixed"][int((root / f"{side}.model").read_text())]
+
+                        # Neither host follows the declared 0 -> 1 -> 2 -> 0 policy.
+                        for value in (["mixed", "checked", "unchecked"] if side == "A" else ["checked", "unchecked"]):
+                            previous = read_rule()
+                            out = api.surface(wid, exe.name, "advance", token, name="Rule", read_model=read_rule,
+                                              expected_pid=proc.pid, apply=True)
+                            self.assertTrue(out.get("model_verified"), out)
+                            self.assertEqual((out["previous_state"], out["observed_state"]), (previous, value))
+                            self.assertEqual(read_rule(), value)
+                            self.assertEqual((root / f"{peer_site}.model").read_text(), neighbor)
+                            token = out["next_target"]
+                            expected[side].append(f"109/{side}-Rule/0/2/2")
+                            verify()
                         twins = sorted((x for x in targets if x["kind"] == "button"), key=lambda x: x["rect"][1])
                         self.assertEqual([x["id"] for x in twins], [107, 107])
                         self.assertNotEqual(twins[0]["target"], twins[1]["target"])
@@ -119,7 +139,7 @@ class InactiveWindowTests(unittest.TestCase):
                             out = api.single(wid, exe.name, "uncheck", "Manual", apply=True, expected_pid=proc.pid)
                             self.assertIn("ACTION_FAILED", out["error"])
                         else:
-                            manual, = [x for x in targets if x["kind"] == "manual"]
+                            manual, = [x for x in targets if x["kind"] == "manual" and x["id"] == 106]
                             self.assertEqual(manual["state"], 2)
                             out = api.surface(wid, exe.name, "cycle", manual["target"], name="Manual",
                                               expected_pid=proc.pid, state="unchecked", apply=True)
@@ -319,6 +339,92 @@ class NativeControlTests(unittest.TestCase):
         self.assertFalse(run()["recheck_before_retry"])
         self.assertEqual(writes, [(10, 2)] * 5)
         self.direct.assert_not_called()
+        self.act.assert_not_called()
+
+    def test_unknown_step_requires_a_changed_control_and_an_independent_model(self):
+        self.scoped(direct=True)
+        api = self.enterContext(module.NativeControls())
+        self.enterContext(patch.object(module, "_candidate_handles", return_value=[42]))
+        probe = self.lib.ad_gs_surface_v1
+        item = dict(window=9, pid=120, app="Demo.exe", hwnd=42, name="Rule", id=109,
+                    kind="manual", state=0, instance="one")
+        token = module._public_target(item)["target"]
+        ack = dict(hwnd=42, op=12, line=0, state=2, status="notification_verified")
+        writes = []
+
+        def reply(*args):
+            if args[-2] is not None:
+                writes.append((args[5], args[6]))
+                self.assertEqual(json.loads(args[-2]), item)
+                return self.reply("gs_surface", ack)(*args)
+            return self.reply("gs_surface", item)(*args)
+        probe.side_effect = reply
+
+        def step(**kw):
+            return api.surface("w-9", "Demo.exe", "advance", token, name="Rule", expected_pid=120, apply=True, **kw)
+
+        self.assertFalse(step()["recheck_before_retry"])
+        self.assertFalse(step(read_model=lambda: "checked")["recheck_before_retry"])
+        self.assertFalse(step(read_model=lambda: "unchecked", state="mixed")["recheck_before_retry"])
+        self.assertEqual(writes, [])
+        for state, model in ((0, "unchecked"), (1, "mixed"), (2, "checked"), (3, "checked"), (True, "checked")):
+            ack["state"] = state
+            out = step(read_model=iter(["unchecked", model]).__next__)
+            self.assertTrue(out["recheck_before_retry"])
+            self.assertNotIn("model_verified", out)
+            self.assertNotIn("next_target", out)
+        ack["state"] = 2
+        result = step(read_model=iter(["unchecked", "mixed"]).__next__)
+        self.assertTrue(result["model_verified"])
+        self.assertEqual((result["previous_state"], result["observed_state"]), ("unchecked", "mixed"))
+        self.assertEqual(result["next_target"], module._public_target(dict(item, state=2))["target"])
+        self.assertEqual(writes, [(12, 0)] * 6)
+        self.act.assert_not_called()
+
+    def test_visual_scroll_is_explicit_fresh_and_direction_checked(self):
+        self.scoped(direct=True)
+        api = self.enterContext(module.NativeControls())
+        probe = self.lib.ad_gs_surface_v1
+        view = dict(window=9, pid=120, hwnd=55, app="Demo.exe", parent=9, kind="raster",
+                    frame="aa" * 8, size=[320, 240], rect=[0, 0, 320, 240])
+        self.direct.side_effect = self.reply("snapshot", self.snap)
+        with patch.object(module, "_candidate_handles", return_value=[dict(hwnd=55)]):
+            self.assertEqual(api.raster_candidates("w-9", "Demo.exe", expected_pid=120), [dict(hwnd=55)])
+        probe.assert_not_called()
+        writes = []
+        ack = dict(hwnd=55, op=14, line=0, shift=17, status="shift_verified")
+
+        def reply(*args):
+            if args[-2] is not None:
+                self.assertEqual(json.loads(args[-2]), view)
+                writes.append((args[5], args[6]))
+                return self.reply("gs_surface", ack)(*args)
+            self.assertEqual(args[5:7], (0, 1))
+            return self.reply("gs_surface", view)(*args)
+        probe.side_effect = reply
+        public = api.raster_target("w-9", "Demo.exe", 55, expected_pid=120)
+        self.assertNotIn("frame", public)
+
+        def scroll(child=55, direction="down", apply=True):
+            return api.raster_scroll("w-9", "Demo.exe", child, direction, public["target"],
+                                     expected_pid=120, apply=apply)
+
+        self.assertEqual(scroll(apply=False), {"apply": False, "results": ["planned"]})
+        for child in (9, 0, True, 1 << 32, 56):
+            self.assertFalse(scroll(child)["recheck_before_retry"])
+        self.assertFalse(scroll(direction="click")["recheck_before_retry"])
+        for field, value in (("frame", "bb" * 8), ("parent", 7), ("kind", "button"), ("size", [350, 240])):
+            old = view[field]
+            view[field] = value
+            self.assertFalse(scroll()["recheck_before_retry"])
+            view[field] = old
+        self.assertEqual(writes, [])
+        for delta in (0, True, -10, 78):
+            ack["shift"] = delta
+            self.assertTrue(scroll()["recheck_before_retry"])
+        ack["shift"] = 20
+        self.assertEqual(scroll(), dict(apply=True, results=["shift_verified"], shift_pixels=20))
+        self.assertEqual(writes, [(14, 0)] * 5)
         self.act.assert_not_called()
 
     def test_caret_accepts_only_bounded_scintilla_points(self):

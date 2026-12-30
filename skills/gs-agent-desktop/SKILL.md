@@ -67,7 +67,7 @@ python -I -B scripts/native_controls.py @windowArgs --target $editorTarget --car
 ```
 
 - `button` 或 `checkbox` 仍需传入完整名称。只给名称时继续拒绝歧义。应用可能只看编号而忽略实际发送者，点击后核实目标及旁边的控件。
-- `manual` 要求应用按未选中（0）→选中（1）→混合（2）→未选中的顺序循环。确认宿主规则与当前状态后，用 `--cycle-to unchecked|checked|mixed` 加完整名称。只允许当前状态或下一步。已满足时不派发，其余只通知应用一次。需要更新业务数据时不要用控件直设代替。混合态从选中进入，不能跳过中间状态。
+- `manual` 的 `--cycle-to` 路径要求应用按未选中（0）→选中（1）→混合（2）→未选中的顺序循环。确认宿主规则与当前状态后，用 `--cycle-to unchecked|checked|mixed` 加完整名称。只允许当前状态或下一步。已满足时不派发，其余只通知应用一次。需要更新业务数据时不要用控件直设代替。混合态从选中进入，不能跳过中间状态。
 - `notification_verified` 表示通知后原生控件和 UI Automation 状态一致。另查应用属性、项目输出或日志。数据不符时停止，不能补点。确认成功后下一次独立请求使用 `next_target` 或重新发现。
 - `scintilla` 可用 `fold`、`unfold` 指定折叠头的文档行号，或用 `scroll` 指定首个可见显示行。行号从 0 开始。折叠可能改变光标或视口，先确认符合任务。
 - `--caret X Y` 只在已确认的 Scintilla 子窗口中定位文本插入点。坐标为该编辑区客户区左上角起算的像素。先确认文档、视口和目标位置未变。已有选区、多插入点及无法命中文本时停止。它不会点击画布上的图标或发送物理鼠标事件。
@@ -77,6 +77,30 @@ python -I -B scripts/native_controls.py @windowArgs --target $editorTarget --car
 Python 调用 `desktop.targets(window_id, app_name, expected_pid=pid)` 查看候选。选择后用 `desktop.surface(window_id, app_name, "fold", token, line=1, expected_pid=pid)` 预检。按钮使用 `"click"` 及 `name=label`，滚动区域使用 `"line-up"` 或 `"line-down"`。默认不派发。
 
 使用 `desktop.surface(window_id, app_name, "cycle", token, expected_pid=pid, name=label, state="mixed", read_model=read_app_state)` 可同时核对业务数据。由调用方提供只读函数，从同一目标的独立应用数据读取 `"unchecked"`、`"checked"` 或 `"mixed"`。预检只读当前数据。执行时前后均核对，通过才返回 `model_verified=True`。避免把控件本身的再次读数当成应用数据。
+
+### 未知循环规则
+
+仅在用户允许应用自行选择下一状态、有独立数据源且能检查副作用时，用随包 Python 接口的 `advance`。不传目标值。若只允许指定结果、无法容忍其他状态或拿不到独立读数，停止并说明限制。不要通过试点、连点或回滚来猜循环。
+
+```python
+# read_app_state 必须从目标应用读取当前值，不能返回预设答案或复选框自己的状态。
+result = desktop.surface(window_id, app_name, "advance", token, expected_pid=pid,
+                         name=label, read_model=read_app_state, apply=False)
+```
+
+有执行授权后改用 `apply=True`。每次至多通知应用一次。核对 `previous_state`、`observed_state`、`model_verified` 及旁边控件。只有本次观测值被独立确认后才返回 `next_target`。确认当前属性并不保证应用已保存。没有向命令行开放执行外部读取脚本的入口。
+
+### 画布没有可引用对象时
+
+只有在已获准读取指定画面、目标确实支持标准的单行滚动且没有适用的语义滚动入口时才用。先列出同一窗口的候选，再按已知布局、类名和矩形核实子窗口。普通目标发现不会采样。第二条命令会在内存中读取该子窗口的客户区，返回与画面绑定的 `view.target`。第三条预检仍需重新采样。
+
+```powershell
+python -I -B scripts/native_controls.py @windowArgs --raster-candidates
+python -I -B scripts/native_controls.py @windowArgs --raster-view $childHwnd
+python -I -B scripts/native_controls.py @windowArgs --raster-scroll $childHwnd down --target $viewTarget
+```
+
+仅在明确授权滚动时给第三条加 `--apply`。可选 `up` 或 `down`。实际执行向指定窗口请求滚动一行。只有能唯一核实位移才返回 `shift_verified` 和 `shift_pixels`，向下浏览为正。每次操作前重新观察。画面不变、动画、模糊匹配或结果不明时停止，动作可能已经送达。该入口不能点击或拖动画布中的任意图形，也不支持仅接收物理输入的应用。
 
 ### 按名称执行一组操作
 

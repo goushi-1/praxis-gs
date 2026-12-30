@@ -782,12 +782,134 @@ index 0000000..7b6ed56
 +        _ => Err(refused()),
 +    }
 +}
+diff --git a/crates/windows/src/actions/gs_control/raster.rs b/crates/windows/src/actions/gs_control/raster.rs
+new file mode 100644
+index 0000000..bec1b55
+--- /dev/null
++++ b/crates/windows/src/actions/gs_control/raster.rs
+@@ -0,0 +1,116 @@
++//! Explicit visual verification for one vertical scroll request. Pixel bytes
++//! never leave the process. The public identity includes the current view.
++use super::*;
++use crate::system::capture::{capture_window, native_call};
++use std::collections::HashSet;
++
++pub(super) struct Frame {
++    rows: Vec<u64>,
++    pub(super) key: String,
++    pub(super) size: [i32; 2],
++}
++
++fn fingerprint(v: impl Hash) -> u64 {
++    let mut hash = DefaultHasher::new();
++    v.hash(&mut hash);
++    hash.finish()
++}
++
++fn size(h: HWND) -> Result<[i32; 2], AdapterError> {
++    let mut b = RECT::default();
++    if unsafe { GetClientRect(h, &mut b) == 0 || !GetWindow(h, GW_CHILD).is_null() }
++        || !(96..=4096).contains(&b.right) || !(96..=4096).contains(&b.bottom)
++        || b.right * b.bottom > 8_388_608
++    { return Err(refused()); }
++    Ok([b.right, b.bottom])
++}
++
++pub(super) fn observe(h: HWND, root: HWND, deadline: Deadline) -> Result<Frame, AdapterError> {
++    let dims = size(h)?;
++    let thread = owner(h);
++    let bounds = rect(h)?;
++    let (id, target) = (h as usize, root as usize);
++    let pixels = native_call::capture(deadline, "gs-client-view", move || {
++        let (h, root) = (id as HWND, target as HWND);
++        let check = || -> Result<(), AdapterError> {
++            deadline.ensure_remaining()?;
++            if owner(h) != thread || owner(root) != thread || !visible(h) || !visible(root)
++                || unsafe { GetAncestor(h, GA_ROOT) != root || GetForegroundWindow() == root }
++                || size(h)? != dims || rect(h)? != bounds
++            { return Err(refused()); }
++            Ok(())
++        };
++        check()?;
++        let data = capture_window::gs_client_pixels(h, dims[0] as u32, dims[1] as u32, deadline)?;
++        check()?;
++        Ok(data)
++    })?;
++    let width = dims[0] as usize;
++    if pixels.len() != width * dims[1] as usize * 4 { return Err(refused()); }
++    let mut rows = Vec::with_capacity(dims[1] as usize);
++    for row in pixels.chunks_exact(width * 4).skip(4).take(dims[1] as usize - 8) {
++        // Ignore unused alpha and the outer four pixels on each side.
++        let mut hash = DefaultHasher::new();
++        for px in row[16..row.len()-16].chunks_exact(4) {
++            hash.write(&px[..3]);
++        }
++        rows.push(hash.finish());
++    }
++    deadline.ensure_remaining()?;
++    if rows.iter().collect::<HashSet<_>>().len() < 12 { return Err(refused()); }
++    Ok(Frame { key: format!("{:016x}", fingerprint(&rows)), rows, size: dims })
++}
++
++// Reject unchanged, periodic, partial, ambiguous and wrong-direction motion.
++// Positive displacement means later document rows have moved into view.
++fn displacement(a: &[u64], b: &[u64]) -> Option<i32> {
++    if a.len() != b.len() || a == b { return None; }
++    let mut found = None;
++    for k in 1..=(a.len() / 3).min(384) {
++        let n = a.len() - k;
++        for (x, y, delta) in [(&a[k..], &b[..n], k as i32), (&a[..n], &b[k..], -(k as i32))] {
++            if x != y { continue; }
++            if found.is_some() || x.iter().collect::<HashSet<_>>().len() < 12 { return None; }
++            found = Some(delta);
++        }
++    }
++    found
++}
++
++pub(super) fn scroll(request: &GsSurface, live: &Live, deadline: Deadline) -> Result<i32, AdapterError> {
++    if request.line != 0 || !matches!(request.op, 13 | 14) { return Err(refused()); }
++    let up = request.op == 13;
++    let a = live.frame.as_ref().ok_or_else(refused)?;
++    let again = request.live(deadline)?;
++    if again.ticket != live.ticket { return Err(refused()); }
++    deadline.ensure_remaining()?;
++    send(&again.child, WM_VSCROLL, (if up { SB_LINEUP } else { SB_LINEDOWN }) as usize, 0, deadline)?;
++    let after = request.live(deadline).map_err(after_delivery)?;
++    let b = after.frame.as_ref().ok_or_else(|| after_delivery(refused()))?;
++    let mut want = live.ticket.clone();
++    want["frame"] = json!(b.key);
++    if after.ticket != want || request.live(deadline).map_err(after_delivery)?.ticket != want {
++        return Err(after_delivery(refused()));
++    }
++    displacement(&a.rows, &b.rows).filter(|d| (*d < 0) == up).ok_or_else(|| after_delivery(refused()))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::displacement;
++
++    #[test]
++    fn require_unique_translation_and_distinct_overlap() {
++        let v = (0..180).collect::<Vec<_>>();
++        assert_eq!(displacement(&v[..150], &v[20..170]), Some(20));
++        assert_eq!(displacement(&v[20..170], &v[..150]), Some(-20));
++        assert_eq!(displacement(&v, &v), None);
++        assert_eq!(displacement(&v[..150], &v[1..149]), None);
++        let repeated = v.iter().map(|x| x % 20).collect::<Vec<_>>();
++        assert_eq!(displacement(&repeated[..150], &repeated[1..151]), None);
++        let mut changed = v[20..170].to_vec();
++        changed[15] = 183;
++        assert_eq!(displacement(&v[..150], &changed), None);
++        assert_eq!(displacement(&[1; 160], &[2; 160]), None);
++    }
++}
 diff --git a/crates/windows/src/actions/gs_control/surface.rs b/crates/windows/src/actions/gs_control/surface.rs
 new file mode 100644
-index 0000000..8e06817
+index 0000000..acb47d8
 --- /dev/null
 +++ b/crates/windows/src/actions/gs_control/surface.rs
-@@ -0,0 +1,382 @@
+@@ -0,0 +1,425 @@
 +//! Explicitly selected native twins and owner-rendered editor margins.
 +//! The token is a freshness check, never authority to send arbitrary messages.
 +use super::*;
@@ -799,6 +921,9 @@ index 0000000..8e06817
 +use windows_sys::Win32::UI::WindowsAndMessaging::{
 +    GetClientRect, GetWindowRect, GetScrollInfo, SCROLLINFO, SIF_RANGE, SIF_PAGE, SIF_POS, SB_VERT, WS_VSCROLL,
 +};
++
++#[path = "raster.rs"]
++mod raster;
 +
 +pub struct GsSurface {
 +    pub root: u32,
@@ -814,6 +939,7 @@ index 0000000..8e06817
 +    element: UIAElement,
 +    button: Option<Target>,
 +    ticket: Value,
++    frame: Option<raster::Frame>,
 +}
 +
 +fn rect(h: HWND) -> Result<[i32; 4], AdapterError> {
@@ -881,7 +1007,11 @@ index 0000000..8e06817
 +        let is_button = kind.eq_ignore_ascii_case("Button");
 +        let style = unsafe { GetWindowLongW(h, GWL_STYLE) };
 +        let scroll_leaf = !is_button && kind != "Scintilla" && style & WS_VSCROLL as i32 != 0;
-+        if !is_button && kind != "Scintilla" && !scroll_leaf { return Err(refused()); }
++        let visual = (self.op == 0 && self.line == 1) || matches!(self.op, 13 | 14);
++        if visual {
++            if is_button || kind == "Scintilla" || crate::system::app_ops::is_protected_process(&self.app)
++            { return Err(refused()); }
++        } else if !is_button && kind != "Scintilla" && !scroll_leaf { return Err(refused()); }
 +        let id = unsafe { GetDlgCtrlID(h) };
 +        let parent = unsafe { GetParent(h) };
 +        if style & WS_CHILD as i32 == 0 || parent.is_null() { return Err(refused()); }
@@ -915,7 +1045,28 @@ index 0000000..8e06817
 +        if (!active && (!state.hwndActive.is_null() || !state.hwndFocus.is_null()))
 +            || !state.hwndCapture.is_null() || state.flags & !GUI_CARETBLINKING != 0
 +        { return Err(refused()); }
-+        let button = if is_button {
++        let mut frame = None;
++        let button = if visual {
++            if !matches!(element.0.get_control_type().ok(),
++                Some(ControlType::Pane | ControlType::Custom | ControlType::Group))
++                || element.0.is_password().ok() != Some(false)
++            { return Err(refused()); }
++            let sampled = raster::observe(h, root, deadline)?;
++            // Printing is synchronous in the host. Do not rely on thread
++            // state from before the client handled the render request.
++            let now = thread_info(thread.0)?;
++            if now.hwndActive != state.hwndActive || now.hwndFocus != state.hwndFocus
++                || !now.hwndCapture.is_null() || now.flags & !GUI_CARETBLINKING != 0
++                || owner(h) != thread || owner(root) != thread
++                || unsafe { GetParent(h) != parent || GetDlgCtrlID(h) != id
++                    || GetWindowLongW(h, GWL_STYLE) != style }
++            { return Err(refused()); }
++            ticket["kind"] = json!("raster");
++            ticket["frame"] = json!(sampled.key);
++            ticket["size"] = json!(sampled.size);
++            frame = Some(sampled);
++            None
++        } else if is_button {
 +            let name = caption(h).ok_or_else(refused)?;
 +            let role = match (element.0.get_control_type().ok(), style & BS_TYPEMASK) {
 +                (Some(ControlType::Button), BS_PUSHBUTTON | BS_DEFPUSHBUTTON | BS_OWNERDRAW) => "button",
@@ -984,11 +1135,11 @@ index 0000000..8e06817
 +            None
 +        };
 +        if unsafe { GetForegroundWindow() } != fg { return Err(refused()); }
-+        Ok(Live { child, element, button, ticket })
++        Ok(Live { child, element, button, ticket, frame })
 +    }
 +
 +    pub fn inspect(&self) -> Result<Value, AdapterError> {
-+        if self.op != 0 || self.line != 0 { return Err(refused()); }
++        if self.op != 0 || self.line > 1 { return Err(refused()); }
 +        Ok(self.live(Deadline::standard()?)?.ticket)
 +    }
 +
@@ -999,6 +1150,7 @@ index 0000000..8e06817
 +        if &live.ticket != expected || fg.is_null() || unsafe { GetForegroundWindow() } != fg {
 +            return Err(refused());
 +        }
++        let mut answer = json!({"hwnd": self.child, "op": self.op, "line": self.line});
 +        let status = if let Some(t) = live.button {
 +            if self.line != 0 { return Err(refused()); }
 +            match (self.op, expected["kind"].as_str()) {
@@ -1019,7 +1171,12 @@ index 0000000..8e06817
 +                _ => return Err(refused()),
 +            }
 +        } else if expected["kind"] == "manual" {
-+            self.advance(&live, deadline)?
++            let (label, state) = self.advance(&live, deadline)?;
++            if self.op == 12 { answer["state"] = json!(state); }
++            label
++        } else if expected["kind"] == "raster" {
++            answer["shift"] = json!(raster::scroll(self, &live, deadline)?);
++            "shift_verified"
 +        } else if expected["kind"] == "scintilla" && self.op == 11 {
 +            self.caret(&live.child, expected, deadline)?
 +        } else if expected["kind"] == "vertical" {
@@ -1029,16 +1186,22 @@ index 0000000..8e06817
 +        };
 +        live.child.ensure_owned(self.child as isize).map_err(after_delivery)?;
 +        if unsafe { GetForegroundWindow() } != fg { return Err(after_delivery(refused())); }
-+        Ok(json!({"status": status, "hwnd": self.child, "op": self.op, "line": self.line}))
++        answer["status"] = json!(status);
++        Ok(answer)
 +    }
 +
-+    // BS_3STATE has no universal transition rule. This verb explicitly requests
-+    // one application-owned 0 -> 1 -> 2 -> 0 transition, never BM_SETCHECK.
-+    fn advance(&self, live: &Live, deadline: Deadline) -> Result<&'static str, AdapterError> {
-+        if self.op != 10 || self.line > 2 { return Err(refused()); }
++    // A declared cycle can target one known edge. An open step instead
++    // reports the state actually chosen by the host, with no guessed goal.
++    fn advance(&self, live: &Live, deadline: Deadline) -> Result<(&'static str, u64), AdapterError> {
 +        let before = live.ticket["state"].as_u64().ok_or_else(refused)?;
-+        if before == u64::from(self.line) { return Ok("already_in_state"); }
-+        if (before + 1) % 3 != u64::from(self.line) { return Err(refused()); }
++        match self.op {
++            10 if self.line <= 2 => {
++                if before == u64::from(self.line) { return Ok(("already_in_state", before)); }
++                if (before + 1) % 3 != u64::from(self.line) { return Err(refused()); }
++            }
++            12 if self.line == 0 => (),
++            _ => return Err(refused()),
++        }
 +        let parent = live.ticket["parent"].as_u64().ok_or_else(refused)? as isize;
 +        let id = live.ticket["id"].as_i64().ok_or_else(refused)? as u16;
 +        let receiver = NativeWindow::of(parent, &live.element).ok_or_else(refused)?;
@@ -1048,14 +1211,16 @@ index 0000000..8e06817
 +        deadline.ensure_remaining()?;
 +        send(&receiver, WM_COMMAND, usize::from(id) | ((BN_CLICKED as usize) << 16),
 +            fresh.child.hwnd, deadline)?;
++        let after = self.live(deadline).map_err(after_delivery)?.ticket;
++        let state = after["state"].as_u64().ok_or_else(|| after_delivery(refused()))?;
 +        let mut want = live.ticket.clone();
-+        want["state"] = json!(self.line);
-+        if self.live(deadline).map_err(after_delivery)?.ticket != want {
++        want["state"] = json!(state);
++        if state == before || (self.op == 10 && state != u64::from(self.line)) || after != want {
 +            return Err(after_delivery(refused()));
 +        }
 +        // The surface confirms native + UIA state. Only an independent
 +        // application read can additionally confirm a model change.
-+        Ok("notification_verified")
++        Ok(("notification_verified", state))
 +    }
 +
 +    // A Scintilla client point resolves to a semantic byte position. Never
@@ -1197,3 +1362,26 @@ index 44d3f2c..08bfdd7 100644
  pub use system::private_file::WindowsPrivateFile;
  #[cfg(target_os = "windows")]
  pub use system::runtime::com_runtime::bootstrap_hosted_library;
+diff --git a/crates/windows/src/system/capture/capture_window.rs b/crates/windows/src/system/capture/capture_window.rs
+index 943be3a..19dcb43 100644
+--- a/crates/windows/src/system/capture/capture_window.rs
++++ b/crates/windows/src/system/capture/capture_window.rs
+@@ -148,6 +148,18 @@ fn capture_with_flags(
+     surface.read_bgra()
+ }
+
++/// Capture only the explicitly requested child client. No desktop fallback.
++pub(crate) fn gs_client_pixels(
++    handle: WindowHandle, width: u32, height: u32, deadline: Deadline,
++) -> Result<Vec<u8>, AdapterError> {
++    ensure_handle_alive(handle)?;
++    ensure_window_is_pumping(handle)?;
++    gdi_surface::reject_oversized_capture(width, height)?;
++    deadline.ensure_remaining()?;
++    const PW_CLIENTONLY: u32 = 1;
++    capture_with_flags(handle, width, height, PW_CLIENTONLY)
++}
++
+ fn frame_appears_empty(pixels: &[u8]) -> bool {
+     !pixels
+         .chunks_exact(4)

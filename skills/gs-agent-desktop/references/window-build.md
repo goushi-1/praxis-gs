@@ -6,10 +6,10 @@ CC Switch 安装整个技能目录。对 Windows x64 Python 3.11+，直接使用
 
 | 项目 | 内容 |
 | --- | --- |
-| 文件 | `bin/windows-x64/gs_agent_window.dll`，5,769,728 字节，Windows x64，未签名 |
-| SHA-256 | `8fc9b927ffeb8c569e6488deffaad3d702f10cf79b1c0c1ec9e6a054d035d43e` |
+| 文件 | `bin/windows-x64/gs_agent_window.dll`，5,785,088 字节，Windows x64，未签名 |
+| SHA-256 | `a961de27a7f39d7769ee0ede380c54edf51ce0febe9368e43831b71551bf6b45` |
 | 快照补丁 SHA-256 | `48d90d5959d89a4975f18d69212e47843e8af4894706fb8209c91c28f7dd7b97` |
-| 控件补丁 SHA-256 | `420f57676d90ee9563aa8c3d9d29055a27d15fdd2e08a9b8e1f90270691fda94` |
+| 控件补丁 SHA-256 | `47633be28369da9831931b088d63d7f498a3dc31437640c33e3429df2b60eab6` |
 | 基线 | Vercel agent-desktop 1.4.1，Rust 1.89.0 MSVC，`release-ffi` |
 | 许可和修改 | [Apache 2.0](../bin/windows-x64/LICENSE) · [修改与依赖声明](../bin/windows-x64/THIRD-PARTY-NOTICES.txt) · [Rust 标准库声明](../bin/windows-x64/COPYRIGHT-library.html) |
 
@@ -63,7 +63,7 @@ AdResult ad_gs_surface_v1(const struct AdAdapter *adapter, uint32_t root, uint32
     uint32_t child, const char *app, uint32_t op, uint32_t line, const char *expected, char **out);
 ```
 
-先用 `--targets` 读取整窗快照和合格的原生子窗口。观察请求使用 `op=0`、`line=0` 和空指针 `expected`。Python 根据应用、进程实例、窗口及父链、控件身份、矩形和文档标识等生成 `target`。滚动位置是可变状态，不计入这个目标标记。手动三态框将当前状态计入标记。标记只用于再次匹配，没有授权含义。预检不发送写入请求。调用方式见 [SKILL.md](../SKILL.md)。
+先用 `--targets` 读取整窗快照和合格的原生子窗口。常规观察请求使用 `op=0`、`line=0` 和空指针 `expected`。Python 根据应用、进程实例、窗口及父链、控件身份、矩形和文档标识等生成 `target`。滚动位置是可变状态，不计入这个目标标记。手动三态框将当前状态计入标记。单独的画布采样观察使用 `op=0`、`line=1` 和空指针 `expected`，将画面摘要计入标记。标记只用于再次匹配，没有授权含义。预检不发送写入请求。调用方式见 [SKILL.md](../SKILL.md)。
 
 写入时重新读取目标。重名控件仍要求完整快照，有效的同名同角色同编号候选和实际同级控件必须相符。指定手动框或画布时直接观察子窗口，并核对 UI Automation 元素、应用、进程、根窗口、父链和实时状态。取本次完整原生观察值作为 `expected` 传入 DLL，DLL 在交互锁和上游前台监测下再检查一次，包含此时的滚动位置。写入只接受下表的命令，无法从外部指定任意消息。超时、布局变化或读回不符时不重试。
 
@@ -74,8 +74,14 @@ AdResult ad_gs_surface_v1(const struct AdAdapter *adapter, uint32_t root, uint32
 | 有标准垂直滚动条的自绘窗口 | `op=8/9` 表示向上或向下一行，`line=0`。仅接受可验证的无子窗口窗格、文档、组或自定义控件。核实 `WS_VSCROLL`、范围、边界和实际位置变化方向。参见 [WM_VSCROLL](https://learn.microsoft.com/en-us/windows/win32/controls/wm-vscroll)。 |
 | 应用管理的手动三态框 | `op=10`，`line=0/1/2`。要求无同编号兄弟的 `BS_3STATE`、非空名称和可无歧义编码的编号，支持有符号 16 位编号。只允许 0 → 1 → 2 → 0 的单步转换，已满足时不发通知。向实际父窗口发送一次 `BN_CLICKED`，由应用更新控件。复核完整身份、原生状态与 UI Automation。 |
 | Scintilla 文本像素位置 | `op=11`，`line = x \| (y << 16)`，两个客户区坐标均为 0 至 32767。两次用 [SCI_POSITIONFROMPOINTCLOSE](https://www.scintilla.org/ScintillaDoc.html#SCI_POSITIONFROMPOINTCLOSE) 确认同一位置，仅允许单一空选区且无虚拟空格。用 [SCI_SETEMPTYSELECTION](https://www.scintilla.org/ScintillaDoc.html#SCI_SETEMPTYSELECTION) 定位，复核位置、锚点及窗口和文档标记。 |
+| 未知规则的手动三态框 | `op=12`，`line=0`。限定独立编号的手动三态复选框。应用接收一次通知后，DLL 检查真实的原生及 UI Automation 新状态和原有身份，报告变化的值。Python `advance` 强制在前后读取同一对象的应用模型。不传目标状态，不假定二态或三态的顺序。 |
+| 无可引用对象的自绘画布 | `op=13/14` 向上或向下请求滚动一行，`line=0`。只对显式选择的叶子子窗口采样，复核画面和线程状态后向它发送一次 [WM_VSCROLL](https://learn.microsoft.com/en-us/windows/win32/controls/wm-vscroll)。不要求标准滚动条或 UIA Scroll。 |
 
 只有确认宿主采用该循环时才使用 `--cycle-to`。不要在 `control_state_only` 后假定应用数据已同步。Python 的 `read_model` 可在派发前后独立读取宿主数据，详见 [SKILL.md](../SKILL.md)。调用方负责保证读取的是同一对象。前值不符则不发通知，后值不符或不可读时返回未知，不能重试。仅 `notification_verified` 不足以证明持久化。没有把任意回调或消息开放给命令行。
+
+像素复核使用有超时限制的单独工作线程，通过 [PrintWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-printwindow) 的 `PW_CLIENTONLY` 读取目标客户区，无桌面截图回退。只允许可确认身份的窗格、组和自定义叶子窗口，排除受保护进程和密码控件。宽高各 96 至 4096 像素，总计至多 8,388,608 像素。原始像素和行指纹不输出。观察需要授权，不应使用敏感内容做测试。
+
+忽略四周 4 像素和透明度。滚动前两次确认相同画面，滚动后再次确认稳定。要求重叠行指纹整体相等、重叠区至少有 12 种不同行、方向正确并且只有一种可能的位移。最大位移为 384 像素和有效高度三分之一中的较小值。数据变化、滚动到底或看不到位移时可能已经执行，不能自动重发。该检查证明可见内容移动，不能确认应用内部的滚动行号。
 
 没有可验证命令或状态的像素区域仍不支持任意点击。软件可在通知后弹窗、改变选区或自行激活，调用方须检查应用侧效果。
 
@@ -87,7 +93,7 @@ AdResult ad_gs_surface_v1(const struct AdAdapter *adapter, uint32_t root, uint32
 $ErrorActionPreference = 'Stop'
 $patch = (Resolve-Path -LiteralPath '.\scripts\window_snapshot.patch').Path
 $controls = (Resolve-Path -LiteralPath '.\scripts\inactive_controls.patch').Path
-if ((Get-FileHash -LiteralPath $controls).Hash -ne '420F57676D90EE9563AA8C3D9D29055A27D15FDD2E08A9B8E1F90270691FDA94') { throw 'Unexpected control patch' }
+if ((Get-FileHash -LiteralPath $controls).Hash -ne '47633BE28369DA9831931B088D63D7F498A3DC31437640C33E3429DF2B60EAB6') { throw 'Unexpected control patch' }
 $src = Join-Path $buildRoot 'agent-desktop'
 if (Test-Path -LiteralPath $src) { throw 'Use a fresh build directory' }
 git -c core.autocrlf=false clone --depth 1 --branch v1.4.1 --single-branch https://github.com/vercel-labs/agent-desktop.git $src
@@ -148,31 +154,28 @@ with NativeControls.from_window_build(dll_path, sha256=pinned_sha256) as desktop
 
 ### 第三方软件实测
 
-在 Windows x64 上以固定的 1.4.1 原版 EXE 和本页随包 DLL 做两轮测试。表中为中位数 / P95（毫秒）及达到目标状态的次数。每组 24 次，P95 取第 23 个样本。拒绝不算误操作，拒绝耗时单列。
+使用 Windows x64、上游 agent-desktop 1.4.1 原版 EXE 和本页随包 DLL。每组 24 次，表中为中位数 / P95（毫秒），P95 取升序第 23 项。完成次数按独立结果核对。拒绝耗时单列，不能与成功动作计算提速。
 
-| 场景 | 原版 1.4.1 | 随包 DLL |
+| 场景 | 原版 | 随包版 |
 | --- | --- | --- |
-| wxGlade 手动三态转换 | 971.7 / 1027.5，24/24 | 322.2 / 329.4，24/24 |
-| Notepad++ 同窗双编辑区分别滚动 | 24 次均拒绝，0 次误滚 | 322.6 / 328.5，24/24 |
-| Notepad++ 两区分别按点定位插入点 | 没有相同的语义命令，未计分 | 325.2 / 326.9，24/24 |
+| RisohEditor 同窗、同编号、同名的复选框 | 24 次歧义拒绝，0 次误选 | 343.8 / 354.1，24/24 |
+| RisohEditor 唯一名称及编号对照 | 661.0 / 717.7，24/24 | 372.4 / 386.8，24/24 |
+| wxGlade 手动三态框，应用选择下一状态 | 957.6 / 1016.2，24/24 | 320.9 / 326.1，24/24 |
+| wxPython 隐藏滚动条的自绘画布 | 快照没有滚动动作，未计分 | 357.4 / 360.0，24/24 |
 
-[wxGlade 1.1.1](https://github.com/wxGlade/wxGlade/blob/58ea93724aa12c0c68cdf1ee5ac3890c105da766/new_properties.py#L707) 使用 wxPython 4.2.5，加载两份独立的计算器示例，启用自带的复选框标签兼容选项。每轮两个窗口的 `Name arg` 均为相同编号的 `BS_3STATE`，两轮编号分别为 −31747 和 −31689。外部测试程序打开属性页，在应用线程读取属性及原有序列化器生成的项目 XML，保留原有事件处理。未选中写 0，选中写 1，混合时省略该属性。每次对照原生状态、属性、XML 和另一个窗口。其中进入混合态两版均为 8/8。原版用 `click`，另测 `toggle` 曾从选中经过混合后落到未选中，未混入对照。
+**同窗复选框。** [RisohEditor 6.2.4 便携版](https://github.com/katahiromz/RisohEditor/releases/tag/6.2.4) 自身的[资源测试对话框](https://github.com/katahiromz/RisohEditor/blob/6.2.4/src/MMainWnd_Command.cpp)加载特制的 .res 文档。界面运行于原版 RisohEditorPortable64.exe 进程内。两项都直接隶属于同一对话框，类名 Button、原生 ID 107、标签 Preview。上下两项的 HWND 和矩形不同。两次重新启动软件，交替顺序，逐次读取两个原生勾选状态。原版快照按边界匹配正确引用后，动作被 AMBIGUOUS_TARGET 拒绝，中位数 275.7 毫秒。确认两项都未改变后独立测量随包版。实际软件负责加载资源、创建控件和处理消息。重复内容来自测试文档，未将其称为软件内置设置。
 
-原版每次取新快照、按完整引用调用 CLI。随包版复用已加载的库与明确目标，每次重读原生身份、状态并在锁内复核。两边均计入应用数据核对。排除启动、预热和首次发现，wxGlade 单窗首次发现 191.6 至 219.9 毫秒。交换窗口和两种调用方式的先后顺序。三态请求中位耗时降低 **66.8%**，24 对均较快。结果包含调用方式差异。
+**可比操作。** 另一份资源只把第二项改为 Guides、108。两版都完成 24 次，随包版中位耗时降低 43.7%。[wxGlade 1.1.1](https://github.com/wxGlade/wxGlade/blob/58ea93724aa12c0c68cdf1ee5ac3890c105da766/new_properties.py#L707) 加载两份独立计算器项目，使用内置复选框标签兼容选项。用原版 click 与随包 advance 对照。不给 DLL 指定目标值或顺序。分别核对 Name arg 控件、应用属性、原有序列化器输出的项目 XML 及另一窗口。两版进入混合态均为 8/8，全部转换的中位耗时降低 66.5%。观察的是内存模型和序列化结果，不包括重启后的持久化。
 
-[Notepad++ 8.8.8](https://github.com/notepad-plus-plus/notepad-plus-plus/releases/tag/v8.8.8) 的两个 Scintilla 窗格有同一父窗口，原生标题均为 `Notepad++`，编号均为 0。UI Automation 未给出名称或独立编号。每次先按快照边界找到原版引用，滚动返回 `AMBIGUOUS_TARGET`，拒绝中位数 371.6 毫秒。确认两个窗格都未移动后，独立测量随包版对同一目标的滚动。逐次检查两区的首行、插入点、选区端点及修改标记，退出后核对文件摘要。首次发现整窗两个目标用时 199.7 至 246.6 毫秒。
+**计时。** 同一任务从调用开始计到结果返回，排除启动和预热。原版每次取新快照并使用完整引用。随包版复用已加载的库和明确目标，动作再次检查身份和状态。随包版重复控件的首次目标发现用时 88.2 至 92.2 毫秒，手动框为 198.8 至 229.9 毫秒，均另计。三态两边都包含独立业务数据核对。唯一编号、三态任务交换调用顺序。统计包含 CLI 进程启动和驻留 DLL 的调用差异。
 
-四轮测试在应用启动和临时前台保护解除后才计量。准备阶段有前台切换。操作阶段前台事件及 5,515 次轮询均未发现测试进程进入前台。另有 36 次预期拒绝，覆盖跨窗口、过期目标、跳步、应用值不符、无效点等。单独测试已选文本及多个插入点均保持原状。结果仅覆盖这些软件和动作。
+**画布边界。** 两个 [wxPython 4.2.5 自绘滚动示例](https://github.com/wxWidgets/Phoenix/blob/640ed28b3d0fa2ade76359743f28bea658ce6bd8/demo/ScrolledWindow.py) 用工具包选项隐藏滚动条，沿用原有绘制和滚动实现。原生样式无 WS_VSCROLL，两个快照仅有 SetFocus。随包版计时包含每次重新采样。每次测到的正负 20 像素位移均与独立读取的应用视口一致，另一个窗口不变。这仍要求窗口处理标准行滚动并支持客户区绘制。另测 [DragImage 绘图示例](https://github.com/wxWidgets/Phoenix/blob/640ed28b3d0fa2ade76359743f28bea658ce6bd8/demo/DragImage.py)，一次请求没有可验证的位移，结果为 `unknown`，未补发。没有增加任意像素点击。
 
-### 补充窗口和不支持的画布
-
-- 用 wxGlade 生成的独立对话框含两个同父窗口、编号均为 107、标签均为 `Preview` 的原生复选框。随包版 12/12 命中且另一项未变，中位数 340.2 毫秒。原版 12 次拒绝，中位数 262.7 毫秒。此组来自专用测试项目。第三方软件中的同窗实测样本为上述零编号编辑区。
-- [wxPython DragImage](https://github.com/wxWidgets/Phoenix/blob/640ed28b3d0fa2ade76359743f28bea658ce6bd8/demo/DragImage.py) 的图形由画布绘制，没有受支持的对象命中和状态读回接口。测试发现 0 个合格目标，原生观察被拒绝。没有派发点击。
-- 同进程 Win32 测试窗口记录通知和激活事件。其手动框只执行二态切换，从混合请求转为未选中时会变成选中。通用入口和新入口均报告未达预期，日志验证各自仅有一次通知。
+七轮操作期间的前台事件和 7,264 次轮询均未发现目标抢占前台。应用启动准备阶段曾切换前台，临时启动辅助程序在计时前已退出。另有 22 次保护性拒绝，覆盖跨窗口、旧目标、模型缺失或矛盾、画面变化。以上结果只适用于本次观察的软件和任务。
 
 ### 可选的 Windows 回归测试
 
-在仓库根目录、可交互的 Windows x64 桌面上运行。使用系统的 .NET Framework 4.x C# 编译器在临时目录构建两个同进程、同名的测试窗口。测试检查通知次数、相邻窗口、勾选状态和窗口激活消息，覆盖三态框、同编号同名按钮、实际自绘的按钮和自绘滚动区域，同时核对跨窗口目标、二态框混合请求和手动框的应用侧拒绝。默认测试发现会跳过这项实机测试。
+在仓库根目录、可交互的 Windows x64 桌面上运行。使用系统的 .NET Framework 4.x C# 编译器在临时目录构建两个同进程、同名的测试窗口。测试检查通知次数、相邻窗口、勾选状态和窗口激活消息，覆盖三态框、同编号同名按钮、实际自绘的按钮和自绘滚动区域，同时核对跨窗口目标、二态框混合请求和手动框的应用侧拒绝。两个窗口各有一个单独维护应用状态的手动框，分别按逆序三态和二态切换。核对每条通知、应用值和相邻窗口。默认测试发现会跳过这项实机测试。
 
 ```powershell
 $previous = $env:GS_DESKTOP_LIVE_TEST

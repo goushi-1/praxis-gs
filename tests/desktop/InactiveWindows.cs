@@ -52,6 +52,7 @@ class InactiveWindows {
   const uint WM_DRAWITEM = 43, WM_ACTIVATE = 6, WM_COMMAND = 273, WM_TIMER = 275, WM_DESTROY = 2;
   const uint BS_AUTOCHECKBOX = 3, BS_AUTO3STATE = 6, BS_3STATE = 5, BS_OWNERDRAW = 11;
   const int SW_SHOWNOACTIVATE = 4;
+  static readonly Dictionary<IntPtr,uint> model = new Dictionary<IntPtr,uint>();
   static readonly Dictionary<IntPtr,string> sites = new Dictionary<IntPtr,string>();
   static readonly Handler handler = ProcessMsg;
   static readonly Stopwatch elapsed = Stopwatch.StartNew();
@@ -88,6 +89,13 @@ class InactiveWindows {
         return new IntPtr(1);
       }
       if (msg == WM_COMMAND && (w.ToInt64() >> 16) == 0 && l != IntPtr.Zero) {
+        // Deliberately different application policies. Never derive model from BM_GETCHECK.
+        if (w.ToInt64() == 109) {
+          uint value = model[h];
+          model[h] = site == "A" ? (value + 2u) % 3u : 1u - value;
+          CheckDlgButton(h, 109, model[h]);
+          File.WriteAllText(site + ".model", model[h].ToString());
+        }
         if (w.ToInt64() == 106)
           CheckDlgButton(h, 106, IsDlgButtonChecked(h, 106) == 1 ? 0u : 1u);
         // Log both the low word and actual sender, including the two buttons numbered 104.
@@ -114,9 +122,9 @@ class InactiveWindows {
     if (RegisterClass(ref c) == 0) return 2;
     c.name = "GsScrollSurface";
     if (RegisterClass(ref c) == 0) return 2;
-    string[] names = { "Count", "Preview", "Three states", "Duplicate", "Another", "Drawn", "Manual", "Same", "Same" };
-    uint[] styles = { 0, BS_AUTOCHECKBOX, BS_AUTO3STATE, 0, 0, BS_OWNERDRAW, BS_3STATE, 0, 0 };
-    int[] ids = { 101, 102, 103, 104, 104, 105, 106, 107, 107 };
+    string[] names = { "Count", "Preview", "Three states", "Duplicate", "Another", "Drawn", "Manual", "Same", "Same", "Rule" };
+    uint[] styles = { 0, BS_AUTOCHECKBOX, BS_AUTO3STATE, 0, 0, BS_OWNERDRAW, BS_3STATE, 0, 0, BS_3STATE };
+    int[] ids = { 101, 102, 103, 104, 104, 105, 106, 107, 107, 109 };
     for (int i = 0; i < 2; i++) {
       string site = i == 0 ? "A" : "B";
       IntPtr h = CreateWindowEx(0, "GsControls", "GS test", 0x00c80000, 32+300*i, 50, 275, 445,
@@ -129,10 +137,12 @@ class InactiveWindows {
         if (ctl == IntPtr.Zero) return 4;
         buttons.Add(ctl, site + "-" + names[j] + (ids[j] == 107 ? "-" + j : ""));
       }
-      IntPtr view = CreateWindowEx(0, "GsScrollSurface", "", 0x50200000, 10, 315, 205, 72,
+      IntPtr view = CreateWindowEx(0, "GsScrollSurface", "", 0x50200000, 10, 344, 205, 53,
                                    h, new IntPtr(108), module, IntPtr.Zero);
       if (view == IntPtr.Zero || !SetScrollRange(view, 1, 0, 10, true)) return 6;
       surfaces.Add(view, site);
+      model.Add(h, 0u);
+      File.WriteAllText(site + ".model", "0");
       CheckDlgButton(h, 103, 2);
       CheckDlgButton(h, 106, 2);
       ShowWindow(h, SW_SHOWNOACTIVATE);
