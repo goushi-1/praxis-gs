@@ -220,6 +220,82 @@ def read_plain(win, where):
     return _fields(win,[_field_probe(where)])[0]["value"]
 
 
+def _remember_editor(win, row, proof, value):
+    # At most one short-lived observation per Window. No text, refs or COM objects.
+    win._editor_sample = (digest([row, value]), proof, time.monotonic())
+
+
+def _same_editor(item, proof, value):
+    check(item["proof"] == proof and item.get("direct") is True,
+          "editor identity changed", "window_changed", editor_state="replaced")
+    check(item["value"] == value, "editor value changed", "window_changed", editor_state="changed")
+
+
+class _EditorReady:
+    """Only a missing field on a complete read-only snapshot may wait for mounting."""
+    def __init__(self, win, where, expected):
+        from copy import deepcopy
+        self.win, self.where = win, deepcopy(where)
+        self.row = _field_probe(self.where)
+        check(getattr(win.backend, "direct_fields", False) and type(expected) is str
+              and not any(c in expected for c in ("\0", "\ufffc")), "plain editor required", "unsupported")
+        self.expected = expected
+        self.proof = None
+        self.due = 0.
+
+    def poll(self, ms):
+        win, row = self.win, self.row
+        if self.proof is None:
+            win._editor_sample = None
+            view = win.inspect(timeout_ms=ms)
+            check(not view.partial, "incomplete editor observation", "unavailable")
+            key = {"id": row["id"]} if row["id"] else {"name": row["name"]}
+            paths = view._find(key)
+            if not paths:
+                win.task.counts["editor_mount_waits"] += 1
+                return False
+            check(len(paths) == 1, "multiple editor candidates", "ambiguous")
+            path, = paths
+            node = view._project(path)
+            check(view._match(path, self.where) and node["role"] == "textfield"
+                  and node["editable"] and node["visible"] and not view._nodes[path].get("children"),
+                  "expected one visible plain editor", "unsupported")
+            check(node["value"] == self.expected, "unexpected initial text", "window_changed")
+            first = _fields(win, [row])[0]
+            _same_editor(first, first["proof"], self.expected)
+            self.proof = first["proof"]
+            self.due = time.monotonic() + _SETTLE
+            return False
+        check(time.monotonic() >= self.due, "early readiness probe", "timeout")
+        _same_editor(_fields(win, [row])[0], self.proof, self.expected)
+        return True
+
+    def finish(self):
+        _remember_editor(self.win, self.row, self.proof, self.expected)
+        self.win.task.counts["editor_ready"] += 1
+
+
+def _first_edit(win, row, before, old, warm, guard, end):
+    """A fresh preflight always precedes this check. A warm sample saves only the extra read."""
+    if warm:
+        win.task.counts["editor_warm"] += 1
+        return
+    with win.task.timed("editor_settle"):
+        due = time.monotonic() + _SETTLE
+        check(due < end, "allow time to observe editor readiness", "timeout")
+        while True:
+            guard()
+            remaining = due-time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(.020, remaining))
+        check(time.monotonic() < end, "editor readiness deadline", "timeout")
+        _same_editor(_fields(win, [row])[0], before["proof"], old)
+        guard()
+        check(time.monotonic() < end, "editor readiness deadline", "timeout")
+        win.task.counts["editor_ready"] += 1
+
+
 def _direct_edit(win, where, old, new, guard, timeout_ms, saving, delivery):
     """A unique virtual editor only. Returning None is possible only before any dispatch."""
     if saving is not None and saving.save.kind != "local_file":
@@ -229,13 +305,19 @@ def _direct_edit(win, where, old, new, guard, timeout_ms, saving, delivery):
     row = _field_probe(where)
     task = win.task
     start = time.monotonic()
+    sample, win._editor_sample = win._editor_sample, None
     with task.timed("edit_preflight"):
         before = _fields(win, [row])[0]
         check(before["value"] == old, "text changed before dispatch", "window_changed")
+        warm = False
+        if sample and sample[0] == digest([row, old]):
+            _same_editor(before, sample[1], old)
+            warm = time.monotonic()-sample[2] <= 5
         if before.get("direct") is not True:
             return None
         if old == new:
             return dict(status="already", delivery="not_sent")
+        _first_edit(win, row, before, old, warm, guard, start+timeout_ms/1000)
         if saving is not None:
             saving.arm(None)
             saving.proof = before["proof"]
@@ -278,13 +360,18 @@ def _direct_edit(win, where, old, new, guard, timeout_ms, saving, delivery):
         delivery["ack"] = True
     guard()
     with task.timed("verify"):
-        _confirm(win,row,before,new,guard,timeout_ms,{}, native_match=result["element_matches"])
+        _confirm(win,row,before,new,guard,timeout_ms,{}, native_match=result["element_matches"],
+                 saving=saving)
         guard()
+    if saving is None:
+        _remember_editor(win, row, before["proof"], new)
+    else:
+        saving.direct = True
     task.counts["direct_edits"] += 1
     return dict(status="verified", delivery="confirmed", mode="background")
 
 
-def _confirm(win, row, before, wanted, guard, timeout_ms, receipt, *, native_match=False):
+def _confirm(win, row, before, wanted, guard, timeout_ms, receipt, *, native_match=False, saving=None):
     # An explicit canonical element-value readback can serve as sample one.
     # An acknowledgement alone cannot. Always take another live, scoped sample.
     end = time.monotonic() + _timeout(timeout_ms)/1000
@@ -311,15 +398,21 @@ def _confirm(win, row, before, wanted, guard, timeout_ms, receipt, *, native_mat
         guard()
         now = time.monotonic()
         check(now <= end, "field observation deadline", "timeout")
-        check(item["proof"] == before["proof"], "editor replaced", "window_changed")
+        check(item["proof"] == before["proof"] and (saving is None or item.get("direct") is True),
+              "editor replaced", "window_changed",
+              editor_state="replaced")
         if item["value"] == wanted:
             if first is None:
                 first = now
             else:
                 return
         else:
-            check(first is None and item["value"] == before["value"], "field reverted or diverged",
-                  "verification_failed")
+            check(item["value"] == before["value"], "unexpected third value", "verification_failed",
+                  editor_state="diverged")
+            if first is not None:
+                check(saving is not None, "field reverted", "verification_failed", editor_state="old")
+                saving.recheck_old(guard, end)
+                return
         if first is None:
             time.sleep(min(.008,end-now))
 

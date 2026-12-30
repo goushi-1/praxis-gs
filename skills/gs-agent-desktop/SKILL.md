@@ -24,6 +24,7 @@ python -I -B scripts/native_controls.py --app Demo.exe --window-id w-123 --pid 4
 
 连续读取、定位和编辑优先在同一进程内使用 [DesktopTask](scripts/desktop_task.py)。先读[任务用法](references/task-flow.md)。一次任务建立一个适配器。利用同一观察做多个查询，按父子关系、标识、区域和状态定位。遇到歧义返回候选差异。通过 [desktop_flow.py](scripts/desktop_flow.py) 编排独立文本叶子编辑、依赖步骤、断点续做和统一验收。节点画布需要可验证的语义和坐标依据。
 
+- 刚打开的 Chromium 普通编辑器若还在加载，且已从目标文档确认预期原文，可先只读调用 `win.wait_editor(q, old)`，或在队列中使用 `wait_editor`。已有明确字段时直接使用后台编辑，首次会复核稳定性。仅在单项原生编辑配合 `SavedFile` 时允许一次限时原值复查。复查只读，不再发送输入。详见[首次编辑和短暂回滚](references/task-flow.md)。
 - Electron 普通字段里有多处要改时，用 `win.patch_text` 按原文精确合并。若任务要求实际保存，使用 [SavedFile 或 SavedRevision](scripts/desktop_save.py) 和[独立保存确认](references/task-flow.md)。区分界面已验证、应用报告新版本、本地文件已回读。保存不确定就暂停，不补发。
 - 画布提供可访问标签时，用 [semantic_index](scripts/desktop_graph.py) 从已核实的图源和完整观察自动寻找唯一画布，核对标签并建立索引。没有图源时指定画布根，只读可见内容和层级。连线来自图源。标签边界只供检查。嵌套素材标记归属最近的节点。无语义像素、同名无法消歧或文档未核实时，不推断节点关系。
 - 多窗口任务用 [task.queue()](scripts/desktop_queue.py) 交替检查等待条件，同窗按顺序执行。写入串行，前台互斥。每次调用必须在适配器所属线程发起，不并发操作同一个适配器。

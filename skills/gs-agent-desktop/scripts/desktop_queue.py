@@ -34,6 +34,13 @@ class Queue:
         return self._add(name, window, where=where, test=predicate, subtree=subtree, depth=depth,
                          timeout=_timeout(timeout_ms)/1000, delay=.012, next=0, polls=0)
 
+    def wait_editor(self, name, window, where, expected, *, timeout_ms=5000):
+        """Observe delayed startup before any local edit. Yield between readiness samples."""
+        from desktop_series import _EditorReady
+        probe = _EditorReady(window, where, expected)
+        return self._add(name, window, editor=probe, timeout=_timeout(timeout_ms)/1000,
+                         delay=.012, next=0, polls=0)
+
     def wait_panel(self, name, panel, predicate, *, timeout_ms=5000):
         """Use live projected values from a registered panel on each turn."""
         from desktop_series import CheckboxPanel, FieldPanel
@@ -111,7 +118,9 @@ class Queue:
                         job["polls"] += 1
                         task.counts["async_polls"] += 1
                         try:
-                            if "panel" in job:
+                            if "editor" in job:
+                                ready = job["editor"].poll(ms)
+                            elif "panel" in job:
                                 ready = job["test"](job["panel"].read()) is True
                             else:
                                 v = (w.refresh(job["subtree"],depth=job["depth"],timeout_ms=ms)
@@ -119,17 +128,21 @@ class Queue:
                                 node = v.one(job["where"])
                                 ready = not v.partial and job["test"](node) is True
                         except TaskError as err:
-                            if err.code not in ("missing","unavailable"):
+                            if "editor" in job or err.code not in ("missing","unavailable"):
                                 raise
                             ready = False
                         now = time.monotonic()
                         check(now <= job["end"], "queued observation deadline", "timeout")
                         if not ready:
-                            job["next"] = min(job["end"], now+job["delay"])
+                            due = job["editor"].due if "editor" in job else 0
+                            job["next"] = min(job["end"], due or now+job["delay"])
                             job["delay"] = min(.25, job["delay"]*1.7)
                             task.counts["yielded_waits"] += 1
                             continue
-                        results[key] = dict(status="observed",polls=job["polls"])
+                        if "editor" in job:
+                            job["editor"].finish()
+                        results[key] = dict(status="ready" if "editor" in job else "observed",
+                                            polls=job["polls"])
                     lane.popleft()
                     completed.append(key)
                     # A long operation can exhaust a pending save's deadline.

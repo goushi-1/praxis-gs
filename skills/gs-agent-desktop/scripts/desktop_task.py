@@ -574,6 +574,8 @@ class DesktopTask:
         self.ready()
         check(inspected is True, "confirm independent inspection", "permission")
         self.paused = False
+        for win in self._windows.values():
+            win._editor_sample = None
 
 
 def _backoff(end, seconds, message):
@@ -591,6 +593,13 @@ class Window:
         self.generation = 0
         self.latest = None
         self._subroots = {}
+        self._editor_sample = None
+
+    def wait_editor(self, where, expected, *, timeout_ms=5000):
+        """Read-only startup wait for a delayed Chromium plain editor. No write reference."""
+        jobs = self.task.queue()
+        jobs.wait_editor("ready", self, where, expected, timeout_ms=timeout_ms)
+        return jobs.run()["ready"]
 
     def verify(self):
         self.task.ready()
@@ -968,6 +977,8 @@ class Window:
                         else "verification_failed" if ack else "unknown")
                 details = dict(delivery="acknowledged" if ack else "unknown", recheck_before_retry=True,
                                cause=exc.code if isinstance(exc,TaskError) else _native_error(exc))
+                if isinstance(exc, TaskError) and "editor_state" in exc.info:
+                    details["editor_state"] = exc.info["editor_state"]
                 error = TaskError(code, "inspect state before any further write", **details)
             elif isinstance(exc, TaskError):
                 error = exc

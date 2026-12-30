@@ -9,7 +9,7 @@ import stat
 import time
 
 from desktop_task import TaskError, View, _protected, _timeout, check, digest
-from desktop_series import _field_probe, _fields, _SETTLE
+from desktop_series import _field_probe, _fields, _SETTLE, _remember_editor, _same_editor
 
 
 def replacements(old, changes):
@@ -176,9 +176,65 @@ class SavedEdit:
         self._file_hint = None
         self._audit = 0.
         self._delay = .012
+        self.direct = self.rechecked = self.saw_commit = False
 
     def arm(self, view):
         self.before, self.expected = self.save.prepare(view, self.old, self.new)
+
+    def recheck_old(self, guard, deadline):
+        """One bounded read-only reconciliation. Never retry input or accept file rollback."""
+        task = self.win.task
+        task.counts["editor_old_samples"] += 1
+        check(not self.rechecked and type(self.save) is SavedFile,
+              "repeated or unsupported rollback", "verification_failed", editor_state="old")
+        self.rechecked = True
+        end = min(deadline, time.monotonic()+min(2., self.save_ms/1000))
+
+        def remaining():
+            guard()
+            ms = int((end-time.monotonic())*1000)
+            check(ms > 0, "editor reconciliation deadline", "timeout", editor_state="unsettled")
+            return ms
+
+        def evidence():
+            value = self.save.sample(self.win, remaining())
+            task.counts["save_reads"] += 1
+            check(value == self.expected or (not self.saw_commit and value == self.before),
+                  "file diverged during editor recheck", "verification_failed", editor_state="file_changed")
+            self.saw_commit |= value == self.expected
+            remaining()
+
+        with task.timed("editor_recheck"):
+            evidence()
+            # One continuous interval of the exact old value may span several
+            # provider updates. A second reversal or a third value is a conflict.
+            recovered = False
+            delay = .060
+            while True:
+                due = time.monotonic()+delay
+                check(due < end, "insufficient time for editor recheck", "timeout", editor_state="unsettled")
+                while True:
+                    remaining()
+                    left = due-time.monotonic()
+                    if left <= 0:
+                        break
+                    time.sleep(min(.020, left))
+                item = _fields(self.win, [self.probe])[0]
+                remaining()
+                if item["value"] == self.old:
+                    _same_editor(item, self.proof, self.old)
+                    check(not recovered, "second reversal", "verification_failed", editor_state="repeated")
+                    task.counts["editor_old_samples"] += 1
+                    delay = min(.150, delay*1.5)
+                else:
+                    _same_editor(item, self.proof, self.new)
+                    delay = _SETTLE
+                evidence()
+                if item["value"] == self.new:
+                    if recovered:
+                        break
+                    recovered = True
+        task.counts["editor_restabilized"] += 1
 
     def dispatch(self):
         check(self.started is None, "already started")
@@ -205,7 +261,7 @@ class SavedEdit:
         ms = self._remaining()
         now = time.monotonic()
         identity = None
-        if self.first is None and isinstance(self.save, SavedFile):
+        if not self.saw_commit and self.first is None and isinstance(self.save, SavedFile):
             try:
                 identity = _identity(Path(self.save.path).lstat())
             except (FileNotFoundError, PermissionError):
@@ -231,11 +287,12 @@ class SavedEdit:
             self._remaining()
             now = time.monotonic()
             if current != self.expected:
-                check(self.first is None and current in (None, self.before),
+                check(not self.saw_commit and self.first is None and current in (None, self.before),
                       "saved document diverged or rolled back", "verification_failed")
                 self.next_poll = min(self.end, now+self._delay)
                 self._delay = min(.040 if isinstance(self.save, SavedFile) else .160, self._delay*1.65)
                 return None
+            self.saw_commit = True
             if self.first is None:
                 self.first = now
             if began-self.first < _SETTLE:
@@ -243,12 +300,20 @@ class SavedEdit:
                 self.next_poll = min(self.end, self.first+_SETTLE, now+.04)
                 return None
             field = _fields(self.win, [self.probe])[0]
-            check(field["value"] == self.new and field["proof"] == self.proof,
-                  "editor reverted or replaced", "window_changed")
+            check(field["proof"] == self.proof and (not self.direct or field.get("direct") is True),
+                  "editor replaced", "window_changed", editor_state="replaced")
+            if self.direct and field["value"] == self.old:
+                with self.win._guard(False) as guard:
+                    self.recheck_old(guard, self.end)
+            else:
+                check(field["value"] == self.new, "editor reverted or changed", "window_changed",
+                      editor_state="diverged")
             task.counts["save_reads"] += 1
             check(self.save.sample(self.win, self._remaining()) == self.expected,
                   "save did not persist through editor recheck", "verification_failed")
             self._remaining()
+            if self.direct:
+                _remember_editor(self.win, self.probe, self.proof, self.new)
             self.done = True
             task.counts["save_pending"] -= 1
             task.counts["save_confirmed"] += 1
@@ -260,9 +325,11 @@ class SavedEdit:
             code = exc.code if isinstance(exc, TaskError) else "unavailable"
             self.done = True
             task.failures["save_unconfirmed"] += 1
+            details = ({"editor_state": exc.info["editor_state"]}
+                       if isinstance(exc, TaskError) and "editor_state" in exc.info else {})
             raise TaskError("save_unconfirmed", "inspect the document before any further write",
                             delivery="acknowledged", editor_verified=True, cause=code,
-                            recheck_before_retry=True) from exc
+                            recheck_before_retry=True, **details) from exc
 
     def run(self):
         self.dispatch()

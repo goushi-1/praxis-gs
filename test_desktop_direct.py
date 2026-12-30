@@ -61,12 +61,12 @@ class DirectTests(unittest.TestCase):
         self.assertFalse(self.b.log)
         self.assertIsNone(self.w.latest)
         self.assertEqual(len(self.b.observations),1)
-        self.assertEqual(self.t.counts["field_reads"],2)
+        self.assertEqual(self.t.counts["field_reads"],3)
 
     def test_late_confirmation_needs_two_new_reads(self):
         self.b.fault="unverified"
         self.change()
-        self.assertEqual(self.t.counts["field_reads"],3)
+        self.assertEqual(self.t.counts["field_reads"],4)
         self.assertEqual(len(self.b.sent),1)
 
     def test_changed_old_value_and_rejected_phases(self):
