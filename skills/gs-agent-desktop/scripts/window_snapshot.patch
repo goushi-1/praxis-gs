@@ -1,9 +1,11 @@
 diff --git a/crates/ffi/src/commands/snapshot.rs b/crates/ffi/src/commands/snapshot.rs
+index 0e689b1..91d4879 100644
 --- a/crates/ffi/src/commands/snapshot.rs
 +++ b/crates/ffi/src/commands/snapshot.rs
-@@ -72,10 +72,53 @@
+@@ -71,4 +71,60 @@ pub unsafe extern "C" fn ad_snapshot(
+     compact: bool,
      out: *mut *mut c_char,
- ) -> AdResult {
++) -> AdResult {
 +    unsafe {
 +        snapshot_impl(adapter, Owner::App(app), surface, max_depth, interactive_only, compact, out)
 +    }
@@ -13,6 +15,7 @@ diff --git a/crates/ffi/src/commands/snapshot.rs b/crates/ffi/src/commands/snaps
 +enum Owner {
 +    App(*const c_char),
 +    Window(u32),
++    Inspect(u32, *const c_char, u32),
 +}
 +
 +/// Windows only. Observe one decimal HWND as a compact interactive window snapshot.
@@ -31,6 +34,25 @@ diff --git a/crates/ffi/src/commands/snapshot.rs b/crates/ffi/src/commands/snaps
 +    unsafe { snapshot_impl(adapter, Owner::Window(hwnd), 0, 10, true, true, out) }
 +}
 +
++/// Full accessibility tree, or a qualified root from the current observation.
++/// The existing compact snapshot export and the upstream ABI are unchanged.
++///
++/// # Safety
++/// Same contract as ad_gs_snapshot_window_v1. A non-null root must point
++/// to a valid, NUL-terminated snapshot-qualified UTF-8 reference.
++#[cfg(target_os = "windows")]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn ad_gs_inspect_window_v1(
++    adapter: *const AdAdapter,
++    hwnd: u32,
++    depth: u8,
++    root: *const c_char,
++    timeout_ms: u32,
++    out: *mut *mut c_char,
++) -> AdResult {
++    unsafe { snapshot_impl(adapter, Owner::Inspect(hwnd, root, timeout_ms), 0, depth, false, false, out) }
++}
++
 +unsafe fn snapshot_impl(
 +    adapter: *const AdAdapter,
 +    owner: Owner,
@@ -39,28 +61,75 @@ diff --git a/crates/ffi/src/commands/snapshot.rs b/crates/ffi/src/commands/snaps
 +    interactive_only: bool,
 +    compact: bool,
 +    out: *mut *mut c_char,
-+) -> AdResult {
+ ) -> AdResult {
      guard_non_null!(out, c"out is null");
-     unsafe { *out = ptr::null_mut() };
-     trap_panic(|| {
+@@ -77,5 +133,27 @@ pub unsafe extern "C" fn ad_snapshot(
          guard_non_null!(adapter, c"adapter is null");
 
 -        let app_filter = unsafe { decode_optional_filter!(app, "app") };
++        let mut root_ref = None;
++        let mut budget = None;
 +        let (app_filter, window_id) = match owner {
 +            Owner::App(app) => (unsafe { decode_optional_filter!(app, "app") }, None),
-+            Owner::Window(0) => {
++            Owner::Window(0) | Owner::Inspect(0, _, _) => {
 +                crate::error::set_last_error_static(AdResult::ErrInvalidArgs, c"invalid HWND");
 +                return AdResult::ErrInvalidArgs;
++            }
++            Owner::Inspect(hwnd, root, ms) => {
++                if !(1..=64).contains(&max_depth) || !(1..=60_000).contains(&ms) {
++                    crate::error::set_last_error_static(AdResult::ErrInvalidArgs, c"invalid depth or timeout");
++                    return AdResult::ErrInvalidArgs;
++                }
++                root_ref = unsafe { decode_optional_filter!(root, "root") };
++                if !root.is_null() && root_ref.as_deref().is_none_or(str::is_empty) {
++                    crate::error::set_last_error_static(AdResult::ErrInvalidArgs, c"expected qualified root");
++                    return AdResult::ErrInvalidArgs;
++                }
++                budget = Some(u64::from(ms));
++                (None, Some(format!("w-{hwnd}")))
 +            }
 +            Owner::Window(hwnd) => (None, Some(format!("w-{hwnd}"))),
 +        };
 
          let core_surface = match snapshot_surface_from_c(surface, "surface") {
-@@ -99,3 +142,3 @@
+@@ -96,15 +174,16 @@ pub unsafe extern "C" fn ad_snapshot(
+         };
+
++        let root_window = root_ref.as_ref().and(window_id.clone());
+         let args = SnapshotArgs {
              app: app_filter,
 -            window_id: None,
 +            window_id,
              max_depth,
+-            include_bounds: false,
++            include_bounds: budget.is_some(),
+             interactive_only,
+             compact,
+             surface: core_surface,
+             skeleton: false,
+-            root_ref: None,
+-            timeout_ms: None,
++            root_ref,
++            timeout_ms: budget,
+             force_electron_a11y: false,
+         };
+@@ -117,4 +196,16 @@ pub unsafe extern "C" fn ad_snapshot(
+             &context,
+         );
++        // The upstream root path takes its owner from the reference.
++        // Reject a different owner even when the reference itself is valid.
++        let result = result.and_then(|body| {
++            if let Some(id) = root_window {
++                if body["window"]["id"].as_str() != Some(id.as_str()) {
++                    return Err(agent_desktop_core::AppError::invalid_input_with_suggestion(
++                        "root belongs to another window", "Refresh the intended window.",
++                    ));
++                }
++            }
++            Ok(body)
++        });
+         crate::commands::complete_scope!(scope, &result);
+
 diff --git a/crates/windows/src/tree/walk/cache.rs b/crates/windows/src/tree/walk/cache.rs
 --- a/crates/windows/src/tree/walk/cache.rs
 +++ b/crates/windows/src/tree/walk/cache.rs
