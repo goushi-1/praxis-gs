@@ -1,6 +1,6 @@
 ---
 name: gs-artifex
-description: gs-Artifex。面向数字艺术与视觉创作的通用制作技能。涵盖二维设计、三维建模、环境构建、动画、动态影像、程序化生成、着色器与交互体验。根据创作目标灵活选择工具和技术路线，支持多元艺术风格。 Use for creating, critiquing or refining 2D and 3D art, motion graphics, generative visuals, shaders and interactive experiences.
+description: gs-Artifex。面向数字艺术与视觉创作的通用制作技能。涵盖二维设计、三维建模、环境构建、动画、动态影像、程序化生成、着色器与交互体验。根据创作目标灵活选择工具和技术路线，支持多元艺术风格。可分析三维搭建过程片，编排装配与分解动画。 Use for creating, critiquing or refining 2D and 3D art, motion graphics, generative visuals, shaders and interactive experiences.
 ---
 
 # gs-Artifex
@@ -31,6 +31,7 @@ description: gs-Artifex。面向数字艺术与视觉创作的通用制作技能
 - 天空与地表脱节、云缺少厚度、需要跨高度摄影或设计非写实大气，查[天空、大气与体积云](references/atmosphere.md)。
 - 移动预览和精细输出需要不同采样预算，或要分清渲染与帧生成，查[交互预览与精细输出](references/view.md#同一创作的交互预览与精细输出)。
 - 空间像模型、结构轻飘、装配错位、接缝穿帮、纹理尺度不稳或做旧缺乏依据，查[尺度、结构与表面](references/form.md)。
+- 分析搭建过程片、判断何时留档，或要编排分组装配、爆炸展开、节点回放和白模到成片的扫线对比，查[三维分解动画](references/breakdown.md)。
 - 自然物重复、机械布置显得随机、光影扁平、单灯作用不明、材质像塑料或环境运动失真，查[分布、光和运动](references/fields.md)。
 - 对照参考选方案、镜头运动暴露问题、跨软件外观不一致，或要诊断实时与离线结果、局部试渲、核对交付原图、判断返修后要重查哪些结果，查[镜头与交付](references/view.md)。
 - 需要程序纹理、Shadertoy 算法、GLSL 或 TSL、体积采样与跨平台材质迁移，查[着色器迁移](references/shaders.md)。
