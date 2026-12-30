@@ -28,6 +28,66 @@ print(task.metrics())
 - `view.query(q)` 可多次使用。默认限制输出并省略值。额外字段投影在 Python 侧完成，不能减少该次原生遍历。需要刷新一个已确认的根时使用 `win.inspect(subtree={"id":"group-01"})`。根须有上一份整窗观察分配的合格引用。上游在无法直接解析根时会读整窗再裁剪。用 `a.diff(b, q)` 比较同一范围和深度的观察。唯一 ID 优先，其他项按位置呈现，位置差异仅供排查。
 - 用 `task.wait_window(app,pid=pid,title=title)` 等待窗口。用 `win.wait(q,lambda n: n["focused"] and n["editable"],timeout_ms=2500)` 等待状态。每次重新读取，条件满足即返回。等待保存时匹配应用的已保存标志，不能用输入成功推断。超时针对观察或验证阶段，原生派发仍有自己的超时与交互锁。
 
+## 多窗口、局部观察与原生批处理
+
+`DesktopTask` 在同一任务内按窗口身份、深度和标题管理窗口。同一 HWND 的不同视图在队列里共用一条先进先出队列。换文档或窗口重建后重新核实，避免用旧任务继续写。一个任务只在创建它的线程调用 DLL。
+
+### 等待 A 时处理 B
+
+```python
+from desktop_task import DesktopTask
+from desktop_series import CheckboxPanel, FieldPanel, native_renames
+
+with DesktopTask(write=True) as task:
+    a = task.window(id_a, app_a, pid_a, title=title_a)
+    b = task.window(id_b, app_b, pid_b, title=title_b)
+    jobs = task.queue()
+    jobs.wait("saved", a, {"id":"save-status"}, lambda n: n["name"] == "Saved",
+              timeout_ms=30000)
+    jobs.call("verify", a, lambda w: w.read_text({"id":"name-01"}))
+    # 只在已授权变更该纯文本框且核实旧值后安排写入
+    jobs.call("edit", b, lambda w: w.replace_text(field, old, new, mode="background"))
+    report = jobs.run()
+```
+
+- 每个窗口每轮最多一次观察或一次同步调用。等待未满足时让其他窗口先行，同一窗口后续步骤必须等前项结束。只有所有窗口都无事可做时才休眠。超时从等待成为队首起计算。一次正在执行的 DLL 调用无法抢占，队列不提供实时延迟保证。长流程按独立检查点拆小，避免一个大批次阻塞所有窗口。
+- 回调使用可信代码并通过传入窗口的受保护接口执行。不要自行切前台、绕过操作锁或重新进入队列。队列只能运行一次。遇异常停止后续任务。查看 `TaskError.info` 中的 `step` 和 `completed`，先查已送达的效果，禁止重放整个队列。
+- 任务写入、画布移动、前台动作和激活共用进程内锁及 Windows 登录会话内命名互斥量，争用时拒绝。验证期间也持锁。前台激活和实际操作各自检查授权和身份，后续动作仍要求目标确实处于前台。旧版本、外部应用及直接调用底层适配器不受这个任务锁管理，原生交互锁和前台保护继续有效。用户输入冲突仍会暂停，不抢回窗口。
+
+### 选择读取方式
+
+| 需求 | 调用方式 | 边界 |
+| --- | --- | --- |
+| 同一画面多次定位 | `view = win.inspect()` 后反复 `view.one(q)` 或 `win.locate(view, q)` | ID、角色索引保留所有候选。每个观察最多缓存 128 个选择器。新观察重新建索引。只从当前观察取值，不能据此推断界面没有变化。 |
+| 需要局部结构 | `win.refresh({"id":"group-01"}, depth=6)` | 复用最多 64 个根引用，核对窗口归属、类型、名称和 ID。根缺失或暂不可用时允许一次只读重定位。承担整窗回退成本的提供方未必更快。 |
+| 反复查看少量文本 | `p = FieldPanel(win, [field])` 后 `p.read()` | 1 至 16 个后台可见独立文本框，须有唯一自动化 ID 和精确名称，可加一个具名祖先。首次比对完整快照，以后通过 UIA 按 ID 查询，只返回值映射。核对父链、运行时身份、进程、标题和密码属性。没有可写引用。 |
+| 反复核对明确的复选框 | `p = CheckboxPanel.locate(win, selectors)` 后 `p.read()` | 1 至 32 个标准 Win32 自动二态复选框。首次从快照和子窗口矩形唯一定位。按选择器顺序返回布尔值元组。需要更多信息时用 `p.describe()` 检查最近一次观察。 |
+
+等待局部值可调用 `jobs.wait_panel("done", p, predicate, timeout_ms=5000)`。每轮重新读，谓词接收 `p.read()` 的结果。不要把有副作用的操作放进谓词。只在上述范围内使用局部读取。遇到遮挡、重排、权限不足、密码、控件重建、同 ID 冲突或无法确认读取范围时停止，改用整窗只读检查。单次采集期间被外部改动的界面无法提供事务一致性。
+
+### 经授权的后台批处理
+
+```python
+# 已确认同一窗口内两个独立的标准自动二态框
+panel = CheckboxPanel.locate(win, [
+    {"role":"checkbox","id":"107","name":"Preview"},
+    {"role":"checkbox","id":"108","name":"Guides"},
+])
+preview = panel.set([True, False], check_file)
+# 人工或任务上下文确认目标和预期，原值变动需重新审查
+receipt = panel.set([True, False], check_file, apply=True)
+
+# 独立纯文本框，按实际应用的 ID、名称、父节点和预期旧值配置
+entries = [({"id":"name-01","name":"Name","within":{"name":"Group 01"}}, old, new)]
+preview = native_renames(win, entries, text_file)
+receipt = native_renames(win, entries, text_file, apply=True)
+```
+
+- 独立编辑用原生入口，每批 1 至 32 项，后台专用，默认预检。复选框在一次交互锁和完整前台监测范围内逐项验证与通知。每个动作都检查线程焦点和子窗口状态，结束后重新读取整组。手动、三态和自绘控件用各自的已有入口。
+- 纯文本入口要求每项唯一自动化 ID、名称、明确旧值和新值。仅用于已确认的独立普通文本框。核对全组后按顺序通过原版引用动作执行，每项保留交互锁与前台保护。上一项的回读兼作下一项预检，首次完整成功时 N 项共 N+1 次原生观察，另行预览和断点复核另计。不能替代应用的条件写入或自动保存确认。需要依赖、等待、临时编辑器或富文本时继续用下文的通用流程。
+- 每份计划使用独立检查点。每次写入前同步记录待确认，成功后记为完成。出现中断、校验失败或部分完成时先核对应用，恢复按原计划读取已执行结果。保留检查点，不自动撤回或直接重发。不支持零散切换多个窗口组成一个原子事务。
+- 用 `view.cache_info()` 检查缓存命中和遍历次数。用 `task.metrics()` 查看整窗、局部、等待和原生批次统计。原生整批耗时包含内部观察、派发和检查点开销，分项读数不可直接相加。
+
 ## 读写与授权
 
 ```python

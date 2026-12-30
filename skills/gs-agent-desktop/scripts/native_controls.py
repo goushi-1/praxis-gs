@@ -20,7 +20,7 @@ from background_controls import CONTROLS, check_background_window, outcome, plan
 
 # Only the bundled path gets the GS pin. Explicit DLL paths retain the upstream pin.
 BUNDLED_DLL = Path(__file__).resolve().parents[1] / "bin/windows-x64/gs_agent_window.dll"
-BUNDLED_SHA256 = "b2b75b2315f5dc3538b4068dec43af160cffa3efee48f890aebead334da7acec"
+BUNDLED_SHA256 = "a306206d8349d19ccab64a6313270b9b57533810caeee9053acbd8eed0d55999"
 DLL_SHA256 = "ffcea7ea9a9a4a4d85802b78ca08af0d437ba09b59d4bd5d3e299927eccba798"
 EXE_SHA256 = "48a53a92809ea506985ae67d3961327474670964899307e0657ca65ae811192c"
 KINDS = {"click": 0, "check": 10, "uncheck": 11}

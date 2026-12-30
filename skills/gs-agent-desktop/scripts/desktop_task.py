@@ -31,6 +31,40 @@ RECOVERY = {
 }
 
 
+
+_WRITER = threading.Lock()
+
+
+@contextmanager
+def _exclusive():
+    """Fail closed on re-entry or a competing task. No queued stale actions."""
+    check(_WRITER.acquire(blocking=False), "another task is writing", "input_conflict")
+    handle = None
+    owned = False
+    try:
+        if os.name == "nt":
+            k = C.WinDLL("kernel32", winmode=0x800)
+            k.CreateMutexW.argtypes = [C.c_void_p, C.c_int, C.c_wchar_p]
+            k.CreateMutexW.restype = C.c_void_p
+            k.WaitForSingleObject.argtypes = [C.c_void_p, C.c_uint32]
+            k.WaitForSingleObject.restype = C.c_uint32
+            k.ReleaseMutex.argtypes = k.CloseHandle.argtypes = [C.c_void_p]
+            handle = k.CreateMutexW(None, False, r"Local\PraxisGS.DesktopTask.Writer.v1")
+            check(handle, "cannot open the desktop writer mutex", "permission")
+            result = k.WaitForSingleObject(handle, 0)
+            owned = result in (0, 0x80)
+            check(result == 0, "writer busy or abandoned, inspect current state", "input_conflict")
+        yield
+    finally:
+        try:
+            if handle:
+                if owned:
+                    k.ReleaseMutex(handle)
+                k.CloseHandle(handle)
+        finally:
+            _WRITER.release()
+
+
 class TaskError(ValueError):
     def __init__(self, code, reason, **details):
         super().__init__(reason)
@@ -115,12 +149,19 @@ class View:
         self.sid = snap["snapshot_id"]
         self.complete = snap.get("complete") is True and not snap.get("truncated")
         self._nodes = {}
+        self._projections = {}
+        self._queries = {}
+        self._index = {"id": {}, "role": {}}
+        self.hits = self.visits = 0
         self._end = {}
         self._start = {}
 
         def visit(node, path):
             self._start[path] = len(self._nodes)
             self._nodes[path] = node
+            for k, v in (("role", node.get("role")), ("id", _node_id(node))):
+                if type(v) is str:
+                    self._index[k].setdefault(v, []).append(path)
             for i, child in enumerate(node.get("children", ())):
                 visit(child, path+(i,))
             self._end[path] = len(self._nodes)
@@ -130,6 +171,15 @@ class View:
         self.partial = not self.complete or any(n.get("subtree_truncated") for n in self._nodes.values())
 
     def _values(self, path):
+        # Callers can mutate projections, never our cached states, actions or path.
+        return {k: list(x) if type(x) is list else x for k, x in self._project(path).items()}
+
+    def _project(self, path):
+        if path not in self._projections:
+            self._projections[path] = self._describe(path)
+        return self._projections[path]
+
+    def _describe(self, path):
         n = self._nodes[path]
         parents = _ancestors(self._nodes, path)
         states = n.get("states") or []
@@ -148,7 +198,8 @@ class View:
                     truncated=bool(n.get("subtree_truncated")))
 
     def _match(self, path, q):
-        v = self._values(path)
+        self.visits += 1
+        v = self._project(path)
         for key, want in q.items():
             if key in ("parent", "within", "has"):
                 if key == "has":
@@ -202,7 +253,21 @@ class View:
 
     def _find(self, q):
         self._validate(q)
-        return [p for p in self._nodes if self._match(p, q)]
+        key = digest(q)
+        if key in self._queries:
+            self.hits += 1
+            return self._queries[key]
+        candidates = min((index.get(q[k], ()) for k, index in self._index.items() if k in q),
+                         key=len, default=self._paths)
+        result = tuple(p for p in candidates if self._match(p, q))
+        if len(self._queries) >= 128:
+            self._queries.pop(next(iter(self._queries)))
+        self._queries[key] = result
+        return result
+
+    def cache_info(self):
+        return dict(hits=self.hits, visits=self.visits, entries=len(self._queries),
+                    nodes=len(self._nodes), generation=self.generation)
 
     def query(self, where, *, fields=DEFAULT_FIELDS, limit=12):
         check(type(limit) is int and 1 <= limit <= 200 and type(fields) in (list, tuple)
@@ -373,6 +438,18 @@ class Windows:
     def snapshot(self, hwnd, depth, root, ms):
         return self.native._read("snapshot", self.observe, hwnd, depth, root.encode() if root else None, ms)
 
+    def series(self, scope, mode, payload, pulse=None):
+        self.native._ready()
+        gate_type = C.CFUNCTYPE(C.c_uint32, C.c_uint32, C.c_uint32)
+        fn = nc._bind(self.native._lib, "gs_series_v1", C.c_int, C.c_void_p, C.c_uint32,
+                      C.c_uint32, C.c_char_p, C.c_uint32, C.c_char_p, C.c_void_p,
+                      C.POINTER(C.c_void_p))
+        gate = gate_type(pulse) if pulse else None
+        raw = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+        check(len(raw) <= 262144, "series payload too large")
+        return self.native._read("gs_series", fn, int(scope[0][2:]), scope[2],
+                                 scope[1].encode(), mode, raw, gate)
+
     def send(self, scope, ref, a, headed):
         hwnd = int(scope[0][2:])
         if not headed and a.kind in (0,10,11):
@@ -396,6 +473,7 @@ class DesktopTask:
         self.counts = Counter()
         self.failures = Counter()
         self.instances = {}
+        self._windows = {}
         self.grants = set()
         self.paused = False
 
@@ -419,6 +497,7 @@ class DesktopTask:
     def __exit__(self, *args):
         self.open = False
         self.grants.clear()
+        self._windows.clear()
         try:
             self.backend.__exit__(*args)
         finally:
@@ -459,7 +538,15 @@ class DesktopTask:
         check(title is None or type(title) is str, "invalid document title")
         scope = self.backend.identity(window, app, pid)
         check(self.instances.setdefault(window,scope)==scope,"window identity changed","window_changed")
-        return Window(self,scope,depth,title)
+        key = (scope, depth, title)
+        if key not in self._windows:
+            self._windows[key] = Window(self,scope,depth,title)
+        return self._windows[key]
+
+    def queue(self):
+        from desktop_queue import Queue
+        self.ready()
+        return Queue(self)
 
     def wait_window(self, app, *, pid, title=None, timeout_ms=5000):
         end = time.monotonic()+_timeout(timeout_ms)/1000
@@ -499,6 +586,7 @@ class Window:
         self.backend = task.backend
         self.generation = 0
         self.latest = None
+        self._subroots = {}
 
     def verify(self):
         self.task.ready()
@@ -518,8 +606,19 @@ class Window:
         root = key = None
         if subtree is not None:
             check(self.latest is not None and self.latest.root is None, "first observe the full window")
-            root = self.latest._ref(self.latest._one(subtree, full=True))
+            View._validate(subtree)
             key = digest(subtree)
+            if key in self._subroots:
+                self.task.counts["root_cache_hits"] += 1
+                root, fingerprint = self._subroots[key]
+            else:
+                path = self.latest._one(subtree, full=True)
+                root = self.latest._ref(path)
+                n = self.latest._values(path)
+                fingerprint = (n["id_kind"], n["id"], n["role"], n["name"])
+                if len(self._subroots) >= 64:
+                    self._subroots.pop(next(iter(self._subroots)))
+                self._subroots[key] = (root, fingerprint)
         with self.task.timed("snapshot"):
             try:
                 data = self.backend.snapshot(self.hwnd, depth, root, _timeout(timeout_ms))
@@ -535,14 +634,52 @@ class Window:
         self.generation += 1
         view = View(data, self.scope, depth, self.generation, key)
         if root is None:
+            self._subroots.clear()
             self.latest = view
+            self.task.counts["full_snapshots"] += 1
+        else:
+            n = view._values(())
+            self.task.counts["local_snapshots"] += 1
+            if fingerprint != (n["id_kind"], n["id"], n["role"], n["name"]):
+                self.latest = None
+                self._subroots.clear()
+                raise TaskError("window_changed", "subtree identity changed")
         return view
+
+    def refresh(self, root, *, depth=4, timeout_ms=3000):
+        """One guided local read. Refresh the anchor once on stale read-only refs."""
+        end = time.monotonic() + _timeout(timeout_ms)/1000
+        check(type(root) is dict and root and set(root) <= {"id","id_kind","name","role"}
+              and (root.get("id") or root.get("name")), "use a named or identified subtree root")
+
+        def remaining():
+            left = int((end-time.monotonic())*1000)
+            check(left > 0, "local read deadline", "timeout")
+            return left
+
+        def local():
+            v = self.inspect(subtree=root, depth=depth, timeout_ms=remaining())
+            check(not v.partial, "incomplete local observation", "unavailable")
+            return v
+
+        if self.latest is not None and not self.latest.partial:
+            try:
+                return local()
+            except TaskError as exc:
+                if exc.code not in ("missing", "unavailable"):
+                    raise
+                self.task.counts["relocations"] += 1
+        self.inspect(timeout_ms=remaining())
+        return local()
 
     def locate(self, view, where, **projection):
         self.verify()
         check(view.scope==self.scope, "different window", "window_changed")
         with self.task.timed("locate"):
-            return view.query(where, **projection)
+            hits = view.hits
+            result = view.query(where, **projection)
+            self.task.counts["selector_cache_hits"] += view.hits-hits
+            return result
 
     def explore(self, where, *, depths=(3,6,12,24), timeout_ms=5000, **projection):
         check(depths and list(depths)==sorted(set(depths)), "supply increasing depths")
@@ -590,6 +727,15 @@ class Window:
 
     def activate(self):
         """Explicit handoff only. No focus forcing, retry or automatic switch back."""
+        try:
+            with _exclusive():
+                return self._activate()
+        except TaskError as e:
+            if e.code in {"input_conflict", "window_changed"}:
+                self.task.paused = True
+            raise
+
+    def _activate(self):
         self.verify()
         self._approved("activate")
         check(self.task.write and not self.task.paused, "task paused or read-only", "permission")
@@ -608,6 +754,16 @@ class Window:
 
     @contextmanager
     def _guard(self, headed):
+        try:
+            with _exclusive(), self._watch(headed) as check_now:
+                yield check_now
+        except TaskError as exc:
+            if exc.code in {"input_conflict", "window_changed"}:
+                self.task.paused = True
+            raise
+
+    @contextmanager
+    def _watch(self, headed):
         self.verify()
         start = self.backend.front()
         check(start and (start==self.hwnd)==headed, "check current foreground window", "input_conflict")

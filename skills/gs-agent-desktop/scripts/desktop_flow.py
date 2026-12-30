@@ -322,8 +322,18 @@ def move_motif(window, canvas, sample, move, *, target=None, background_safe=Fal
     if not apply:
         return hit
     check(target==hit["target"] and background_safe is True,"review the position and handler","permission")
-    with window.task.timed("action"):
-        result = api.raster_gesture(*args,target,**opts,background_safe=True,apply=True)
+    sent = False
+    try:
+        with window._guard(False) as guard, window.task.timed("action"):
+            guard()
+            sent = True
+            result = api.raster_gesture(*args,target,**opts,background_safe=True,apply=True)
+    except Exception as exc:
+        if sent:
+            window.task.paused = True
+            raise TaskError("unknown", "inspect the object", delivery="unknown",
+                            recheck_before_retry=True) from exc
+        raise
     if "error" in result:
         if result.get("recheck_before_retry"):
             window.task.paused = True

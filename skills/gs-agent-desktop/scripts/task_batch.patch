@@ -1,0 +1,457 @@
+diff --git a/crates/core/src/commands/execute_by_ref.rs b/crates/core/src/commands/execute_by_ref.rs
+--- a/crates/core/src/commands/execute_by_ref.rs
++++ b/crates/core/src/commands/execute_by_ref.rs
+@@ -81,6 +81,14 @@
+     adapter: &dyn PlatformAdapter, pid: u32, app: &str,
+     operation: impl FnOnce(&crate::InteractionLease) -> Result<Value, crate::AdapterError>,
+ ) -> Result<Value, AppError> {
++    gs_series_guard(adapter, pid, app, |lease, _| operation(lease))
++}
++
++#[cfg(target_os = "windows")]
++pub fn gs_series_guard(
++    adapter: &dyn PlatformAdapter, pid: u32, app: &str,
++    operation: impl FnOnce(&crate::InteractionLease, &dyn Fn() -> bool) -> Result<Value, crate::AdapterError>,
++) -> Result<Value, AppError> {
+     use crate::system::{front_guard, front_target::FrontTarget, front_outcome::FrontOutcome};
+     if pid == 0 || app.is_empty() || adapter.is_protected_process(app) {
+         return Err(crate::AdapterError::new(crate::ErrorCode::PolicyDenied, "Invalid application").into());
+@@ -92,7 +100,7 @@
+         after_release: false,
+     };
+     let (result, outcome) = front_guard::guarded(
+-        adapter, InteractionPolicy::headless(), &lease, watch, |_| operation(&lease),
++        adapter, InteractionPolicy::headless(), &lease, watch, |mark| operation(&lease, &|| mark.gs_clear()),
+     )?;
+     if outcome != FrontOutcome::Clean {
+         return Err(crate::AdapterError::new(crate::ErrorCode::ActionFailed,
+diff --git a/crates/core/src/system/front_guard.rs b/crates/core/src/system/front_guard.rs
+--- a/crates/core/src/system/front_guard.rs
++++ b/crates/core/src/system/front_guard.rs
+@@ -93,6 +93,7 @@
+         let shared = Arc::clone(&shared);
+         Box::new(move |window, is_new| shared.owns(window, is_new))
+     };
++    let _ = mark.initial.set(prior.focused.clone());
+     let machine = FrontGuardMachine::new(prior, owner);
+     let returned = OnceLock::new();
+     let watching = lease.with_deadline(lease.deadline());
+@@ -177,6 +178,8 @@
+ /// A command that never marks it settles from its return.
+ pub(crate) struct DispatchMark {
+     at: OnceLock<Instant>,
++    initial: OnceLock<Option<super::front_window::FrontWindow>>,
++    interrupted: OnceLock<()>,
+     shared: Arc<FrontShared>,
+ }
+
+@@ -190,8 +193,16 @@
+     fn of(shared: Arc<FrontShared>) -> Self {
+         Self {
+             at: OnceLock::new(),
++            initial: OnceLock::new(),
++            interrupted: OnceLock::new(),
+             shared,
+         }
++    }
++
++    // Sticky for the entire batch, including a transient intrusion restored by the guard.
++    #[cfg(target_os = "windows")]
++    pub(crate) fn gs_clear(&self) -> bool {
++        self.initial.get().is_some_and(Option::is_some) && self.interrupted.get().is_none()
+     }
+
+     pub(crate) fn dispatched(&self) {
+@@ -253,8 +264,14 @@
+                 Err(_) => Sighting::Unreadable,
+             }
+         };
++        if matches!(&sighting, Sighting::Unreadable)
++            || matches!(&sighting, Sighting::Front(v) if Some(&v.focused) != ends.mark.initial.get())
++        {
++            let _ = ends.mark.interrupted.set(());
++        }
+         let mut step = machine.sight(sighting);
+         while let Step::Return(intruder) = step {
++            let _ = ends.mark.interrupted.set(());
+             let restored = give_back(adapter, lease, &machine, &intruder);
+             step = machine.returned(restored);
+         }
+diff --git a/crates/ffi/src/commands/gs_series.rs b/crates/ffi/src/commands/gs_series.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/ffi/src/commands/gs_series.rs
+@@ -0,0 +1,172 @@
++//! Narrow native series. Explicit HWND owner, no fallback, one synchronous checkpoint
++//! gate on the adapter's owner thread. No user input synthesis.
++use crate::AdAdapter;
++use crate::commands::envelope_out::write_command_envelope;
++use crate::convert::string::required_adapter_string;
++use crate::error::{AdResult, set_last_error};
++use crate::ffi_try::trap_panic;
++use crate::pointer_guard::guard_non_null;
++use agent_desktop_core::{Action, AdapterError, AppError, CommandContext, ErrorCode, InteractionPolicy,
++    PlatformAdapter, SnapshotSurface, commands::{execute_by_ref as action, snapshot}};
++use agent_desktop_windows::GsSurface;
++use serde_json::{json, Value};
++use std::ffi::c_char;
++use std::ptr;
++
++fn reject() -> AppError {
++    AdapterError::new(ErrorCode::PolicyDenied, "Series stopped. Inspect the window and checkpoint before continuing").into()
++}
++
++fn has(n: &Value, key: &str, flag: &str) -> bool {
++    n[key].as_array().is_some_and(|xs| xs.iter().any(|x| x == flag))
++}
++
++// Test global ID uniqueness before considering any secondary field. Never resolve
++// by position. The only supported replacement is a verified independent text leaf.
++fn field<'a>(tree: &'a Value, row: &Value) -> Result<&'a Value, AppError> {
++    let mut pending = vec![(tree, false, row["within"].is_null())];
++    let mut result = None;
++    while let Some((n, parent_blocked, within)) = pending.pop() {
++        if n["subtree_truncated"] == true { return Err(reject()); }
++        let blocked = parent_blocked || n["is_password"] == true
++            || matches!(n["role"].as_str(), Some("password" | "password_field"))
++            || ["disabled","hidden","offscreen","password","sensitive","protected"]
++                .iter().any(|f| has(n,"states",f));
++        if n["native_id"]["value"] == row["id"] {
++            if result.is_some() || blocked || has(n,"states","readonly") || has(n,"states","read_only")
++                || !within || n["role"] != "textfield"
++                || n["name"] != row["name"] || n["native_id"]["kind"] != "automation_id"
++                || !has(n,"available_actions","SetValue")
++                || n["children"].as_array().is_some_and(|xs| !xs.is_empty())
++                || !n["value"].is_string()
++            { return Err(reject()); }
++            result = Some(n);
++        }
++        if let Some(kids) = n["children"].as_array() {
++            let below = within || n["name"] == row["within"];
++            pending.extend(kids.iter().map(|kid| (kid, blocked, below)));
++        }
++    }
++    result.ok_or_else(reject)
++}
++
++fn plain(v: &Value) -> bool {
++    v.as_str().is_some_and(|s| s.len() <= 65535 && !s.contains(['\0','\u{fffc}']))
++}
++
++fn text_series(
++    scope: &GsSurface, request: &Value, rows: &[Value], adapter: &dyn PlatformAdapter,
++    context: &CommandContext, event: &dyn Fn(usize, u32) -> bool,
++) -> Result<Value, AppError> {
++    let owner = scope.gs_owner()?;
++    let identity = || -> Result<(), AppError> {
++        if scope.gs_owner()? == owner { Ok(()) } else { Err(reject()) }
++    };
++    let mut ids = std::collections::HashSet::new();
++    for row in rows {
++        if !plain(&row["id"]) || row["id"] == "" || !plain(&row["name"])
++            || !ids.insert(row["id"].as_str()) || !plain(&row["old"]) || !plain(&row["new"])
++            || row["new"] == row["old"] || (!row["within"].is_null() && !plain(&row["within"]))
++        { return Err(reject()); }
++    }
++    let depth = request["depth"].as_u64().filter(|d| (1..=64).contains(d)).ok_or_else(reject)?;
++    let ms = request["timeout"].as_u64().filter(|d| (1..=60000).contains(d)).ok_or_else(reject)?;
++    let wid = format!("w-{}", scope.root);
++    let observe = || -> Result<Value, AppError> {
++        identity()?;
++        let view = snapshot::execute(snapshot::SnapshotArgs {
++            app: None, window_id: Some(wid.clone()), max_depth: depth as u8, include_bounds: true,
++            interactive_only: false, compact: false, surface: SnapshotSurface::Window,
++            skeleton: false, root_ref: None, timeout_ms: Some(ms), force_electron_a11y: false,
++        }, adapter, context)?;
++        identity()?;
++        if view["complete"] != true || view["truncated"] == true
++            || view["app"] != scope.app || view["window"]["id"] != wid
++            || (request["title"].is_string() && view["window"]["title"] != request["title"])
++        { return Err(reject()); }
++        Ok(view)
++    };
++    let mut view = observe()?;
++    let title = view["window"]["title"].clone();
++    for row in rows {
++        if field(&view["tree"], row)?["value"] != row["old"] { return Err(reject()); }
++    }
++    // The observation verifying i is also the preflight for i+1. Core still strictly
++    // re-resolves every qualified reference under its normal interaction lease.
++    for (i, row) in rows.iter().enumerate() {
++        if !event(i,0) { return Err(reject()); }
++        let n = field(&view["tree"],row)?;
++        let r = n["ref_id"].as_str().ok_or_else(reject)?;
++        if n["value"] != row["old"] || !event(i,1) { return Err(reject()); }
++        identity()?;
++        action::execute_with_timeout(action::ExecuteByRefArgs {
++            ref_id: r,
++            action: Action::SetValue(row["new"].as_str().ok_or_else(reject)?.to_owned()),
++            caller_policy: InteractionPolicy::headless(),
++        }, 0, adapter, context)?;
++        view = observe()?;
++        if view["window"]["title"] != title || field(&view["tree"], row)?["value"] != row["new"]
++            || !event(i,2) { return Err(reject()); }
++    }
++    for row in rows {
++        if field(&view["tree"],row)?["value"] != row["new"] { return Err(reject()); }
++    }
++    Ok(json!({"writes":rows.len(),"observations":rows.len()+1}))
++}
++
++type Gate = extern "C" fn(u32,u32) -> u32;
++
++/// mode 0 reads native auto-checkboxes, 1 checks them, 2 edits plain leaves, 3 reads them.
++/// # Safety
++/// A live thread-owned adapter, valid NUL-terminated UTF-8 strings, writable out.
++/// For writes the synchronous callback must stay live for the call, must not
++/// unwind or re-enter the adapter, and returns 1 only to continue. Phases are
++/// 0 (check), 1 (record pending) and 2 (record verified). Free out via ad_free_string.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn ad_gs_series_v1(
++    adapter: *const AdAdapter, root: u32, pid: u32, app: *const c_char, mode: u32,
++    input: *const c_char, gate: Option<Gate>, out: *mut *mut c_char,
++) -> AdResult {
++    guard_non_null!(out, c"out is null");
++    unsafe { *out = ptr::null_mut() };
++    trap_panic(|| {
++        guard_non_null!(adapter, c"adapter is null");
++        let bad = || {
++            set_last_error(&AdapterError::new(ErrorCode::InvalidArgs,"Invalid bounded series"));
++            AdResult::ErrInvalidArgs
++        };
++        if pid == 0 || root == 0 || mode > 3 || (matches!(mode,1|2) && gate.is_none()) { return bad(); }
++        let Ok(app) = required_adapter_string(app,"app") else { return bad(); };
++        let Ok(raw) = required_adapter_string(input,"input") else { return bad(); };
++        if raw.len() > 262144 { return bad(); }
++        let Ok(request) = serde_json::from_str::<Value>(&raw) else { return bad(); };
++        let Some(rows) = request["rows"].as_array().filter(|v| (1..=32).contains(&v.len())) else { return bad(); };
++        let adapter_ref = crate::adapter::acquire_adapter!(adapter);
++        let context = match adapter_ref.command_context() {
++            Ok(ctx) => ctx,
++            Err(e) => { set_last_error(&e.into_adapter_error()); return crate::error::last_error_code(); }
++        };
++        let target = GsSurface {root,pid,app,child:0,op:18,line:0};
++        let event = |i:usize, stage:u32| gate.is_some_and(|f| f(i as u32,stage)==1);
++        let inner = adapter_ref.inner.as_ref();
++        let result = if matches!(mode,0|3) {
++            let scope = crate::commands::command_scope!(context, "gs_series");
++            let r = if mode == 0 { target.gs_panel(rows,None,&|| true,&event) }
++                    else { target.gs_fields(rows) }.map_err(AppError::from);
++            crate::commands::complete_scope!(scope, &r);
++            r
++        } else {
++            let scope = crate::commands::mutating_command_scope!(context, "gs_series");
++            let r = if mode == 1 {
++                action::gs_series_guard(inner,pid,&target.app,|lease, clear| {
++                    target.gs_panel(rows,Some(lease),clear,&event)
++                })
++            } else {
++                text_series(&target,&request,rows,inner,&context,&event)
++            };
++            crate::commands::complete_scope!(scope, &r);
++            r
++        };
++        unsafe { write_command_envelope("gs_series", result, out) }
++    })
++}
+diff --git a/crates/ffi/src/commands/mod.rs b/crates/ffi/src/commands/mod.rs
+--- a/crates/ffi/src/commands/mod.rs
++++ b/crates/ffi/src/commands/mod.rs
+@@ -1,6 +1,8 @@
+ pub(crate) mod envelope_out;
+ pub(crate) mod execute_by_ref;
+ pub(crate) mod execute_by_ref_timeout;
++#[cfg(target_os = "windows")]
++mod gs_series;
+ pub(crate) mod snapshot;
+ pub(crate) mod status;
+ pub(crate) mod timeout;
+diff --git a/crates/windows/src/actions/gs_control/series.rs b/crates/windows/src/actions/gs_control/series.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/windows/src/actions/gs_control/series.rs
+@@ -0,0 +1,142 @@
++//! Bound auto-checkbox panels. All live reads check HWND, thread, process instance,
++//! class, sibling IDs, parent chain, caption, active window and matching UIA state.
++use super::*;
++use std::collections::HashSet;
++
++impl GsSurface {
++    pub fn gs_owner(&self) -> Result<(u32, String, usize), AdapterError> {
++        let h = self.root as usize as HWND;
++        let (thread, pid) = owner(h);
++        let fg = unsafe { GetForegroundWindow() };
++        let p = ProcessId::new(pid);
++        if h.is_null() || fg.is_null() || h == fg || thread == 0 || pid != self.pid || !visible(h)
++            || unsafe { IsIconic(h) != 0 || GetAncestor(h, GA_ROOT) != h }
++            || process_image_name(p).as_deref() != Some(self.app.as_str())
++            || crate::system::app_ops::is_protected_process(&self.app)
++        { return Err(refused()); }
++        Ok((thread, token_for_pid(p)?.ok_or_else(refused)?, fg as usize))
++    }
++
++    pub fn gs_panel(
++        &self, rows: &[Value], lease: Option<&InteractionLease>,
++        clear: &dyn Fn() -> bool, event: &dyn Fn(usize, u32) -> bool,
++    ) -> Result<Value, AdapterError> {
++        let fg = unsafe { GetForegroundWindow() };
++        let deadline = if let Some(l) = lease { l.deadline() } else { Deadline::standard()? };
++        let still = || !fg.is_null() && unsafe { GetForegroundWindow() } == fg && clear();
++        if !(1..=32).contains(&rows.len()) || !still() { return Err(refused()); }
++        let mut targets = Vec::new();
++        let mut seen = HashSet::new();
++        for row in rows {
++            let child = row["hwnd"].as_u64().and_then(|n| u32::try_from(n).ok())
++                .filter(|n| *n != 0 && seen.insert(*n)).ok_or_else(refused)?;
++            targets.push(GsSurface {
++                app: self.app.clone(), pid: self.pid, root: self.root, child, op: 18, line: 0,
++            });
++        }
++        // Check the entire plan before sending the first notification.
++        let mut tickets = Vec::new();
++        for (t, row) in targets.iter().zip(rows) {
++            if !still() { return Err(refused()); }
++            let ticket = t.live(deadline)?.ticket;
++            if lease.is_some() && (!row["want"].is_boolean() || ticket != row["target"]) {
++                return Err(refused());
++            }
++            tickets.push(ticket);
++        }
++        if !still() { return Err(refused()); }
++        if lease.is_none() { return Ok(json!({"targets":tickets})); }
++        let mut writes = 0;
++        for (i, (target, row)) in targets.iter().zip(rows).enumerate() {
++            if !still() || !event(i, 0) { return Err(refused()); }
++            let want = row["want"].as_bool().ok_or_else(refused)?;
++            if tickets[i]["checked"] != want {
++                // A durable pending record precedes dispatch. Re-read after file I/O.
++                if !event(i, 1) || !still() { return Err(refused()); }
++                let before = target.live(deadline)?;
++                if before.ticket != tickets[i] || !still() { return Err(refused()); }
++                let t = before.button.ok_or_else(refused)?;
++                let effect = t.check(&before.element, isize::from(want), deadline)?;
++                if effect.label() != "Win32.CheckNotification" { return Err(after_delivery(refused())); }
++                writes += 1;
++                tickets[i]["checked"] = json!(want);
++            }
++            if !still() || target.live(deadline)?.ticket != tickets[i] || !event(i, 2) {
++                return Err(after_delivery(refused()));
++            }
++        }
++        // A later checkbox can change an earlier one through application logic.
++        for (t, ticket) in targets.iter().zip(&tickets) {
++            if !still() || t.live(deadline)?.ticket != *ticket { return Err(after_delivery(refused())); }
++        }
++        if !still() { return Err(after_delivery(refused())); }
++        Ok(json!({"targets":tickets, "writes":writes}))
++    }
++
++    // Read only. Never turn a fast value projection into an actionable snapshot ref.
++    pub fn gs_fields(&self, rows: &[Value]) -> Result<Value, AdapterError> {
++        use uiautomation::patterns::UIValuePattern;
++        use uiautomation::types::{TreeScope, UIProperty};
++        use uiautomation::variants::Variant;
++
++        let owner = self.gs_owner()?;
++        let deadline = Deadline::standard()?;
++        let root = self.root as usize as HWND;
++        let document = document_key(root as isize, root)?;
++        let client = automation_client()?;
++        let walker = client.get_raw_view_walker().map_err(|_| refused())?;
++        let element = client.element_from_handle((root as isize).into()).map_err(|_| refused())?;
++        let anchor = element.get_runtime_id().map_err(|_| refused())?;
++        if anchor.is_empty() || element.get_process_id().ok() != Some(self.pid)
++            || !(1..=16).contains(&rows.len()) { return Err(refused()); }
++        let mut out = Vec::new();
++        let mut seen = HashSet::new();
++        for item in rows {
++            deadline.ensure_remaining()?;
++            let id = item["id"].as_str().filter(|s| !s.is_empty() && s.len() <= 512
++                && !s.contains('\0') && seen.insert(*s)).ok_or_else(refused)?;
++            let cond = client.create_property_condition(UIProperty::AutomationId, Variant::from(id), None)
++                .map_err(|_| refused())?;
++            let hits = element.find_all(TreeScope::Descendants, &cond).map_err(|_| refused())?;
++            let [field] = hits.as_slice() else { return Err(refused()); };
++            if field.get_control_type().ok() != Some(ControlType::Edit)
++                || field.get_automation_id().ok().as_deref() != Some(id)
++                || field.get_name().ok().as_deref() != item["name"].as_str()
++                || field.is_enabled().ok() != Some(true) || field.is_offscreen().ok() != Some(false)
++            { return Err(refused()); }
++            let mut cursor = field.clone();
++            let mut within = item["within"].is_null();
++            let mut connected = false;
++            let mut proof = DefaultHasher::new();
++            document.hash(&mut proof);
++            for level in 0..=64 {
++                deadline.ensure_remaining()?;
++                if cursor.get_process_id().ok() != Some(self.pid) || cursor.is_password().ok() != Some(false) {
++                    return Err(refused());
++                }
++                let key = cursor.get_runtime_id().map_err(|_| refused())?;
++                if key.is_empty() { return Err(refused()); }
++                key.hash(&mut proof);
++                if level > 0 && !within {
++                    within = cursor.get_name().ok().as_deref() == item["within"].as_str();
++                }
++                if key == anchor { connected = true; break; }
++                cursor = walker.get_parent(&cursor).map_err(|_| refused())?;
++            }
++            if !within || !connected || self.gs_owner()? != owner { return Err(refused()); }
++            let pattern = field.get_pattern::<UIValuePattern>().map_err(|_| refused())?;
++            if field.is_password().ok() != Some(false) { return Err(refused()); }
++            let value = pattern.get_value().map_err(|_| refused())?;
++            if value.len() > 65535 || value.contains(['\0','\u{fffc}'])
++                || field.get_automation_id().ok().as_deref() != Some(id)
++                || field.is_password().ok() != Some(false)
++            { return Err(refused()); }
++            out.push(json!({"id":id,"value":value,"proof":format!("{:016x}", proof.finish())}));
++        }
++        deadline.ensure_remaining()?;
++        if self.gs_owner()? != owner || document != document_key(root as isize, root)? {
++            return Err(refused());
++        }
++        Ok(json!({"fields":out}))
++    }
++}
+diff --git a/crates/windows/src/actions/gs_control/surface.rs b/crates/windows/src/actions/gs_control/surface.rs
+--- a/crates/windows/src/actions/gs_control/surface.rs
++++ b/crates/windows/src/actions/gs_control/surface.rs
+@@ -12,6 +12,9 @@
+
+ #[path = "raster.rs"]
+ mod raster;
++
++#[path = "series.rs"]
++mod series;
+
+ pub struct GsSurface {
+     pub root: u32,
+@@ -100,6 +103,9 @@
+             if is_button || kind == "Scintilla" || crate::system::app_ops::is_protected_process(&self.app)
+             { return Err(refused()); }
+         } else if !is_button && kind != "Scintilla" && !scroll_leaf { return Err(refused()); }
++        // Dedicated panel read, never assume a custom button is an auto checkbox.
++        if self.op == 18 && (!is_button || style & BS_TYPEMASK != BS_AUTOCHECKBOX
++            || crate::system::app_ops::is_protected_process(&self.app)) { return Err(refused()); }
+         let id = unsafe { GetDlgCtrlID(h) };
+         let parent = unsafe { GetParent(h) };
+         if style & WS_CHILD as i32 == 0 || parent.is_null() { return Err(refused()); }
+@@ -194,7 +200,17 @@
+                         twins += 1;
+                     }
+                 }
+-                if twins == 0 { return Err(refused()); }
++                if self.op == 18 {
++                    if role != "checkbox" { return Err(refused()); }
++                    let value = send(&child, BM_GETCHECK, 0, 0, deadline)?;
++                    if !(0..=1).contains(&value)
++                        || read_one(&element, TreeProperty::ToggleState).number() != Some(value as i32)
++                    { return Err(refused()); }
++                    ticket["checked"] = json!(value == 1);
++                    ticket["title"] = json!(document_key(root as isize, root)?);
++                    ticket["focus"] = json!(state.hwndFocus as usize);
++                    ticket["active"] = json!(state.hwndActive as usize);
++                } else if twins == 0 { return Err(refused()); }
+                 ticket["kind"] = json!(role);
+                 ticket["peers"] = json!(peers.iter().map(|&p| p as usize).collect::<Vec<_>>());
+                 let t = Target {

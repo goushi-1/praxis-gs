@@ -27,6 +27,11 @@ scales. gs_control/gesture.rs adds guarded press, optional local motion
 and release for known passive handlers, with fresh window validation
 and visual checks at the click or both ends of the translation.
 The exact file list and changes are in ../../scripts/inactive_controls.patch.
+The final ../../scripts/task_batch.patch extends the core foreground
+watch and the guarded by-ref command. It adds the gs_series_v1 export
+in crates/ffi/src/commands/gs_series.rs and live Windows checkbox and
+text field reads in crates/windows/src/actions/gs_control/series.rs.
+The FFI command registry and surface module register these additions.
 This is an independent, unsigned build. It is not an upstream release.
 
 The Apache License, Version 2.0 is included in LICENSE. Rust 1.89.0 standard

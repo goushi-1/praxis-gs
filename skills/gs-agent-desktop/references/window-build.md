@@ -6,10 +6,11 @@ CC Switch 安装整个技能目录。对 Windows x64 Python 3.11+，直接使用
 
 | 项目 | 内容 |
 | --- | --- |
-| 文件 | `bin/windows-x64/gs_agent_window.dll`，5,863,936 字节，Windows x64，未签名 |
-| SHA-256 | `b2b75b2315f5dc3538b4068dec43af160cffa3efee48f890aebead334da7acec` |
+| 文件 | `bin/windows-x64/gs_agent_window.dll`，6,023,168 字节，Windows x64，未签名 |
+| SHA-256 | `a306206d8349d19ccab64a6313270b9b57533810caeee9053acbd8eed0d55999` |
 | 快照补丁 SHA-256 | `60415ae48aab1c8e83d2cc58f94ba8ef08ad3b71a34f4abf8469e439fdcc1bb7` |
 | 控件补丁 SHA-256 | `fc162e93ad3fdd485e3a5c08788d068e462a16cac12a17799afffbe168c21b0b` |
+| 批处理补丁 SHA-256 | `56a11596309be816fcd93f922ce4f9e66eb7d5e67beb516f85768b49140bb8a1` |
 | 基线 | Vercel agent-desktop 1.4.1，Rust 1.89.0 MSVC，`release-ffi` |
 | 许可和修改 | [Apache 2.0](../bin/windows-x64/LICENSE) · [修改与依赖声明](../bin/windows-x64/THIRD-PARTY-NOTICES.txt) · [Rust 标准库声明](../bin/windows-x64/COPYRIGHT-library.html) |
 
@@ -119,6 +120,26 @@ AdResult ad_gs_surface_v1(const struct AdAdapter *adapter, uint32_t root, uint32
 
 执行后要求两次读回画面一致，窗口与焦点身份不变。点击要求中心附近至少 6 个像素发生明显变化，返回 `local_change`。拖拽要求起点与终点均有足够变化，终点中心区域与原图逐像素比较。为容纳缩放后合成时的舍入误差，最多允许 2% 的像素有差异，每个颜色通道的差值最多为 1。通过后返回 `translation_verified`。两种结果都只证明外观，不能证明业务效果和持久化。由调用者独立验证应用状态。动作可能送达但读回不符时报告 `unknown`，禁止自动补发。
 
+### 原生局部读取与批处理
+
+在前两份补丁之后应用[第三份补丁](../scripts/task_batch.patch)，保留 ABI 7，增加以下独立入口。建议使用[任务接口](task-flow.md)提供的互斥、身份复核、检查点和结果验证。
+
+```c
+typedef uint32_t (*GsSeriesGate)(uint32_t index, uint32_t phase);
+AdResult ad_gs_series_v1(const struct AdAdapter *adapter, uint32_t root, uint32_t pid,
+                         const char *app, uint32_t mode, const char *input,
+                         GsSeriesGate gate, char **out);
+```
+
+输入为不超过 256 KiB 的 UTF-8 JSON 对象，`rows` 1 至 32 项。输出为 `gs_series` 响应，释放规则与快照相同。写入时回调在原线程同步执行，禁止重入适配器或抛出跨语言异常。阶段 0 检查现场，1 记录待核实，2 记录已验证。仅在回调返回 1 时继续。已达目标时可跳过阶段 1。未收到完整回执时先核对检查点及应用。
+
+| 模式 | 功能与限制 |
+| --- | --- |
+| 0 | 指定子窗口的标准自动复选框局部观察。原生状态与 UIA 须一致。 |
+| 1 | 同一窗口内的自动复选框。先验证整组，每项发送前重查，逐项回读，最后再次验收。交互锁与前台监测覆盖整批和原有稳定期。 |
+| 2 | 独立纯文本框。每项使用当前快照的完整引用，沿用原版严格重解析、后台策略和每次操作的交互锁。相邻两项复用一次观察。 |
+| 3 | 最多 16 个字段。按自动化 ID 搜索，核对唯一匹配、名称、可见性、父链、进程和密码属性。结果只含字段标识、值和身份摘要，不提供可操作引用。 |
+
 ## 可选构建
 
 需要 Git、带 Windows SDK 的 MSVC x64 构建工具和 Rust 1.89.0 MSVC 工具链。以下 PowerShell 示例从技能根目录开始，在可信的独立空目录中构建。先将 `$buildRoot` 设为这个目录的绝对路径。在新 PowerShell 会话中执行，环境变量只对当前会话有效。首次构建可能需要联网下载锁定依赖。
@@ -126,6 +147,8 @@ AdResult ad_gs_surface_v1(const struct AdAdapter *adapter, uint32_t root, uint32
 ```powershell
 $ErrorActionPreference = 'Stop'
 $patch = (Resolve-Path -LiteralPath '.\scripts\window_snapshot.patch').Path
+$series = (Resolve-Path -LiteralPath '.\scripts\task_batch.patch').Path
+if ((Get-FileHash -LiteralPath $series).Hash -ne '56A11596309BE816FCD93F922CE4F9E66EB7D5E67BEB516F85768B49140BB8A1') { throw 'Unexpected series patch' }
 $controls = (Resolve-Path -LiteralPath '.\scripts\inactive_controls.patch').Path
 if ((Get-FileHash -LiteralPath $patch).Hash -ne '60415AE48AAB1C8E83D2CC58F94BA8EF08AD3B71A34F4ABF8469E439FDCC1BB7') { throw 'Unexpected snapshot patch' }
 if ((Get-FileHash -LiteralPath $controls).Hash -ne 'FC162E93AD3FDD485E3A5C08788D068E462A16CAC12A17799AFFFBE168C21B0B') { throw 'Unexpected control patch' }
@@ -142,6 +165,10 @@ git -C $src apply --check $controls
 if ($LASTEXITCODE) { throw 'Cannot apply control patch' }
 git -C $src apply $controls
 if ($LASTEXITCODE) { throw 'Control patch failed' }
+git -C $src apply --check $series
+if ($LASTEXITCODE) { throw 'Cannot apply series patch' }
+git -C $src apply $series
+if ($LASTEXITCODE) { throw 'Series patch failed' }
 $source = Join-Path $src 'crates\ffi\src\commands\snapshot.rs'
 if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ne '31B93748C6F6F20F90E76B08E43C130923608979420E3197A898967D4AFEEF04') { throw 'Unexpected snapshot source' }
 $cache = Join-Path $src 'crates\windows\src\tree\walk\cache.rs'
@@ -187,49 +214,38 @@ with NativeControls.from_window_build(dll_path, sha256=pinned_sha256) as desktop
 
 ## 本版实测
 
-### 第三方软件实测
+### 7-Zip 与 RisohEditor
 
-Windows x64，agent-desktop 1.4.1 官方 EXE 与本页随包 DLL。表中为中位数 / P95（毫秒），P95 用最近秩。每项以独立状态读数判定成功。应用和测试环境预热另计。原版每步获取新快照和引用，随包版在同一进程复用适配器、复核目标。这里包含两种调用方式的成本。拒绝和无可比后台动作的项目不计算提速。
+同机对照 Windows x64 官方 agent-desktop 1.4.1 CLI、[上一轮 GS](https://github.com/goushi-1/praxis-gs/commit/d2154e8f233121e4763c17182da015680020b30e) 及本版随包 DLL。两轮交换顺序。表中显示中位数 / P95，单位毫秒。应用启动、首次定位、预热另计。CLI 每步取得新快照和唯一引用，前一版复用适配器逐项调用，本版复用适配器和已定位的控件组，使用检查点和最新状态回读。各列包含对应调用方式的进程成本。
 
-| 场景 | 原版 | 随包版 | 中位耗时变化 |
+| 任务 | 原版 | 上轮 GS | 本版 GS | 相对原版耗时减少 | 相对上轮耗时减少 |
+| --- | --- | --- | --- | --- | --- |
+| 7-Zip 23.01 单次勾选或取消 | 2058.03 / 2411.89 | 654.62 / 796.00 | 368.68 / 373.39 | 82.09% | 43.68% |
+| RisohEditor 6.2.4 一批两项 | 1347.22 / 1414.48 | 758.56 / 792.01 | 443.78 / 459.11 | 67.06% | 41.50% |
+
+- 7-Zip 同时打开两个独立进程、同标题的真实压缩对话框。三种方式各完成 24/24 次。每次检查“压缩共享文件”、同窗四个相邻选项及另一窗口的五个选项。恢复初值并取消，无压缩产物。首次发现四个样本中位数 226.50 毫秒。读取该状态各 12 次，CLI 793.02 毫秒，新版整窗 202.39 毫秒，局部读取 12.90 毫秒。
+- [RisohEditor 便携版](https://github.com/katahiromz/RisohEditor/releases/tag/6.2.4) 的资源测试对话框加载独立 .res 文档，按钮逻辑由软件处理。两项为 Preview、Guides，原生编号 107、108。每种方式完成 24/24 批，共 48/48 项。逐组核对两个原生勾选状态，重用检查点未重发。首次发现两轮中位数 101.29 毫秒。
+- 另测两轮 7-Zip 调度，A 的等待条件包含 B 完成标志。A 先读取，B 勾选，A 再观察后继续。每轮四次写入均正确，单列不计入性能样本。四轮正式测试合计 10,870 次前台轮询及事件监测，测量阶段未发现目标切到前台。启动准备时记录到 10 次目标前台事件。监测存在采样间隔，不能保证任何应用均不会激活。
+- 试跑中，原版改变了 7-Zip 内部子控件焦点，初版缓存将其当成长期身份，后续命令在发送前被拒绝。已改为新命令重新读取内部焦点，同一命令中仍严格验证。试跑记录独立保留，不计入正式数据。
+
+### 离线 Electron 节点用例
+
+用 Electron 28.3.3 加载本地测试页。两轮正反顺序，观察树各 120 个节点、20 个同名输入框。它仅代表这个离线测试，未覆盖即梦、LibTV、线上保存或实际计费操作。
+
+| 改名 20 组并验证 | 原版 CLI | 上轮 GS 通用批次 | 本版 GS 原生批次 |
 | --- | --- | --- | --- |
-| RisohEditor 唯一名称及编号 | 645.9 / 687.3，24/24 | 363.4 / 373.2，24/24 | 降低 43.74% |
-| wxGlade 手动三态框，应用决定下一状态 | 942.5 / 995.5，24/24 | 315.2 / 324.7，24/24 | 降低 66.55% |
-| RisohEditor 同窗、同编号、同名 | 24 次歧义拒绝，0 次误选 | 347.1 / 354.3，24/24 | — |
-| wxPython 缩略图，双状态定位和选择 | 无可选子项 | 384.1 / 388.6，24/24 | — |
-| wxPython 隐藏滚动条，验证位移 | 无滚动动作 | 355.9 / 365.7，24/24 | — |
-| wxPython 单样本定位，六档缩放 | 只有 SetFocus | 31.5 / 65.7，48/48 在 2 像素内 | — |
-| wxPython 调色板，定位和完整点击 | 只有 SetFocus | 354.0 / 359.5，24/24 | — |
-| wxPython 图片，定位和完整拖拽 | 只有 SetFocus | 401.6 / 405.3，24/24 | — |
-| wxPython 缩放图片，定位和完整拖拽 | 只有 SetFocus | 405.2 / 446.0，8/8 | — |
+| 第一轮 | 23.55 秒 | 16.20 秒 | 11.90 秒 |
+| 第二轮 | 22.50 秒 | 16.99 秒 | 11.72 秒 |
+| 两轮中位数 | 23.02 秒 | 16.59 秒 | 11.81 秒 |
+| 每轮整窗观察 | 40 | 42 | 21 |
+| 实际输入与正确值 | 40/40 | 40/40 | 40/40 |
 
-**同窗复选框。** [RisohEditor 6.2.4 便携版](https://github.com/katahiromz/RisohEditor/releases/tag/6.2.4) 自身的[资源测试对话框](https://github.com/katahiromz/RisohEditor/blob/6.2.4/src/MMainWnd_Command.cpp)加载特制的 .res 文档。界面运行于原版 RisohEditorPortable64.exe 进程内。两项都直接隶属于同一对话框，类名 Button、原生 ID 107、标签 Preview。上下两项的 HWND 和矩形不同。两次重新启动软件，交替顺序，逐次读取两个原生勾选状态。原版快照按边界匹配正确引用后，动作被 AMBIGUOUS_TARGET 拒绝，中位数 276.3 毫秒。确认两项都未改变后独立测量随包版。实际软件负责加载资源、创建控件和处理消息。重复内容来自测试文档，未将其称为软件内置设置。
+同一计划中的独立纯文本框使用唯一 ID、名称、分组及旧值校验。三种方式均核对实时页面的输入事件、所有组名、两项素材及其他状态。新版总耗时相对原版减少 48.73%，相对上轮减少 28.85%。两次额外重跑已完成计划均未产生新输入。测试页面没有记录到窗口取得焦点。
 
-**可比操作。** 另一份资源只把第二项改为 Guides、108。两版都完成 24 次，随包版中位耗时降低 43.74%。[wxGlade 1.1.1](https://github.com/wxGlade/wxGlade/blob/58ea93724aa12c0c68cdf1ee5ac3890c105da766/new_properties.py#L707) 加载两份独立计算器项目，使用内置复选框标签兼容选项。用原版 click 与随包 advance 对照。不给 DLL 指定目标值或顺序。分别核对 Name arg 控件、应用属性、原有序列化器输出的项目 XML 及另一窗口。两版进入混合态均为 8/8，全部转换的中位耗时降低 66.55%。观察的是内存模型和序列化结果，不包括重启后的持久化。
+- 单字段读取各 12 次。原版整窗 360.19 毫秒，新版整窗 241.96 毫秒，通用子树 234.96 毫秒，已定位的局部字段 53.84 毫秒。局部方式比新版整窗少用 77.75% 时间。首次建立字段定位两轮分别为 322.27 和 312.71 毫秒，适合反复观察。
+- 同一份已读取的观察内反复定位 20 个名称框，24 组。上轮扫描中位数 20.740 毫秒，新版索引和缓存命中 0.199 毫秒。只计内存查询，不含重新读窗或派发。
 
-唯一编号和三态项目交换调用顺序。三态两边都含独立业务数据核对。首次目标发现另计，同名同编号为 89.7 至 90.6 毫秒，手动框为 198.7 至 219.5 毫秒。
-
-**画布验证。** 使用 [wxPython 4.2.5 官方示例](https://github.com/wxWidgets/Phoenix/tree/640ed28b3d0fa2ade76359743f28bea658ce6bd8/demo)及其真实事件处理代码，另加测试宿主、数据、缩放和独立观察。它们是第三方库示例，不代表所有应用都支持这种消息。
-
-- ScrolledThumbnail 两个窗口、两个图案、两轮，按 75%、90%、100%、110%、125%、150% 缩放。每个图案只需一份参考。48 次中 20 次命中精确中心，24 次偏 1 像素，4 次偏 2 像素。重复图案拒绝。原有双状态选择另外核对选中集合和通知。ScrolledWindow 隐藏滚动条后，每次的正负 20 像素位移与应用视口一致。
-- PyColourChooser 观察按下与释放，核对应用 RGB 和另一窗口。DragImage 观察按下、7 次移动、释放，检查应用对象的实际坐标。另将位图按 75%、90%、125%、150% 缩放，保留原有处理程序，使用 5 次移动完成平移。核对另一窗口、系统指针和鼠标捕获。单次耗时含重新定位，不含初次采样。点击和常规拖拽参考采集的中位数分别为 11.9 和 16.1 毫秒。
-- 17 轮完成的样本合计 176/176 次随包操作，另有 48 次只读定位、86 次保护性拒绝、8 次预检。测量期间前台事件和 12,651 次轮询均未发现目标成为前台。启动准备期记录到 44 次目标前台事件。**另有一次中断**，唯一编号对照在运行原版期间停止，已记录 22 条。756 次轮询中有 14 次命中目标为前台，前台事件为 0，原因未定。保留该轮记录，另起完整的一轮对照。中断轮未纳入上表，不能据此保证零抢焦点。
-- 独立追加的 ComboBox 示例中，两项控件含一项无名称。核对原生选择索引及 UIA 的值，后台选项切换 4/4。首次启动因存在多个窗口在派发前停止。改为等待唯一、身份已确认的窗口后独立复测。
-
-### Electron 离线节点任务
-
-本机使用 Electron 28.3.3 加载自建离线页面，含 20 个同名的分组名称输入框、独立素材和提示词。这个用例只验证公开的可访问性结构和事件，未实测即梦、LibTV 或线上项目。原版为本机 1.4.1。不得与其他设备的 1.3.1 结果混算。
-
-| 任务 | 原版 CLI | GS 新进程 | GS 复用 | 复用相对原版 |
-| --- | --- | --- | --- | --- |
-| 查找窗口，12 次 | 60.6 / 71.9 | 143.4 / 147.6 | 9.6 / 10.1 | 约 6.33 倍 |
-| 深度 20 整窗快照和定位，12 次 | 355.8 / 381.7 | 391.8 / 546.0 | 239.3 / 279.5 | 耗时降低 32.8% |
-| 替换一个组名并回读，20 次 | 1111.8 / 1198.4 | 925.9 / 1046.5 | 767.0 / 808.3 | 耗时降低 31.0% |
-| 20 次写入用时之和 | 22.66 秒 | 18.81 秒 | 15.47 秒 | 耗时降低 31.8% |
-
-上三行单位为毫秒，中位数 / P95。三种方法轮换顺序。查找和快照均 12/12 成功，每次快照均定位到 20 个名称框。写入均 20/20 成功，计时包括操作前后快照，另用独立页面状态及输入事件校验。单次 Python 启动仍有开销。复用下的快照仍是主要成本。
-
-另测带检查点及依赖的批量任务。改名 7 个后暂停，恢复后写入 13 个，再执行相同计划为 0 次写入。三次共 46 份快照、17.02 秒，含三轮检查。输入事件每个目标仅一次。独立提示词叶子修改后两个素材引用保持不变。歧义、未授权前台和不支持的后台弹出选项均未派发。没有观察到测试窗口获得前台。前台授权和用户输入冲突使用模拟回归覆盖，未做真实前台输入测试。
+上轮自绘画布、手动三态、同名控件的历史数据见[旧提交的测试说明](https://github.com/goushi-1/praxis-gs/blob/d2154e8f233121e4763c17182da015680020b30e/skills/gs-agent-desktop/references/window-build.md)。
 
 ### 可选的 Windows 回归测试
 
