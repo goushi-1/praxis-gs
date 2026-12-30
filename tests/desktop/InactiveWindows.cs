@@ -1,0 +1,89 @@
+// Independent test-only Win32 windows. No files exported, no global input.
+using System;
+using System.IO;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Collections.Generic;
+
+class InactiveWindows {
+  const string U="user32.dll";
+  [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+  delegate IntPtr Handler(IntPtr h,uint msg,IntPtr w,IntPtr l);
+  [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
+  struct ClassInfo {
+    public uint style; public Handler fn; public int a,b;
+    public IntPtr module,icon,cursor,brush;
+    public string menu,name;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  struct Msg {
+    public IntPtr hwnd; public uint message; public IntPtr wp,lp;
+    public uint time; public int x,y; public uint extra;
+  }
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
+  [DllImport(U,CharSet=CharSet.Unicode)] static extern ushort RegisterClass(ref ClassInfo cls);
+  [DllImport(U,CharSet=CharSet.Unicode)] static extern IntPtr CreateWindowEx(uint ex,string cls,string title,uint style,int x,int y,int width,int height,IntPtr parent,IntPtr menu,IntPtr module,IntPtr param);
+  [DllImport(U,CharSet=CharSet.Unicode)] static extern IntPtr DefWindowProc(IntPtr h,uint msg,IntPtr wp,IntPtr lp);
+  [DllImport(U,CharSet=CharSet.Unicode)] static extern int GetMessage(out Msg m,IntPtr h,uint lo,uint hi);
+  [DllImport(U,CharSet=CharSet.Unicode)] static extern IntPtr DispatchMessage(ref Msg m);
+  [DllImport(U)] static extern bool ShowWindow(IntPtr h,int how);
+  [DllImport(U)] static extern bool DestroyWindow(IntPtr h);
+  [DllImport(U)] static extern void PostQuitMessage(int code);
+  [DllImport(U)] static extern IntPtr SetTimer(IntPtr h,IntPtr id,uint period,IntPtr fn);
+  [DllImport(U)] static extern uint IsDlgButtonChecked(IntPtr h,int id);
+  const uint WM_ACTIVATE = 6, WM_COMMAND = 273, WM_TIMER = 275, WM_DESTROY = 2;
+  const uint BS_AUTOCHECKBOX = 3, BS_AUTO3STATE = 6;
+  const int SW_SHOWNOACTIVATE = 4;
+  static readonly Dictionary<IntPtr,string> sites = new Dictionary<IntPtr,string>();
+  static readonly Handler handler = ProcessMsg;
+  static readonly Stopwatch elapsed = Stopwatch.StartNew();
+  static Process parent;
+
+  static IntPtr ProcessMsg(IntPtr h, uint msg, IntPtr w, IntPtr l) {
+    string site;
+    if (sites.TryGetValue(h, out site)) {
+      if (msg == WM_ACTIVATE && (w.ToInt64() & 65535) != 0)
+        File.WriteAllText(site + ".activated", "1");
+      if (msg == WM_COMMAND && (w.ToInt64() >> 16) == 0 && l != IntPtr.Zero)
+        File.AppendAllText(site + ".events", w.ToInt64() + "/" + IsDlgButtonChecked(h, 102) + "\n");
+      if (msg == WM_TIMER && (parent.HasExited || elapsed.Elapsed.TotalSeconds > 90 || File.Exists("done"))) {
+        DestroyWindow(h);
+        return IntPtr.Zero;
+      }
+      if (msg == WM_DESTROY) {
+        sites.Remove(h);
+        if (sites.Count == 0) PostQuitMessage(0);
+      }
+    }
+    return DefWindowProc(h, msg, w, l);
+  }
+
+  [STAThread] public static int Main(string[] args) {
+    parent = Process.GetProcessById(Int32.Parse(args[0]));
+    IntPtr module = GetModuleHandle(null);
+    var c = new ClassInfo { fn = handler, module = module, name = "GsControls", brush = new IntPtr(6) };
+    if (RegisterClass(ref c) == 0) return 2;
+    string[] names = { "Count", "Preview", "Three states", "Duplicate", "Another" };
+    uint[] styles = { 0, BS_AUTOCHECKBOX, BS_AUTO3STATE, 0, 0 };
+    int[] ids = { 101, 102, 103, 104, 104 };
+    for (int i = 0; i < 2; i++) {
+      string site = i == 0 ? "A" : "B";
+      IntPtr h = CreateWindowEx(0, c.name, "GS test", 0x00c80000, 32+300*i, 50, 275, 235,
+                                IntPtr.Zero, IntPtr.Zero, module, IntPtr.Zero);
+      if (h == IntPtr.Zero) return 3;
+      sites.Add(h, site);
+      for (int j = 0; j < names.Length; j++) {
+        var ctl = CreateWindowEx(0, "BUTTON", names[j], 0x50010000u + styles[j], 10, 8+33*j,
+                                 190, 29, h, new IntPtr(ids[j]), module, IntPtr.Zero);
+        if (ctl == IntPtr.Zero) return 4;
+      }
+      ShowWindow(h, SW_SHOWNOACTIVATE);
+      if (SetTimer(h, new IntPtr(1), 120, IntPtr.Zero) == IntPtr.Zero) return 5;
+      File.WriteAllText(site + ".hwnd", h.ToInt64().ToString());
+    }
+    File.WriteAllText("ready", "1");
+    Msg message;
+    while (GetMessage(out message, IntPtr.Zero, 0, 0) > 0) DispatchMessage(ref message);
+    return 0;
+  }
+}

@@ -20,7 +20,7 @@ from background_controls import CONTROLS, check_background_window, outcome, plan
 
 # Only the bundled path gets the GS pin. Explicit DLL paths retain the upstream pin.
 BUNDLED_DLL = Path(__file__).resolve().parents[1] / "bin/windows-x64/gs_agent_window.dll"
-BUNDLED_SHA256 = "029cc89e62846f09c799c7a41eda1131e294f86f8f49c4ad336f294435c6b85c"
+BUNDLED_SHA256 = "a882636b981ac188421a5c93f7d8388197a6d0d0e6ed7444330c1cfc40bde15f"
 DLL_SHA256 = "ffcea7ea9a9a4a4d85802b78ca08af0d437ba09b59d4bd5d3e299927eccba798"
 EXE_SHA256 = "48a53a92809ea506985ae67d3961327474670964899307e0657ca65ae811192c"
 KINDS = {"click": 0, "check": 10, "uncheck": 11}
@@ -130,6 +130,10 @@ class NativeControls:
         if self._window_digest:
             self._observe_window = _bind(lib, "gs_snapshot_window_v1", i, p, C.c_uint32, out)
         self._act = _bind(lib, "execute_by_ref", i, p, s, C.POINTER(_Action), i, out)
+        # Only this pinned build checks the target and focus policy under the native lease.
+        self._control = (_bind(lib, "gs_execute_control_v1", i, p, s, C.POINTER(_Action),
+                               C.c_uint32, C.c_uint32, out)
+                         if self._window_digest == BUNDLED_SHA256 else None)
         self._destroy = _bind(lib, "adapter_destroy", None, p)
         self._lib = lib
         self.owner = threading.current_thread()
@@ -232,12 +236,17 @@ class NativeControls:
             if apply and jobs:
                 _check_scope()
                 require(self._home == os.getenv("AGENT_DESKTOP_HOME"), "snapshot namespace changed")
-                check_background_window(window)
+                if self._control is None:
+                    check_background_window(window)
                 _, verb, ref = jobs[0]
                 action = _Action(kind=KINDS[verb])
                 results[0] = "unknown"
                 dispatch = True
-                data = self._read("execute_by_ref", self._act, ref.encode("ascii"), C.byref(action), HEADLESS)
+                if self._control is not None:
+                    data = self._read("execute_by_ref", self._control, ref.encode("ascii"),
+                                      C.byref(action), hwnd, expected_pid)
+                else:
+                    data = self._read("execute_by_ref", self._act, ref.encode("ascii"), C.byref(action), HEADLESS)
                 results[0] = outcome(verb, data)
         except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError, AttributeError,
                 C.ArgumentError) as exc:

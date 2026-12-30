@@ -4,6 +4,10 @@ Upstream https://github.com/vercel-labs/agent-desktop/tree/e00ed7ab4b53e5dbbe2a0
 Praxis GS modified crates/ffi/src/commands/snapshot.rs to expose a scoped
 window snapshot and crates/windows/src/tree/walk/cache.rs to select batched
 property reads for native Win32 containers. See ../../scripts/window_snapshot.patch.
+Praxis GS also modified core request construction and ref dispatch, the FFI
+execute-by-ref command, and Windows action dispatch. The new gs_control.rs
+module handles eligible inactive Win32 controls. The exact file list and
+changes are in ../../scripts/inactive_controls.patch.
 This is an independent, unsigned build. It is not an upstream release.
 
 The Apache License, Version 2.0 is included in LICENSE. Rust 1.89.0 standard

@@ -20,6 +20,62 @@ with patch.dict(sys.modules, background_controls=controls):
     SPEC.loader.exec_module(module)
 
 
+@unittest.skipUnless(sys.platform == "win32" and os.getenv("GS_DESKTOP_LIVE_TEST") == "1",
+                     "opt-in interactive Windows test")
+class InactiveWindowTests(unittest.TestCase):
+    def test_bundled_win32_notifications(self):
+        """A disposable process owns both windows and logs even transient WM_ACTIVATE."""
+        import time
+        source = Path(__file__).resolve().parent / "tests/desktop/InactiveWindows.cs"
+        compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            exe = root / "GsInactiveProbe.exe"
+            subprocess.run([compiler, "/nologo", "/target:winexe", "/platform:x64", f"/out:{exe}", source],
+                           check=True, cwd=root, timeout=30)
+            with patch.dict(os.environ, AGENT_DESKTOP_HOME=str(root / "state")), module.NativeControls() as api:
+                proc = subprocess.Popen([exe, str(os.getpid())], cwd=root)
+                try:
+                    for _ in range(100):
+                        if (root / "ready").exists():
+                            break
+                        self.assertIsNone(proc.poll())
+                        time.sleep(.05)
+                    windows = {s: int((root / f"{s}.hwnd").read_text()) for s in "AB"}
+                    self.assertNotEqual(windows["A"], windows["B"])
+                    expected = {"A": [], "B": []}
+
+                    def verify():
+                        self.assertIsNone(proc.poll())
+                        self.assertFalse(list(root.glob("*.activated")))
+                        for side in windows:
+                            path = root / f"{side}.events"
+                            self.assertEqual(path.read_text().splitlines() if path.exists() else [], expected[side])
+
+                    for hwnd in windows.values():
+                        with self.assertRaisesRegex(ValueError, "inactive native window"):
+                            module.check_background_window(f"w-{hwnd}")
+                    verify()
+                    for verb, name, event in (("click", "Count", "101/0"), ("check", "Preview", "102/1"),
+                                              ("uncheck", "Preview", "102/0")):
+                        for side, hwnd in windows.items():
+                            out = api.single(f"w-{hwnd}", exe.name, verb, name, apply=True, expected_pid=proc.pid)
+                            outcome = "verify_effect" if verb == "click" else "state_verified"
+                            self.assertEqual(out, {"apply": True, "results": [outcome]})
+                            expected[side].append(event)
+                            verify()
+                    for verb, name in (("click", "Duplicate"), ("check", "Three states")):
+                        out = api.single(f"w-{windows['A']}", exe.name, verb, name, apply=True, expected_pid=proc.pid)
+                        self.assertIn("POLICY_DENIED", out.get("error", ""))
+                        self.assertTrue(out["recheck_before_retry"])
+                        verify()
+                finally:
+                    (root / "done").touch()
+                    proc.wait(timeout=8)
+                self.assertEqual(proc.returncode, 0)
+                self.assertFalse(list(root.glob("*.activated")))
+
+
 class NativeControlTests(unittest.TestCase):
     def setUp(self):
         self.guard = self.enterContext(patch.object(module, "check_background_window"))
@@ -81,6 +137,7 @@ class NativeControlTests(unittest.TestCase):
         data = module.BUNDLED_DLL.read_bytes()
         self.assertEqual(data[:2], b"MZ")
         self.assertIn(b"ad_gs_snapshot_window_v1", data)
+        self.assertIn(b"ad_gs_execute_control_v1", data)
         for filename in ("LICENSE", "THIRD-PARTY-NOTICES.txt", "COPYRIGHT-library.html"):
             self.assertTrue((base / filename).is_file())
 
@@ -94,6 +151,52 @@ class NativeControlTests(unittest.TestCase):
             cli.assert_not_called()
         with self.assertRaises(ValueError):
             module.NativeControls(window_exe="untrusted.exe")
+
+    def test_bundled_action_binds_ref_window_and_pid_without_fallback(self):
+        self.scoped(direct=True)
+        api = self.enterContext(module.NativeControls())
+        scoped = self.lib.ad_gs_execute_control_v1
+        self.assertIs(api._control, scoped)
+        self.owners[8] = 120
+        for hwnd, verb in ((9, "click"), (8, "check"), (9, "uncheck")):
+            sid = "s" + str(self.direct.call_count + 1)
+            ref = f"@{sid}:e1"
+            target = (button(ref=ref) if verb == "click" else
+                      dict(self.snap["tree"]["children"][1], ref_id=ref))
+            self.direct.side_effect = self.reply("snapshot", dict(
+                self.snap, window={"id": f"w-{hwnd}"}, snapshot_id=sid, tree=target))
+            scoped.side_effect = self.reply("execute_by_ref", {}, rc=2)
+            result = api.single(f"w-{hwnd}", "Demo.exe", verb, target["name"], apply=True, expected_pid=120)
+            self.assertTrue(result["recheck_before_retry"])
+            self.assertEqual(result["results"], ["unknown"])
+            args = scoped.call_args.args
+            self.assertEqual(args[:2], (1234, ref.encode()))
+            self.assertEqual(C.cast(args[2], C.POINTER(module._Action)).contents.kind, module.KINDS[verb])
+            self.assertEqual(args[3:5], (hwnd, 120))
+        self.assertEqual(scoped.call_count, 3)
+        self.assertEqual(self.lib.ad_free_string.call_count, 6)
+        self.guard.assert_not_called()
+        self.act.assert_not_called()
+        self.cli.assert_not_called()
+
+    def test_bundled_preview_and_pid_change_never_dispatch(self):
+        self.scoped(direct=True)
+        api = self.enterContext(module.NativeControls())
+        self.direct.side_effect = self.reply("snapshot", self.snap)
+        self.assertEqual(api.single("w-9", "Demo.exe", "click", "Run", expected_pid=120),
+                         {"apply": False, "results": ["planned"]})
+
+        def changed(*args):
+            self.owners[9] = 121
+            return self.reply("snapshot", self.snap)(*args)
+
+        self.direct.side_effect = changed
+        error = api.single("w-9", "Demo.exe", "click", "Run", apply=True, expected_pid=120)
+        self.assertFalse(error["recheck_before_retry"])
+        self.assertIn("process mismatch", error["error"])
+        self.lib.ad_gs_execute_control_v1.assert_not_called()
+        self.act.assert_not_called()
+        self.cli.assert_not_called()
 
     def test_bundle_missing_tampered_and_incompatible_stop_before_load(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(module.sys, "platform", "win32"), \
