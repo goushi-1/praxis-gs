@@ -122,6 +122,7 @@ print(task.metrics())
 - 选择器按字段同时满足匹配。`role`、`name`（允许空字符串）、`id`、`id_kind`、`value` 和 `group` 采用精确匹配。自动化 ID 可能复用或随排序变化。`path` 是从根到直接父节点的名称列表。`parent` 仅匹配直接父节点，`within` 匹配任意祖先，`has` 匹配至少一个后代。向上找可操作父节点可用 `{"role":"button","has":{"name":"Shot 01"}}`。
 - `states` 和 `actions` 要求控件包含全部指定项。还可用 `visible`、`focused`、`selected`、`expanded`、`editable`。可见依据提供方状态，不判断其他程序遮挡。焦点与可编辑状态是进入编辑的线索，仍应验证实际文本框和当前值。
 - `bounds` 精确匹配屏幕矩形。`region` 要求控件完全落入指定屏幕矩形。`relative` 按父矩形的比例限定区域。三者均按左、上、宽、高排列。候选不唯一时检查 `count`、`items` 和 `differences`。不要选第一项碰运气。
+- [只读查询与能力判断](read-only.md)说明 `page`、`iter_query`、缺失字段和快照引用的有效期。遇到 `switch` 只列候选及 `unresolved` 原因。先核实图源，再判断端口与方向。
 - `view.query(q)` 可多次使用。默认限制输出并省略值。额外字段投影在 Python 侧完成，不能减少该次原生遍历。需要刷新一个已确认的根时使用 `win.inspect(subtree={"id":"group-01"})`。根须有上一份整窗观察分配的合格引用。上游在无法直接解析根时会读整窗再裁剪。用 `a.diff(b, q)` 比较同一范围和深度的观察。唯一 ID 优先，其他项按位置呈现，位置差异仅供排查。
 - 用 `task.wait_window(app,pid=pid,title=title)` 等待窗口。用 `win.wait(q,lambda n: n["focused"] and n["editable"],timeout_ms=2500)` 等待状态。每次重新读取，条件满足即返回。等待保存时匹配应用的已保存标志，不能用输入成功推断。超时针对观察或验证阶段，原生派发仍有自己的超时与交互锁。
 
@@ -239,13 +240,13 @@ win.activate()
 win.perform(field, "focus", mode="foreground")
 ```
 
-`window` 限当前窗口和可选标题，`app` 限本次同一个应用进程，`task` 限当前任务。授权只覆盖列出的动作，退出任务后失效。未单独授权 `activate` 时不可主动切换窗口。前台动作可能移动指针、改变焦点。代码检查窗口、目标线程和前台，前台模式还观察最后输入时间，不记录键值。检测冲突后停止后续步骤。轮询可能漏掉瞬时变化，已进入系统的同步调用无法撤回。系统可能把程序自己的合成输入也计入最后输入时间，此时同样暂停。只在独立核对后调用 `task.resume(inspected=True)`。不尝试抢回焦点。原版 CLI 仍可独立使用，禁止在未确认结果时换入口重发。
+`window` 限当前窗口和可选标题，`app` 限本次同一个应用进程，`task` 限当前任务。授权只覆盖列出的动作，退出任务后失效。未单独授权 `activate` 时不可主动切换窗口。前台动作可能移动指针、改变焦点。代码检查窗口、目标线程和前台，前台模式还观察最后输入时间，不记录键值。检测冲突后停止后续步骤。轮询可能漏掉瞬时变化，已进入系统的同步调用无法撤回。系统可能把程序自己的合成输入也计入最后输入时间，此时同样暂停。只在独立核对后调用 `task.resume(inspected=True)`。不尝试抢回焦点。禁止在未确认结果时换入口重发。
 
 ## 富文本、节点和素材
 
 `edit_segment(win,container,field,old,new,mode="background")` 只改容器中一个独立可编辑的文本叶子。执行前后检查父子顺序、类型、名称、标识及其他叶子的值。图片、素材标签和内嵌节点必须能独立识别。单体富文本、带对象替换字符的内容、不可观察的嵌入对象和不明编辑结构保持只读。外观或可访问性树不证明附件已在服务端持久化。
 
-`canvas_index(view,nodes,groups=...,markers=...,links=...)` 依据已确认的选择器整理节点、屏幕边界和所属组。`markers` 将主图、历史、输入、素材、提示词、名称分别映射为 `main/history/input/asset/prompt/name` 的后代选择器。连线仅接受应用提供的端点对，或 `edge_labels` 指向的明确“源 ID → 目标 ID”标签。不能靠图片距离推断关系或版本。没有证据的字段保留为空。
+`canvas_index(view,nodes,groups=...,markers=...,links=...)` 依据已确认的选择器整理节点、屏幕边界和所属组。`markers` 将主图、历史、输入、素材、提示词、名称分别映射为 `main/history/input/asset/prompt/name` 的后代选择器。连线仅接受来自可靠图源的端点对。可选 `edge_labels` 只交叉核对明确的“源 ID → 目标 ID”标签。未在 `links` 中确认的端点或 `switch` 标签均被拒绝。不能靠图片距离推断关系或版本。没有证据的字段保留为空。
 
 `Transform.measure(anchors)` 从至少两对已核实的画布点和屏幕点推算等比缩放、原点。可加入更多点交叉核对。`screen(xy)` 和 `canvas(xy)` 互转。发生缩放、平移或重排后重新测量。以 `transform=t` 建索引，按 `layout_moves(view,index,{node_id:(x,y)},t)` 生成平移建议。界面同时暴露节点边界和可后台拖动的叶子画布时，才允许 `move_motif` 通过单样本预检和完整复验执行单步平移。每次重取布局并重新确认。没有语义边界时只使用受限的画布接口。
 

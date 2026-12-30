@@ -35,6 +35,8 @@ def _check_batch(task, result):
     limited = result["pause_reason"] == "limit"
     if not limited:
         task.paused = True
+        if result["delivery"] == "unknown":
+            task._unconfirmed_dispatch = True
     raise TaskError("batch_limit" if limited else "batch_paused",
                     "batch reached its write limit" if limited else "batch did not complete",
                     batch=result, delivery=result["delivery"], recheck_before_retry=result["recheck_before_retry"])

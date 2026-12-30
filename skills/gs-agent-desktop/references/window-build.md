@@ -217,11 +217,11 @@ with NativeControls.from_window_build(dll_path, sha256=pinned_sha256) as desktop
             raise RuntimeError(result)
 ```
 
-多窗口时仍逐个调用。确需执行且已有授权时再传 `apply=True`。预检与实际执行各取一次新快照。点击返回 `verify_effect` 时独立核对实际效果。需要会话、追踪或硬超时隔离时使用官方 CLI。
+多窗口时仍逐个调用。确需执行且已有授权时再传 `apply=True`。预检与实际执行各取一次新快照。点击返回 `verify_effect` 时独立核对实际效果。[只读接口与 ABI](read-only.md)列出当前可用范围。技能不提供外部会话、追踪或硬超时隔离，也不会启动其他程序补做。
 
 ## 本版实测
 
-Windows x64，同机原版 agent-desktop 1.4.1、[上版 GS 852f663](https://github.com/goushi-1/praxis-gs/blob/852f663b3a164454a730bb8bacb24e19f3ce0aab/skills/gs-agent-desktop/references/window-build.md) 和本版。两版 GS 使用同一随包 DLL，变化集中在 Python 任务层。各组在同一应用窗口分块交替，另开隔离实例反转顺序。中位数 / P95，单位毫秒，P95 按最近秩计算。破折号表示没有做同轮对照。
+以下为此前任务层版本的历史测量，未涵盖新增只读接口。Windows x64，同机原版 agent-desktop 1.4.1、[上版 GS 852f663](https://github.com/goushi-1/praxis-gs/blob/852f663b3a164454a730bb8bacb24e19f3ce0aab/skills/gs-agent-desktop/references/window-build.md) 和本版。两版 GS 使用同一随包 DLL，变化集中在 Python 任务层。各组在同一应用窗口分块交替，另开隔离实例反转顺序。中位数 / P95，单位毫秒，P95 按最近秩计算。破折号表示没有做同轮对照。
 
 | 项目 | 各组次数 | 原版 CLI | 上版 GS | 本版 GS | 原版耗时 / 本版耗时 |
 | --- | ---: | ---: | ---: | ---: | ---: |

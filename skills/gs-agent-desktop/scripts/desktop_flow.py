@@ -221,7 +221,7 @@ def batch(window, steps, checkpoint, *, apply=False, on_failure="pause", limit=N
                 elif not isinstance(exc, TaskError):
                     window.task.paused = True
                 if (on_failure=="pause" or window.task.paused or records.get(token) or
-                        issue["code"] in {"permission","input_conflict","window_changed","unknown","verification_failed"}):
+                        issue["code"] in {"permission","policy_denied","input_conflict","window_changed","unknown","verification_failed"}):
                     break
         invalid, final_error = ([], None) if initial_failed else _accept_batch(window, steps, completed)
         failed_final = bool(invalid or final_error)
@@ -233,6 +233,8 @@ def batch(window, steps, checkpoint, *, apply=False, on_failure="pause", limit=N
         delivery = ("unknown" if unresolved or "unknown" in deliveries else
                     "acknowledged" if "acknowledged" in deliveries or (failed_final and writes) else
                     "confirmed" if writes else "not_sent")
+        if window.task.paused and delivery == "unknown":
+            window.task._unconfirmed_dispatch = True
         checkpoints = {key: records[token] for key, token in tokens.items() if token in records}
         result = _BatchResult(status="complete" if complete else "paused",
                               items=report, failures=errors, invalid=invalid, writes=writes,
@@ -366,12 +368,13 @@ def canvas_index(view, nodes, *, transform=None, groups=None, markers=None, link
     edges = []
     observed = list(links)
     if edge_labels is not None:
-        # Accept only explicit directed labels, never proximity or drawing order.
+        # Labels can corroborate a binding supplied by the application, never create one.
         for p in view._find(edge_labels):
+            check(view._project(p)["role"] != "switch", "switch labels are unverified hints", "unsupported")
             label = view._values(p)["name"]
             ends = [v.strip() for v in label.split("→")]
             check(len(ends)==2 and all(ends), "need an explicit source → destination", "unsupported")
-            observed.append(ends)
+            check(tuple(ends) in map(tuple, observed), "edge label lacks document evidence", "unavailable")
     for left,right in observed:
         check(left in entries and right in entries, "unresolved edge", "missing")
         edges.append([left,right])
@@ -433,13 +436,13 @@ def move_motif(window, canvas, sample, move, *, target=None, background_safe=Fal
             result = api.raster_gesture(*args,target,**opts,background_safe=True,apply=True)
     except Exception as exc:
         if sent:
-            window.task.paused = True
+            window.task.paused = window.task._unconfirmed_dispatch = True
             raise TaskError("unknown", "inspect the object", delivery="unknown",
                             recheck_before_retry=True) from exc
         raise
     if "error" in result:
         if result.get("recheck_before_retry"):
-            window.task.paused = True
+            window.task.paused = window.task._unconfirmed_dispatch = True
             raise TaskError("unknown","inspect the object",delivery="unknown")
         raise TaskError("not_sent","new observation needed")
     try:

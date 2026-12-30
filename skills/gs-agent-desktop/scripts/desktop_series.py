@@ -77,6 +77,8 @@ def _write(win, mode, data, tokens, records, mark):
         if writes or code in {"window_changed","input_conflict","permission"}:
             task.paused = True
         state = "unknown" if pending is not None else "verification_failed" if writes else code
+        if pending is not None:
+            task.paused = task._unconfirmed_dispatch = True
         task.failures[state] += 1
         raise TaskError(state, "inspect the journal and application before continuing", cause=code,
                         verified=len(completed), attempted=writes, recheck_before_retry=bool(writes),
@@ -84,6 +86,7 @@ def _write(win, mode, data, tokens, records, mark):
     finally:
         task.counts["background"] += writes
         # Full snapshots seen by native code supersede the Python anchor.
+        task._observations.pop(win.hwnd, None)
         win.latest = None
         win._subroots.clear()
 
@@ -344,6 +347,7 @@ def _direct_edit(win, where, old, new, guard, timeout_ms, saving, delivery):
             return 0
 
     payload = dict(rows=[dict(row, old=old, new=new, proof=before["proof"])])
+    task._observations.pop(win.hwnd, None)
     win.latest = None
     win._subroots.clear()
     with task.timed("action"):

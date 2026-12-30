@@ -7,7 +7,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 
-SCRIPT = Path(__file__).parent / "skills/gs-agent-desktop/scripts/check_desktop.py"
+SCRIPT = Path(__file__).parent / "tests/desktop/upstream_probe.py"
 SPEC = importlib.util.spec_from_file_location("check_desktop", SCRIPT)
 check = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(check)

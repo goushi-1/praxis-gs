@@ -146,7 +146,11 @@ class InactiveWindows {
     return DefWindowProc(h, msg, w, l);
   }
 
+  [DllImport(U)] static extern bool SetProcessDpiAwarenessContext(IntPtr context);
   [STAThread] public static int Main(string[] args) {
+    // Fixed-pixel motif test. Keep the default process unaware for the refusal test.
+    if (args.Length == 2 && args[1] == "--physical-pixels" &&
+        !SetProcessDpiAwarenessContext(new IntPtr(-4))) return 9;
     parent = Process.GetProcessById(Int32.Parse(args[0]));
     IntPtr module = GetModuleHandle(null);
     var c = new ClassInfo { fn = handler, module = module, name = "GsControls", brush = new IntPtr(6) };
