@@ -172,6 +172,10 @@ class SavedEdit:
         self.started = self.first = self.start_wait = None
         self.done = False
         self.polls = 0
+        self.next_poll = 0.
+        self._file_hint = None
+        self._audit = 0.
+        self._delay = .012
 
     def arm(self, view):
         self.before, self.expected = self.save.prepare(view, self.old, self.new)
@@ -194,26 +198,54 @@ class SavedEdit:
         check(ms > 0, "save confirmation deadline", "timeout")
         return ms
 
+    def _observe(self):
+        # File metadata is a hint to skip a negative read only. It is never
+        # proof of a match. Audit periodically even if a writer preserves it.
+        task = self.win.task
+        ms = self._remaining()
+        now = time.monotonic()
+        identity = None
+        if self.first is None and isinstance(self.save, SavedFile):
+            try:
+                identity = _identity(Path(self.save.path).lstat())
+            except (FileNotFoundError, PermissionError):
+                pass
+            if (identity is not None and identity == self._file_hint and now < self._audit
+                    and ms > 180):
+                task.counts["save_reads_skipped"] += 1
+                return self.before
+        current = self.save.sample(self.win, ms)
+        task.counts["save_reads"] += 1
+        self._file_hint = identity if current == self.before else None
+        self._audit = now + .2
+        return current
+
     def poll(self):
         check(self.start_wait is not None and not self.done, "no pending save")
         task = self.win.task
         try:
             self.polls += 1
             task.counts["save_polls"] += 1
-            current = self.save.sample(self.win, self._remaining())
+            began = time.monotonic()
+            current = self._observe()
             self._remaining()
+            now = time.monotonic()
             if current != self.expected:
                 check(self.first is None and current in (None, self.before),
                       "saved document diverged or rolled back", "verification_failed")
+                self.next_poll = min(self.end, now+self._delay)
+                self._delay = min(.040 if isinstance(self.save, SavedFile) else .160, self._delay*1.65)
                 return None
             if self.first is None:
-                self.first = time.monotonic()
-                return None
-            if time.monotonic()-self.first < _SETTLE:
+                self.first = now
+            if began-self.first < _SETTLE:
+                # Keep sampling after the first match to catch short rollbacks.
+                self.next_poll = min(self.end, self.first+_SETTLE, now+.04)
                 return None
             field = _fields(self.win, [self.probe])[0]
             check(field["value"] == self.new and field["proof"] == self.proof,
                   "editor reverted or replaced", "window_changed")
+            task.counts["save_reads"] += 1
             check(self.save.sample(self.win, self._remaining()) == self.expected,
                   "save did not persist through editor recheck", "verification_failed")
             self._remaining()
@@ -239,7 +271,7 @@ class SavedEdit:
                 result = self.poll()
                 if result:
                     return result
-                time.sleep(min(.04, max(0, self.end-time.monotonic())))
+                time.sleep(max(0, self.next_poll-time.monotonic()))
         except BaseException:
             self.win.task.paused = True
             raise

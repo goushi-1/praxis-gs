@@ -220,12 +220,79 @@ def read_plain(win, where):
     return _fields(win,[_field_probe(where)])[0]["value"]
 
 
-def _confirm(win, row, before, wanted, guard, timeout_ms, receipt):
+def _direct_edit(win, where, old, new, guard, timeout_ms, saving, delivery):
+    """A unique virtual editor only. Returning None is possible only before any dispatch."""
+    if saving is not None and saving.save.kind != "local_file":
+        return None
+    check(_timeout(timeout_ms) > 130, "timeout too short to verify a plain edit", "timeout")
+    check(type(old) is str and "\ufffc" not in new, "expected plain values","unsupported")
+    row = _field_probe(where)
+    task = win.task
+    start = time.monotonic()
+    with task.timed("edit_preflight"):
+        before = _fields(win, [row])[0]
+        check(before["value"] == old, "text changed before dispatch", "window_changed")
+        if before.get("direct") is not True:
+            return None
+        if old == new:
+            return dict(status="already", delivery="not_sent")
+        if saving is not None:
+            saving.arm(None)
+            saving.proof = before["proof"]
+        guard()
+    fault = None
+    phases = []
+
+    def gate(index, phase):
+        # No adapter re-entry inside the native lease. Veto on any guard error.
+        nonlocal fault
+        try:
+            check(fault is None and index == 0 and phase == len(phases) and phase in (0, 1),
+                  "invalid native edit phase")
+            guard()
+            check((time.monotonic()-start)*1000 < timeout_ms, "field preflight deadline", "timeout")
+            phases.append(phase)
+            if phase == 1:
+                task.spans.setdefault("to_edit_gate", []).append(round((time.monotonic()-start)*1000,3))
+                task.counts["background"] += 1
+                delivery["sent"] = True
+            return 1
+        except BaseException as exc:
+            fault = exc
+            return 0
+
+    payload = dict(rows=[dict(row, old=old, new=new, proof=before["proof"])])
+    win.latest = None
+    win._subroots.clear()
+    with task.timed("action"):
+        try:
+            result = win.backend.series(win.scope, 5, payload, gate)
+        except Exception as exc:
+            if fault is not None:
+                raise fault from exc
+            if not delivery.get("sent") and isinstance(exc,(ValueError,OSError)):
+                raise TaskError("window_changed", "native preflight refused the editor") from exc
+            raise
+        check(fault is None and phases == [0,1] and result.get("writes") == 1
+              and type(result.get("element_matches")) is bool, "invalid native edit receipt", "unknown")
+        delivery["ack"] = True
+    guard()
+    with task.timed("verify"):
+        _confirm(win,row,before,new,guard,timeout_ms,{}, native_match=result["element_matches"])
+        guard()
+    task.counts["direct_edits"] += 1
+    return dict(status="verified", delivery="confirmed", mode="background")
+
+
+def _confirm(win, row, before, wanted, guard, timeout_ms, receipt, *, native_match=False):
     # An explicit canonical element-value readback can serve as sample one.
     # An acknowledgement alone cannot. Always take another live, scoped sample.
     end = time.monotonic() + _timeout(timeout_ms)/1000
     first = None
-    if ((receipt.get("disposition") or {}).get("delivery") == "delivered_verified"
+    if native_match:
+        first = time.monotonic()
+        win.task.counts["direct_readbacks"] += 1
+    elif ((receipt.get("disposition") or {}).get("delivery") == "delivered_verified"
             and (receipt.get("details") or {}).get("verification_scope") == "element_value"):
         check((receipt.get("post_state") or {}).get("value") == wanted, "unexpected verified value",
               "verification_failed")

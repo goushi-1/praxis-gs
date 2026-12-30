@@ -65,10 +65,23 @@ class Queue:
         completed = []
         try:
             while any(self.lanes.values()):
-                progressed = False
-                for lane in self.lanes.values():
-                    if not lane:
-                        continue
+                now = time.monotonic()
+                active = [lane for lane in self.lanes.values() if lane]
+                ready = [lane for lane in active if lane[0].get("next",0) <= now]
+                if not ready:
+                    task.counts["queue_sleeps"] += 1
+                    time.sleep(max(0, min(lane[0]["next"] for lane in active)-time.monotonic()))
+                    continue
+                # Service due confirmations before starting another non-preemptible call.
+                # Keep FIFO within each HWND and stable round-robin order for equal deadlines.
+                def deadline(lane):
+                    job = lane[0]
+                    edit = job.get("edit")
+                    if edit is not None and edit.start_wait is not None:
+                        return edit.end
+                    return job.get("end",float("inf"))
+
+                for lane in sorted(ready,key=deadline):
                     job = lane[0]
                     w, key = job["window"], job["name"]
                     task.ready()
@@ -76,15 +89,12 @@ class Queue:
                     # A queued job is never allowed to switch to a replacement process.
                     if "edit" in job:
                         edit = job["edit"]
-                        if time.monotonic() < job["next"]:
-                            continue
                         if edit.started is None:
                             edit.dispatch()
                         result = edit.poll()
                         if result is None:
-                            job["next"] = min(edit.end, time.monotonic()+.04)
+                            job["next"] = edit.next_poll
                             task.counts["yielded_waits"] += 1
-                            progressed = True
                             continue
                         results[key] = result
                     elif "operation" in job:
@@ -94,8 +104,6 @@ class Queue:
                     else:
                         w.verify()
                         now = time.monotonic()
-                        if job["next"] > now:
-                            continue
                         if "end" not in job:
                             job["end"] = now + job["timeout"]
                         ms = int((job["end"] - now)*1000)
@@ -120,15 +128,15 @@ class Queue:
                             job["next"] = min(job["end"], now+job["delay"])
                             job["delay"] = min(.25, job["delay"]*1.7)
                             task.counts["yielded_waits"] += 1
-                            progressed = True
                             continue
                         results[key] = dict(status="observed",polls=job["polls"])
                     lane.popleft()
                     completed.append(key)
-                    progressed = True
-                if not progressed:
-                    due = min(q[0]["next"] for q in self.lanes.values() if q)
-                    time.sleep(max(0, due-time.monotonic()))
+                    # A long operation can exhaust a pending save's deadline.
+                    # Check that lane before any more unrelated work is dispatched.
+                    if any(q and "edit" in q[0] and q[0]["edit"].start_wait is not None
+                           and q[0]["next"] <= time.monotonic() for q in active):
+                        break
             return results
         except BaseException as err:
             # An unrelated lane may have failed after dispatch but before confirmation.

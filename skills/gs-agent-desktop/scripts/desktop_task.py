@@ -375,6 +375,7 @@ def _make_action(verb, value):
 
 class Windows:
     local_fields = True
+    direct_fields = True
 
     def __enter__(self):
         self.native = nc.NativeControls().__enter__()
@@ -821,6 +822,7 @@ class Window:
                 _saving=None):
         """A fresh unique match per write. Returns a receipt or raises TaskError."""
         sent = ack = False
+        delivery = {}
         t = self.task
         try:
             check(mode in {"read","background","foreground"}, "choose one operating mode")
@@ -839,6 +841,18 @@ class Window:
                 check(eligible, "local verification requires an exact background plain edit", "unsupported")
             a = _make_action(verb, value)
             with self._guard(headed) if mode!="read" else _readonly_guard(self) as guard:
+                if (eligible and getattr(self.backend,"direct_fields",False) and before_send is None
+                        and (local is True or (local is None and type(where) is dict
+                        and where.get("id") and where.get("role")=="textfield"
+                        and set(where) - {"within"} == {"id","role","name"}
+                        and (not "within" in where or type(where["within"]) is dict
+                             and set(where["within"])=={"name"})))):
+                    from desktop_series import _direct_edit
+                    direct = _direct_edit(self,where,expected,value,guard,timeout_ms,_saving,delivery)
+                    if direct is not None:
+                        if direct["status"]=="verified":
+                            t.counts["background_verified"] += 1
+                        return direct
                 view = self.inspect(timeout_ms=timeout_ms)
                 with t.timed("locate"):
                     path = view._one(where,full=True)
@@ -946,6 +960,8 @@ class Window:
             t.counts[mode+"_verified"] += 1
             return dict(status="verified", delivery="confirmed", mode=mode)
         except Exception as exc:
+            sent = sent or delivery.get("sent")
+            ack = ack or delivery.get("ack")
             if sent:
                 t.paused = True
                 code = ("input_conflict" if isinstance(exc,TaskError) and exc.code=="input_conflict"

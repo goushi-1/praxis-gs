@@ -81,7 +81,7 @@ diff --git a/crates/ffi/src/commands/gs_series.rs b/crates/ffi/src/commands/gs_s
 new file mode 100644
 --- /dev/null
 +++ b/crates/ffi/src/commands/gs_series.rs
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,254 @@
 +//! Narrow native series. Explicit HWND owner, no fallback, one synchronous checkpoint
 +//! gate on the adapter's owner thread. No user input synthesis.
 +use crate::AdAdapter;
@@ -272,7 +272,8 @@ new file mode 100644
 +
 +type Gate = extern "C" fn(u32,u32) -> u32;
 +
-+/// mode 0 reads native auto-checkboxes, 1 checks them, 2 edits plain leaves, 3 reads them, 4 locates auto-checkboxes.
++/// mode 0 reads native auto-checkboxes, 1 checks them, 2 edits plain leaves, 3 reads them, 4 locates auto-checkboxes,
++/// 5 changes a single proof-bound virtual editor (gate 0 and 1, caller verifies stability).
 +/// # Safety
 +/// A live thread-owned adapter, valid NUL-terminated UTF-8 strings, writable out.
 +/// For writes the synchronous callback must stay live for the call, must not
@@ -291,12 +292,16 @@ new file mode 100644
 +            set_last_error(&AdapterError::new(ErrorCode::InvalidArgs,"Invalid bounded series"));
 +            AdResult::ErrInvalidArgs
 +        };
-+        if pid == 0 || root == 0 || mode > 4 || (matches!(mode,1|2) && gate.is_none()) { return bad(); }
++        if pid == 0 || root == 0 || mode > 5 || (matches!(mode,1|2|5) && gate.is_none()) { return bad(); }
 +        let Ok(app) = required_adapter_string(app,"app") else { return bad(); };
 +        let Ok(raw) = required_adapter_string(input,"input") else { return bad(); };
 +        if raw.len() > 262144 { return bad(); }
 +        let Ok(request) = serde_json::from_str::<Value>(&raw) else { return bad(); };
 +        let Some(rows) = request["rows"].as_array().filter(|v| (1..=32).contains(&v.len())) else { return bad(); };
++        if mode == 5 && (rows.len() != 1 || !plain(&rows[0]["name"])
++            || !plain(&rows[0]["old"]) || !plain(&rows[0]["new"])
++            || (!rows[0]["within"].is_null() && !plain(&rows[0]["within"])))
++        { return bad(); }
 +        let adapter_ref = crate::adapter::acquire_adapter!(adapter);
 +        let context = match adapter_ref.command_context() {
 +            Ok(ctx) => ctx,
@@ -317,6 +322,10 @@ new file mode 100644
 +            let r = if mode == 1 {
 +                action::gs_series_guard(inner,pid,&target.app,|lease, clear| {
 +                    target.gs_panel(rows,Some(lease),clear,&event)
++                })
++            } else if mode == 5 {
++                action::gs_series_guard(inner,pid,&target.app,|lease, clear| {
++                    target.gs_edit(&rows[0],lease,clear,&event)
 +                })
 +            } else {
 +                text_series(&target,&request,rows,inner,&context,&event)
@@ -343,7 +352,7 @@ diff --git a/crates/windows/src/actions/gs_control/series.rs b/crates/windows/sr
 new file mode 100644
 --- /dev/null
 +++ b/crates/windows/src/actions/gs_control/series.rs
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,279 @@
 +//! Bound auto-checkbox panels. All live reads check HWND, thread, process instance,
 +//! class, sibling IDs, parent chain, caption, active window and matching UIA state.
 +use super::*;
@@ -428,6 +437,13 @@ new file mode 100644
 +    // one nonempty name in the entire tree, then verify that it is an Edit.
 +    // Never return actionable references or include field contents in errors.
 +    pub fn gs_fields(&self, rows: &[Value], deadline: Deadline) -> Result<Value, AdapterError> {
++        self.inspect_fields(rows, deadline).map(|(values, _)| values)
++    }
++
++    // The native UIA element never crosses an FFI boundary or survives this call.
++    // Use the same selector and checks as read-only observation, including all hits.
++    fn inspect_fields(&self, rows: &[Value], deadline: Deadline)
++        -> Result<(Value, Vec<UIAElement>), AdapterError> {
 +        use uiautomation::patterns::UIValuePattern;
 +        use uiautomation::types::{TreeScope, UIProperty};
 +        use uiautomation::variants::Variant;
@@ -448,6 +464,7 @@ new file mode 100644
 +        }
 +        let all = client.create_true_condition().map_err(|_| refused())?;
 +        let mut out = Vec::new();
++        let mut live = Vec::new();
 +        let mut seen = HashSet::new();
 +        let mut filter = None;
 +        for item in rows {
@@ -493,7 +510,12 @@ new file mode 100644
 +            let mut within = item["within"].is_null();
 +            let mut connected = false;
 +            let mut proof = DefaultHasher::new();
-+            owner.3.hash(&mut proof);
++            // Exclude foreground from the identity: each call guards it independently.
++            (self.root, self.pid, owner.0, &owner.1, &owner.3, id, name).hash(&mut proof);
++            let direct = field.get_native_window_handle().is_ok_and(|h| Into::<isize>::into(h) == 0)
++                && field.get_framework_id().is_ok_and(|s| s == "Chrome")
++                && field.is_keyboard_focusable().ok() == Some(true);
++            direct.hash(&mut proof);
 +            let original = field.get_runtime_id().map_err(|_| refused())?;
 +            if original.is_empty() || original == anchor { return Err(refused()); }
 +            original.hash(&mut proof);
@@ -524,13 +546,55 @@ new file mode 100644
 +                || field.get_automation_id().ok().as_deref() != Some(id)
 +                || field.is_password().ok() != Some(false)
 +            { return Err(refused()); }
-+            out.push(json!({"id":item["id"],"value":value,"proof":format!("{:016x}", proof.finish())}));
++            out.push(json!({"id":item["id"],"value":value,"direct":direct,
++                            "proof":format!("{:016x}", proof.finish())}));
++            live.push(UIAElement::from(field.clone()));
 +        }
 +        deadline.ensure_remaining()?;
 +        if self.gs_owner()? != owner {
 +            return Err(refused());
 +        }
-+        Ok(json!({"fields":out}))
++        Ok((json!({"fields":out}), live))
++    }
++
++    // Exactly one ValuePattern call, never legacy, range, keys, focus or mouse.
++    // Phase 1 is the final veto before the one possible delivery. An error from
++    // that point on is treated as uncertain, never a request for a fallback.
++    pub fn gs_edit(&self, row: &Value, lease: &InteractionLease,
++                   clear: &dyn Fn() -> bool, event: &dyn Fn(usize, u32) -> bool)
++        -> Result<Value, AdapterError> {
++        use crate::actions::value_write::{gated_pattern_value_equals, invoke_value_set, value_writable};
++
++        let deadline = lease.deadline();
++        let owner = self.gs_owner()?;
++        let want = row["new"].as_str().ok_or_else(refused)?;
++        if !clear() || !event(0, 0) || !row["old"].is_string() || row["old"] == row["new"]
++            || want.len() > 65535 || want.contains(['\0', '\u{fffc}'])
++            || row["proof"].as_str().is_none_or(|s| s.len() != 16)
++        { return Err(refused()); }
++        let (found, live) = self.inspect_fields(std::slice::from_ref(row), deadline)?;
++        let before = &found["fields"][0];
++        let editor = live.first().ok_or_else(refused)?;
++        if before["direct"] != true || before["proof"] != row["proof"] || before["value"] != row["old"]
++            || !value_writable(editor) || self.gs_owner()? != owner || !clear()
++        { return Err(refused()); }
++        deadline.ensure_remaining()?;
++        if !event(0, 1) || !clear() || self.gs_owner()? != owner
++            || editor.0.is_password().ok() != Some(false)
++            || editor.0.is_enabled().ok() != Some(true) || editor.0.is_offscreen().ok() != Some(false)
++            || editor.0.get_process_id().ok() != Some(self.pid)
++            || gated_pattern_value_equals(editor, row["old"].as_str().ok_or_else(refused)?)? != Some(true)
++            || !clear()
++        { return Err(refused()); }
++        deadline.ensure_remaining()?;
++        if !invoke_value_set(editor, want).map_err(after_delivery)? {
++            return Err(after_delivery(refused()));
++        }
++        let exact = gated_pattern_value_equals(editor, want).map_err(after_delivery)? == Some(true);
++        if !clear() || self.gs_owner().ok() != Some(owner) {
++            return Err(after_delivery(refused()));
++        }
++        Ok(json!({"writes":1,"element_matches":exact}))
 +    }
 +
 +    // Locate an exact Win32 checkbox without building a reference snapshot.
