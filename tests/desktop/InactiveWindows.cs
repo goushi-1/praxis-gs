@@ -70,7 +70,7 @@ class InactiveWindows {
       FillRect(w, ref r, new IntPtr(6));
       for (int y = 0; y < 64; ++y)
         for (int x = 0; x < 64; ++x)
-          SetPixelV(w, left+x, 18+y, chosen[h] && x < 5 ? 0x4040d0u : (uint)(x*3 + y*1024));
+          SetPixelV(w, left+x, 18+y, chosen[h] && (x < 5 || (x == 21 && y >= 25 && y <= 38)) ? 0x4040d0u : (uint)(x*3 + y*1024));
       return msg == 20 ? new IntPtr(1) : IntPtr.Zero;
     }
     if (msg == 0x201 || msg == 0x202) {

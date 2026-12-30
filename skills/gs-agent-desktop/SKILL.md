@@ -1,6 +1,6 @@
 ---
 name: gs-agent-desktop
-description: "Windows 后台窗口操作和 agent-desktop 维护。使用随包的优化原生库按窗口 ID 操作按钮、三态框、同名同编号控件和部分自绘滚动区域，检查目标状态与焦点。可选核对官方程序版本、权限和调用耗时。"
+description: "Windows 桌面自动化和 agent-desktop 维护。后台优先，按窗口和控件层级定位，操作按钮、三态框、文本、选项及部分自绘画布。支持 Electron 节点检查、任务内复用、断点批量改名和明确授权的前台交互。可核对官方程序版本、权限和耗时。"
 ---
 
 # gs-agent desktop
@@ -19,6 +19,14 @@ python -I -B scripts/native_controls.py --app Demo.exe --window-id w-123 --pid 4
 - `click` 点击按钮，`check` 勾选，`uncheck` 取消。仅在用户明确要求恢复或设置混合状态时，使用随包入口的 `mixed`。它适用于可验证的 Win32 自动或手动三态框。例如 `--action mixed "只读(R)"`。默认只预检，确有操作授权时在动作命令上加 `--apply`。点击返回 `verify_effect` 时另查实际结果。发生超时、窗口重建或不确定送达时先核实结果，禁止改用其他方式重放。
 - 只在排查安装问题时运行 `python -I -B scripts/native_controls.py --self-test`。会检查随包文件、ABI 和适配器，不发送输入。安装和导入都不会加载 DLL。该构建未签名，应从可信的 Praxis GS 仓库安装。缺失、摘要不匹配、加载被阻止时停止并报告，检查完整安装和系统策略。不要放宽系统保护。
 - 以下版本维护、批处理及其他高级命令需要独立的官方程序。常规单步操作不需要这些步骤。
+
+## 多步任务与节点编辑
+
+连续读取、定位和编辑优先在同一进程内使用 [DesktopTask](scripts/desktop_task.py)。先读[任务用法](references/task-flow.md)。一次任务建立一个适配器。利用同一观察做多个查询，按父子关系、标识、区域和状态定位。遇到歧义返回候选差异。通过 [desktop_flow.py](scripts/desktop_flow.py) 编排独立文本叶子编辑、依赖步骤、断点续做和统一验收。节点画布需要可验证的语义和坐标依据。
+
+- 默认只读。用户授权写入后优先用后台。核对旧值、窗口归属、唯一目标和实际回读。无法确认富文本内嵌对象、素材或计费操作时保持只读。
+- 仅在已确定不支持后台、没有待核实动作且用户明确授权时，才登记本次任务中指定窗口、应用进程或任务范围的前台操作。切换前台另需激活授权。焦点、输入或身份冲突立即暂停。不要在失败后自动切换模式或补发。
+- 以下后台入口不使用前台授权。不要用其绕过任务暂停或交互锁。
 
 ## 版本与状态
 
@@ -119,6 +127,33 @@ plan = desktop.raster_select(*args, match["target"], expected_pid=pid,
 ```
 
 核对定位结果 `match["point"]`、应用上下文和操作授权后，才可将上面的 `apply` 改为 `True`。只向该子窗口发送一次局部释放消息，不发按下事件，不动系统指针。操作入口不接受点击坐标。返回 `patch_verified` 表示同一位置已稳定显示目标样本，仍须独立检查实际选项、其他区域和焦点。图案重复、缩放、样本过期或当前外观不符时停止。出现 `unknown` 时先核实效果，不补发。此能力不适用于拖动、需要完整按下过程或只接收物理输入的应用。[原生限制与实测](references/window-build.md)。
+
+### 用一个图案定位、点击或拖拽
+
+当画布没有可操作的子项目，只需定位一个清晰图案，或目标应用要求完整按下和松开时使用。先核实程序、进程、窗口和画布。每个图案只取一次样本，不需要动作后的参考图。用同一个 `NativeControls` 实例和线程，按客户区像素给出样本左上角及宽高，中心对准可操作区域。宽高均为 32 到 192 像素，避开文字提示、动画、重复纹理和过多空白。
+
+```python
+sample = desktop.raster_sample(ref_window, app, ref_canvas, (x, y, width, height),
+                               expected_pid=ref_pid)
+args = (window, app, canvas, sample)
+# 点击使用 None。仅在已授权的窗口内平移时改为 (dx, dy)，单位为当前客户区像素。
+options = dict(expected_pid=pid, drag_by=None)
+hit = desktop.raster_find(*args, **options)
+print(hit["region"], hit["point"], hit["end"])
+```
+
+先核对当前窗口和实际命中位置。缩放匹配有误差，窄小、危险或难以区分的目标只做观察。仅当已确认该窗口在后台处理完整按键序列、不会激活窗口或触发系统拖放，且整个路径都适合这次操作时，才声明 `background_safe=True`。不能确定时停在上一步。
+
+```python
+plan = desktop.raster_gesture(*args, hit["target"], **options,
+                              background_safe=True, apply=False)
+```
+
+仅在预检通过、操作获授权且位置仍正确时将 `apply` 改为 `True` 执行一次。拖拽只支持同一客户区内的直线平移，最大轴向位移 8 到 512 像素，终点处完整样本必须在窗口内。目标标记绑定当前画面和位移，缩放或重排后要重新定位。不会自动尝试另一种操作。
+
+- `local_change` 表示点击处出现稳定的局部像素变化。仍须读回实际选项、颜色等结果。
+- `translation_verified` 表示起点和终点均改变，终点的中心图案匹配原图。仍须检查对象位置和应用状态。
+- 拒绝匹配时停止。`unknown` 或 `recheck_before_retry` 意味着动作可能已经生效，先查应用，不补发。此路径不适合要求前台、真实鼠标、系统拖放、跨窗口拖拽或持续动画的应用。[范围与验证](references/window-build.md)。
 
 ### 按名称执行一组操作
 

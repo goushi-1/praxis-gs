@@ -2,7 +2,8 @@ Praxis GS distribution of a modified agent-desktop 1.4.1 Windows x64 library
 Upstream https://github.com/vercel-labs/agent-desktop/tree/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29
 
 Praxis GS modified crates/ffi/src/commands/snapshot.rs to expose a scoped
-window snapshot and crates/windows/src/tree/walk/cache.rs to select batched
+window snapshot and a depth-limited inspection with bounds and an optional
+subtree. It modified crates/windows/src/tree/walk/cache.rs to select batched
 property reads for native Win32 containers. See ../../scripts/window_snapshot.patch.
 Praxis GS also modified core request construction and ref dispatch, the FFI
 execute-by-ref command, and Windows action dispatch. The new gs_control.rs
@@ -21,6 +22,10 @@ after a single scroll request. No pixel buffers leave the native library.
 gs_control/selection.rs matches a unique motif against two observed states
 for a narrowly scoped background selection. It verifies the local appearance
 after one client-area release notification, without moving the system pointer.
+gs_control/pattern.rs adds bounded single-sample matching at multiple
+scales. gs_control/gesture.rs adds guarded press, optional local motion
+and release for known passive handlers, with fresh window validation
+and visual checks at the click or both ends of the translation.
 The exact file list and changes are in ../../scripts/inactive_controls.patch.
 This is an independent, unsigned build. It is not an upstream release.
 

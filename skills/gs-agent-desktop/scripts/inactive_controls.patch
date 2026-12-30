@@ -239,7 +239,7 @@ index a27b297..167a017 100644
          && !crate::ref_action::ref_action_poll::is_permanent_error(&error.code)
  }
 diff --git a/crates/ffi/src/commands/execute_by_ref_timeout.rs b/crates/ffi/src/commands/execute_by_ref_timeout.rs
-index 3ec73ae..a2c61be 100644
+index 3ec73ae..2103386 100644
 --- a/crates/ffi/src/commands/execute_by_ref_timeout.rs
 +++ b/crates/ffi/src/commands/execute_by_ref_timeout.rs
 @@ -12,6 +12,67 @@ use agent_desktop_core::{AdapterError, ErrorCode};
@@ -252,7 +252,7 @@ index 3ec73ae..a2c61be 100644
 +///
 +/// # Safety
 +/// Same adapter, thread, output and input string contract as ad_execute_by_ref.
-+/// JSON is required for writes and the two explicit, read-only visual queries.
++/// JSON is required for writes and explicit read-only visual queries.
 +#[cfg(target_os = "windows")]
 +#[unsafe(no_mangle)]
 +pub unsafe extern "C" fn ad_gs_surface_v1(
@@ -271,7 +271,7 @@ index 3ec73ae..a2c61be 100644
 +            None
 +        } else {
 +            match required_adapter_string(expected, "expected").ok()
-+                .filter(|s| (op != 0 || matches!(line, 2 | 3)) && s.len() <= 65536)
++                .filter(|s| (op != 0 || matches!(line, 2..=5)) && s.len() <= 65536)
 +                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
 +                .filter(|v| v.is_object()) {
 +                Some(v) => Some(v),
@@ -782,13 +782,593 @@ index 0000000..0a822e8
 +        _ => Err(refused()),
 +    }
 +}
+diff --git a/crates/windows/src/actions/gs_control/gesture.rs b/crates/windows/src/actions/gs_control/gesture.rs
+new file mode 100644
+index 0000000..08b7a1d
+--- /dev/null
++++ b/crates/windows/src/actions/gs_control/gesture.rs
+@@ -0,0 +1,243 @@
++//! One complete local click or bounded translation of a matched motif.
++//! A gesture is never retried. The target must be known to handle these
++//! client messages without activation or system-wide drag and drop.
++use super::*;
++use windows_sys::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE};
++use windows_sys::Win32::Foundation::POINT;
++use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
++
++struct Plan {
++    ticket: Value,
++    rect: [usize; 4],
++    start: [i32; 2],
++    end: [i32; 2],
++}
++
++fn destination(size: [i32; 2], rect: [usize; 4], delta: [i32; 2])
++    -> Result<[i32; 2], AdapterError> {
++    let distance = delta[0].unsigned_abs().max(delta[1].unsigned_abs());
++    if distance != 0 && !(8..=512).contains(&distance) { return Err(refused()); }
++    let mut end = [0; 2];
++    for axis in 0..2 {
++        let left = rect[axis] as i32 + delta[axis];
++        let width = rect[axis+2] as i32;
++        if left < 0 || left + width > size[axis] { return Err(refused()); }
++        end[axis] = left + width / 2;
++    }
++    Ok(end)
++}
++
++fn plan(live: &Live, query: &Value, deadline: Deadline) -> Result<Plan, AdapterError> {
++    if query.as_object().map(|q| q.len()) != Some(2) { return Err(refused()); }
++    let delta = serde_json::from_value(query["delta"].clone()).map_err(|_| refused())?;
++    let hit = pattern::locate(live, &query["sample"], deadline)?;
++    let start = hit.center().map(|x| x as i32);
++    let end = destination(live.frame.as_ref().ok_or_else(refused)?.size, hit.rect, delta)?;
++    let mut ticket = live.ticket.clone();
++    ticket["gesture"] = query.clone();
++    ticket["region"] = json!(hit.rect);
++    ticket["point"] = json!(start);
++    ticket["end"] = json!(end);
++    Ok(Plan { ticket, rect: hit.rect, start, end })
++}
++
++pub(in super::super) fn inspect(live: &Live, mode: u32, query: &Value, deadline: Deadline)
++    -> Result<Value, AdapterError> {
++    match mode {
++        4 => pattern::record(live, query, deadline),
++        5 => Ok(plan(live, query, deadline)?.ticket),
++        _ => Err(refused()),
++    }
++}
++
++fn pointer() -> Result<(i32, i32), AdapterError> {
++    let mut p = POINT::default();
++    if unsafe { GetCursorPos(&mut p) } == 0 { return Err(refused()); }
++    Ok((p.x, p.y))
++}
++
++fn packed([x, y]: [i32; 2]) -> isize {
++    (x | (y << 16)) as isize
++}
++
++// No caller-supplied message or absolute position. Both endpoints are in
++// the same verified client. Position and ownership checks span the gesture.
++fn deliver(req: &GsSurface, live: &Live, plan: &Plan, fg: HWND, deadline: Deadline)
++    -> Result<(), AdapterError> {
++    let h = req.child as usize as HWND;
++    let root = req.root as usize as HWND;
++    let thread = owner(h);
++    let base = &live.ticket;
++    let mouse = pointer()?;
++    let owned = || -> Result<GUITHREADINFO, AdapterError> {
++        live.child.ensure_owned(req.child as isize)?;
++        live.child.ensure_owned(req.root as isize)?;
++        if owner(h) != thread || owner(root) != thread || thread.1 != req.pid
++            || json!(thread.0) != base["thread"] || json!(class(h)) != base["class"]
++            || unsafe { GetAncestor(h, GA_ROOT) != root || !GetWindow(h, GW_CHILD).is_null()
++                || json!(GetParent(h) as usize) != base["parent"] || json!(GetDlgCtrlID(h)) != base["id"] }
++        { return Err(refused()); }
++        let info = thread_info(thread.0)?;
++        if !info.hwndCapture.is_null() && info.hwndCapture != h { return Err(refused()); }
++        Ok(info)
++    };
++    let stable = |before: bool| -> Result<(), AdapterError> {
++        let info = owned()?;
++        if (before && !info.hwndCapture.is_null()) || !visible(root) || !visible(h)
++            || info.flags & !GUI_CARETBLINKING != 0 || json!(info.hwndActive as usize) != base["active"]
++            || json!(info.hwndFocus as usize) != base["focus"] || json!(rect(h)?) != base["rect"]
++            || json!(size(h)?) != base["size"] || json!(document_key(h as isize, root)?) != base["title"]
++            || unsafe { GetForegroundWindow() } != fg || pointer()? != mouse || !selection::idle()
++            || deadline.remaining() < Duration::from_millis(150)
++        { return Err(refused()); }
++        Ok(())
++    };
++    stable(true)?;
++    let [x, y] = plan.start;
++    let [u, v] = plan.end;
++    let steps = ((x-u).abs().max((y-v).abs()) + 15) / 16;
++    let mut last = plan.start;
++    let down = send(&live.child, WM_LBUTTONDOWN, 1, packed(last), deadline);
++    if let Err(e) = down {
++        // The receiver may have captured before timing out. Only unwind
++        // a proven capture by this same window, never resend the press.
++        if owned().is_ok_and(|info| info.hwndCapture == h) && selection::left_released() {
++            let _ = send(&live.child, WM_LBUTTONUP, 0, packed(last), deadline);
++        }
++        return Err(after_delivery(e));
++    }
++    let motion = (|| -> Result<(), AdapterError> {
++        for i in 1..=steps {
++            stable(false)?;
++            let point = [x + (u-x)*i/steps, y + (v-y)*i/steps];
++            send(&live.child, WM_MOUSEMOVE, 1, packed(point), deadline)?;
++            last = point;
++        }
++        stable(false)
++    })();
++    // End an acknowledged press once at the last acknowledged point.
++    // Do not send to a replacement, another capture owner or over a real press.
++    let info = owned().map_err(after_delivery)?;
++    let idle = selection::idle();
++    if !idle && (info.hwndCapture != h || !selection::left_released()) {
++        return Err(after_delivery(refused()));
++    }
++    send(&live.child, WM_LBUTTONUP, 0, packed(last), deadline).map_err(after_delivery)?;
++    motion.map_err(after_delivery)?;
++    if !idle || pointer().map_err(after_delivery)? != mouse || unsafe { GetForegroundWindow() } != fg {
++        return Err(after_delivery(refused()));
++    }
++    Ok(())
++}
++
++fn effect(a: &Frame, b: &Frame, p: &Plan) -> bool {
++    if a.size != b.size || a.key == b.key { return false; }
++    let w = a.size[0] as usize;
++    let pixel = |f: &Frame, x: i32, y: i32| {
++        let i = (y as usize * w + x as usize) * 4;
++        [f.pixels[i], f.pixels[i+1], f.pixels[i+2]]
++    };
++    let [x, y] = p.start;
++    let [u, v] = p.end;
++    let drag = p.start != p.end;
++    let r = (p.rect[2].min(p.rect[3]) as i32 / 4).min(if drag { 32 } else { 12 });
++    let mut changed = 0;
++    let mut arrived = 0;
++    // Sparse one-level rounding differences can occur when scaled,
++    // translucent pixels are composited onto a new background.
++    let mut rounded = 0;
++    let max_rounded = (2*r)*(2*r) / 50;
++    for j in -r..r {
++        for i in -r..r {
++            let old = pixel(a, x+i, y+j);
++            if drag {
++                let dest = pixel(b, u+i, v+j);
++                if old != dest {
++                    rounded += 1;
++                    if rounded > max_rounded || (0..3).any(|k| old[k].abs_diff(dest[k]) > 1) {
++                        return false;
++                    }
++                }
++                let prior = pixel(a, u+i, v+j);
++                if (0..3).any(|k| old[k].abs_diff(prior[k]) >= 16) { arrived += 1; }
++            }
++            let new = pixel(b, x+i, y+j);
++            if (0..3).any(|k| old[k].abs_diff(new[k]) >= 16) { changed += 1; }
++        }
++    }
++    if drag { changed.min(arrived) >= r*r / 2 } else { changed >= 6 }
++}
++
++pub(in super::super) fn apply(req: &GsSurface, live: &Live, expected: &Value, fg: HWND, deadline: Deadline)
++    -> Result<Value, AdapterError> {
++    if req.line != 0 || !selection::idle() { return Err(refused()); }
++    let p = plan(live, &expected["gesture"], deadline)?;
++    let drag = p.start != p.end;
++    if &p.ticket != expected || req.op != (if drag { 17 } else { 16 }) { return Err(refused()); }
++    let fresh = req.live(deadline)?;
++    if fresh.ticket != live.ticket { return Err(refused()); }
++    deliver(req, &fresh, &p, fg, deadline)?;
++    let confirm = || -> Result<Value, AdapterError> {
++        let after = req.live(deadline)?;
++        let mut want = live.ticket.clone();
++        want["frame"] = after.ticket["frame"].clone();
++        if after.ticket != want || !effect(live.frame.as_ref().ok_or_else(refused)?,
++            after.frame.as_ref().ok_or_else(refused)?, &p) || req.live(deadline)?.ticket != want
++            || unsafe { GetForegroundWindow() } != fg
++        { return Err(refused()); }
++        let status = if drag { "translation_verified" } else { "local_change" };
++        Ok(json!({"hwnd": req.child, "op": req.op, "line": 0,
++            "point": p.start, "end": p.end, "status": status}))
++    };
++    confirm().map_err(after_delivery)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn require_the_entire_translated_rectangle_in_one_client() {
++        let dest = |d| destination([256, 128], [16, 24, 64, 64], d);
++        assert_eq!(dest([0, 0]).unwrap(), [48, 56]);
++        assert_eq!(dest([-16, 40]).unwrap(), [32, 96]);
++        for d in [[7, 7], [0, 41], [-17, 0], [177, 0], [i32::MIN, 513], [0, i32::MAX]] {
++            assert!(dest(d).is_err());
++        }
++    }
++
++    #[test]
++    fn require_visible_change_at_both_ends_and_matching_content() {
++        let screen = |a: u8, b: u8| {
++            let mut pixels = vec![0; 144 * 96 * 4];
++            for y in 36..60 {
++                for x in 24..48 {
++                    let i = (y*144 + x)*4;
++                    pixels[i] = a;
++                    pixels[i+72*4] = b;
++                }
++            }
++            Frame { pixels, rows: vec![], size: [144,96], key: format!("{a}-{b}") }
++        };
++        let mut plan = Plan { ticket: Value::Null, rect: [12,24,48,48], start: [36,48], end: [108,48] };
++        let a = screen(190,0);
++        let b = screen(0,190);
++        assert!(effect(&a,&b,&plan));
++        assert!(!effect(&a,&screen(190,190),&plan));
++        assert!(!effect(&screen(190,190),&b,&plan));
++        assert!(!effect(&a,&screen(0,188),&plan));
++        assert!(!effect(&a,&screen(0,189),&plan));
++        let mut scaled = screen(0,190);
++        let start = (36*144 + 96)*4;
++        for i in 0..11 { scaled.pixels[start+i*4] = 189; }
++        assert!(effect(&a,&scaled,&plan));
++        scaled.pixels[start] = 188;
++        assert!(!effect(&a,&scaled,&plan));
++        scaled.pixels[start] = 189;
++        scaled.pixels[start+11*4] = 191;
++        assert!(!effect(&a,&scaled,&plan));
++        plan.end = plan.start;
++        assert!(!effect(&a,&screen(190,190),&plan));
++        assert!(effect(&a,&screen(0,0),&plan));
++    }
++}
+diff --git a/crates/windows/src/actions/gs_control/pattern.rs b/crates/windows/src/actions/gs_control/pattern.rs
+new file mode 100644
+index 0000000..514cce3
+--- /dev/null
++++ b/crates/windows/src/actions/gs_control/pattern.rs
+@@ -0,0 +1,325 @@
++//! One observation, searched at several uniform scales. The cache holds
++//! coarse colour statistics only. Never return those statistics to callers.
++use super::*;
++use std::cell::RefCell;
++use std::collections::VecDeque;
++
++const GRID: usize = 10;
++const CELLS: usize = GRID * GRID;
++const COST: u32 = CELLS as u32 * 3;
++type Colour = [u32; 3];
++
++#[derive(Clone, Hash)]
++pub(super) struct Sample {
++    domain: u64,
++    size: [usize; 2],
++    cells: [Colour; CELLS],
++    contrast: u32,
++}
++
++thread_local! {
++    // A fresh, complete ticket (including frame hash) and a live sample
++    // are always required. This memo never bypasses a capture or grants access.
++    static LAST: RefCell<Option<(Value, String, Hit)>> = const { RefCell::new(None) };
++    static CACHE: RefCell<VecDeque<(String, Sample)>> = const { RefCell::new(VecDeque::new()) };
++}
++
++// Each channel sums at most 2,097,152 * 255. Rectangle sums are O(1).
++pub(super) struct Map {
++    stride: usize,
++    height: usize,
++    sums: Vec<Colour>,
++}
++
++#[derive(Clone, Copy, Debug)]
++pub(super) struct Hit {
++    pub rect: [usize; 4],
++    pub cost: u32,
++}
++
++impl Hit {
++    pub fn center(&self) -> [usize; 2] {
++        let [x, y, w, h] = self.rect;
++        [x + w / 2, y + h / 2]
++    }
++
++    // Collapse adjacent scales and offsets, never two separate motifs.
++    fn near(&self, other: &Self) -> bool {
++        let [x, y] = self.center();
++        let [a, b] = other.center();
++        4 * x.abs_diff(a) < self.rect[2].min(other.rect[2]) &&
++            4 * y.abs_diff(b) < self.rect[3].min(other.rect[3])
++    }
++}
++
++#[inline]
++fn edge(i: usize, span: usize) -> usize {
++    (i * span + GRID / 2) / GRID
++}
++
++fn distance(a: Colour, b: Colour) -> u32 {
++    a[0].abs_diff(b[0]) + a[1].abs_diff(b[1]) + a[2].abs_diff(b[2])
++}
++
++impl Map {
++    pub fn new(f: &Frame, deadline: Deadline) -> Result<Self, AdapterError> {
++        let [w, h] = f.size.map(|n| n as usize);
++        if f.pixels.len() != w * h * 4 || w * h > selection::LIMIT { return Err(refused()); }
++        let stride = w + 1;
++        let mut sums = vec![[0u32; 3]; stride * (h + 1)];
++        for (y, row) in f.pixels.chunks_exact(4 * w).enumerate() {
++            if y % 64 == 0 { deadline.ensure_remaining()?; }
++            let mut line = [0u32; 3];
++            for (x, p) in row.chunks_exact(4).enumerate() {
++                let i = y * stride + x + 1;
++                for c in 0..3 {
++                    line[c] += p[c] as u32;
++                    sums[i + stride][c] = sums[i][c] + line[c];
++                }
++            }
++        }
++        Ok(Self { stride, height: h, sums })
++    }
++
++    #[inline]
++    fn cell(&self, [x, y, w, h]: [usize; 4], i: usize) -> Colour {
++        let (col, row) = (i % GRID, i / GRID);
++        let (l, r) = (x + edge(col, w), x + edge(col+1, w));
++        let (t, b) = (y + edge(row,h), y + edge(row+1,h));
++        let n = ((r - l) * (b - t)) as u32;
++        let (u, v) = (t * self.stride, b * self.stride);
++        std::array::from_fn(|c| {
++            let high = self.sums[v + r][c] - self.sums[u + r][c];
++            let low = self.sums[v + l][c] - self.sums[u + l][c];
++            (high - low + n / 2) / n
++        })
++    }
++
++    fn sample(&self, domain: u64, region: [usize; 4]) -> Result<Sample, AdapterError> {
++        let [x, y, w, h] = region;
++        if !(32..=192).contains(&w) || !(32..=192).contains(&h)
++            || x.saturating_add(w) >= self.stride || y.saturating_add(h) > self.height
++        { return Err(refused()); }
++        let cells: [Colour; CELLS] = std::array::from_fn(|i| self.cell(region, i));
++        let mean = std::array::from_fn(|c| cells.iter().map(|p| p[c]).sum::<u32>() / CELLS as u32);
++        let contrast = cells.iter().map(|p| distance(*p, mean)).sum::<u32>() / COST;
++        if contrast < 12 { return Err(refused()); }
++        Ok(Sample { domain, size: [w, h], cells, contrast })
++    }
++
++    // Rounded cell means differ from the unrounded sums by at most
++    // half a level per channel per pixel. Even if every unit of permitted
++    // error occurs in the largest cell, more distant totals cannot match.
++    fn bound(mark: &Sample, w: usize, h: usize, limit: u32) -> (Colour, u32) {
++        let mut sums = [0; 3];
++        for (i, colour) in mark.cells.iter().enumerate() {
++            let (x, y) = (i % GRID, i / GRID);
++            let n = (edge(x+1,w)-edge(x,w)) * (edge(y+1,h)-edge(y,h));
++            for c in 0..3 { sums[c] += n as u32 * colour[c]; }
++        }
++        let max_area = w.div_ceil(GRID) * h.div_ceil(GRID);
++        (sums, limit * max_area as u32 + (3*w*h).div_ceil(2) as u32)
++    }
++
++    #[inline]
++    fn score(&self, mark: &Sample, rect: [usize; 4], limit: u32) -> u32 {
++        let mut cost = 0;
++        // Visit spatially separated cells early. Eliminate only candidates
++        // whose accumulated error already exceeds the bound.
++        for k in 0..CELLS {
++            let i = (k * 37 + 44) % CELLS;
++            cost += distance(mark.cells[i], self.cell(rect, i));
++            if cost > limit { break; }
++        }
++        cost
++    }
++
++    // Resampling can shift fine edges inside a cell. Only allow extra
++    // error for a high-contrast motif when both pooled colours and
++    // normalized correlation of the full descriptor support the match.
++    fn resampled(&self, mark: &Sample, hit: &Hit) -> bool {
++        if mark.contrast < 36 || hit.cost > 16 * COST ||
++            hit.rect[2] == mark.size[0] && hit.rect[3] == mark.size[1] { return false; }
++        let mut pooled = 0;
++        let mut aa = 0_i64;
++        let mut bb = 0_i64;
++        let mut ab = 0_i64;
++        let mut sa = [0_i64; 3];
++        let mut sb = [0_i64; 3];
++        for y in (0..GRID).step_by(2) {
++            for x in (0..GRID).step_by(2) {
++                let mut a = [0; 3];
++                let mut b = [0; 3];
++                for offset in [0, 1, GRID, GRID+1] {
++                    let i = y * GRID + x + offset;
++                    let target = mark.cells[i];
++                    let real = self.cell(hit.rect, i);
++                    for c in 0..3 {
++                        a[c] += target[c];
++                        b[c] += real[c];
++                        let (u, v) = (i64::from(target[c]), i64::from(real[c]));
++                        sa[c] += u;
++                        sb[c] += v;
++                        aa += u*u;
++                        bb += v*v;
++                        ab += u*v;
++                    }
++                }
++                pooled += distance(a, b);
++            }
++        }
++        let center = |sum: i64, a: [i64; 3], b: [i64; 3]| {
++            (sum * CELLS as i64 - (0..3).map(|i| a[i]*b[i]).sum::<i64>()) as f64
++        };
++        let variance = center(aa, sa, sa) * center(bb, sb, sb);
++        pooled <= 15 * COST && variance > 0.0 && center(ab, sa, sb) >= 0.88 * variance.sqrt()
++    }
++
++    pub fn find(&self, mark: &Sample, deadline: Deadline) -> Result<Hit, AdapterError> {
++        let width = self.stride - 1;
++        let limit = (mark.contrast / 3).clamp(4, 12) * COST;
++        let coarse = limit + 13 * COST;
++        let scaled = |percent: usize| mark.size.map(|s| (s * percent + 50) / 100);
++        let mut seeds: Vec<(Hit, usize, usize)> = Vec::new();
++        for percent in (75..=150).step_by(5) {
++            let [w, h] = scaled(percent);
++            if width < w || self.height < h { continue; }
++            let step = (w.min(h) / 20).clamp(2, 6);
++            let (target, bound) = Self::bound(mark, w, h, coarse);
++            // Include the far edge even for a non-divisible stride.
++            let axis = |n: usize| (0..n).step_by(step).chain(std::iter::once(n));
++            for y in axis(self.height-h) {
++                deadline.ensure_remaining()?;
++                let top = &self.sums[y*self.stride..(y+1)*self.stride];
++                let bottom = &self.sums[(y+h)*self.stride..(y+h+1)*self.stride];
++                for x in axis(width-w) {
++                    let total = std::array::from_fn(|c| (bottom[x+w][c] - top[x+w][c])
++                        - (bottom[x][c] - top[x][c]));
++                    if distance(target, total) > bound { continue; }
++                    let rect = [x, y, w, h];
++                    let cost = self.score(mark, rect, coarse);
++                    if cost > coarse { continue; }
++                    let hit = Hit { rect, cost };
++                    if let Some(seed) = seeds.iter_mut().find(|v| hit.near(&v.0)) {
++                        if cost < seed.0.cost { *seed = (hit, percent, step); }
++                    } else {
++                        if seeds.len() == 128 { return Err(refused()); }
++                        seeds.push((hit, percent, step));
++                    }
++                }
++            }
++        }
++        let mut matches = Vec::new();
++        for (mut best, percent, step) in seeds {
++            deadline.ensure_remaining()?;
++            let [cx, cy] = best.center();
++            // A thin motif can favour a nearby scale on the coarse lattice.
++            // Also revisit the original scale and both endpoints at pixel resolution.
++            for zoom in [100, 75, 150].into_iter().chain((75_usize..=150)
++                .filter(|&z| !matches!(z, 75|100|150) && z.abs_diff(percent) <= 10)) {
++                let [w, h] = scaled(zoom);
++                if width < w || self.height < h { continue; }
++                let (x, y) = (cx.saturating_sub(w/2), cy.saturating_sub(h/2));
++                for top in y.saturating_sub(step)..=(y + step).min(self.height-h) {
++                    for left in x.saturating_sub(step)..=(x + step).min(width-w) {
++                        let rect = [left, top, w, h];
++                        let cost = self.score(mark, rect, best.cost);
++                        if cost < best.cost || (cost == best.cost && [w,h] == mark.size) {
++                            best = Hit { rect, cost };
++                        }
++                    }
++                }
++            }
++            matches.push(best);
++        }
++        matches.sort_by_key(|m| m.cost);
++        let best = *matches.first().ok_or_else(refused)?;
++        if (best.cost > limit && !self.resampled(mark, &best)) || matches.iter().skip(1).any(|m|
++            !best.near(m) && (m.cost <= limit.max(best.cost + 4 * COST) || self.resampled(mark, m)))
++        { return Err(refused()); }
++        deadline.ensure_remaining()?;
++        Ok(best)
++    }
++}
++
++fn domain(live: &Live) -> u64 {
++    fingerprint((live.ticket["app"].as_str(), live.ticket["class"].as_str()))
++}
++
++pub(super) fn record(live: &Live, query: &Value, deadline: Deadline) -> Result<Value, AdapterError> {
++    if query.as_object().map(|q| q.len()) != Some(1) { return Err(refused()); }
++    let region = serde_json::from_value(query["region"].clone()).map_err(|_| refused())?;
++    let map = Map::new(live.frame.as_ref().ok_or_else(refused)?, deadline)?;
++    let sample = map.sample(domain(live), region)?;
++    let key = format!("{:016x}", fingerprint(&sample));
++    CACHE.with_borrow_mut(|entries| {
++        entries.retain(|(k, _)| k != &key);
++        if entries.len() >= 16 { entries.pop_front(); }
++        entries.push_back((key.clone(), sample));
++    });
++    let mut ticket = live.ticket.clone();
++    ticket["sample"] = json!(key);
++    Ok(ticket)
++}
++
++pub(super) fn locate(live: &Live, key: &Value, deadline: Deadline) -> Result<Hit, AdapterError> {
++    let id = key.as_str().ok_or_else(refused)?;
++    let sample = CACHE.with_borrow(|entries| entries.iter().find(|(k, _)| k == id)
++        .map(|(_, v)| v.clone())).ok_or_else(refused)?;
++    if sample.domain != domain(live) { return Err(refused()); }
++    let frame = live.frame.as_ref().ok_or_else(refused)?;
++    deadline.ensure_remaining()?;
++    if let Some(hit) = LAST.with_borrow(|entry| entry.as_ref()
++        .filter(|(ticket, k, _)| ticket == &live.ticket && k == id)
++        .map(|(_, _, hit)| *hit)) { return Ok(hit); }
++    let hit = Map::new(frame, deadline)?.find(&sample, deadline)?;
++    LAST.with_borrow_mut(|entry| *entry = Some((live.ticket.clone(), id.to_owned(), hit)));
++    Ok(hit)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn frame(tiles: &[(usize, usize, usize)]) -> Frame {
++        let mut pixels = vec![0u8; 260 * 160 * 4];
++        for &(left, top, n) in tiles {
++            for y in 0..n {
++                for x in 0..n {
++                    let i = ((top+y)*260 + left+x)*4;
++                    pixels[i] = (40 + x*210/n) as u8;
++                    pixels[i+1] = (240 - y*205/n) as u8;
++                    pixels[i+2] = if x*3 > y+12 { 140 } else { 15 };
++                }
++            }
++        }
++        Frame { pixels, key: String::new(), rows: vec![], size: [260, 160] }
++    }
++
++    fn map(tiles: &[(usize, usize, usize)]) -> Map {
++        Map::new(&frame(tiles), Deadline::standard().unwrap()).unwrap()
++    }
++
++    #[test]
++    fn rediscover_one_sample_after_reflow_and_scaling() {
++        let sample = map(&[(4, 9, 80)]).sample(1, [4, 9, 80, 80]).unwrap();
++        for side in [60, 67, 80, 91, 100, 120] {
++            let target = map(&[(119, 27, side)]);
++            let hit = target.find(&sample, Deadline::standard().unwrap()).unwrap();
++            let [x,y] = hit.center();
++            assert!(x.abs_diff(119+side/2) <= 2 && y.abs_diff(27+side/2) <= 2);
++        }
++        for tiles in [vec![], vec![(0, 5, 80), (140, 40, 120)], vec![(1, 1, 80), (180, 80, 80)]] {
++            assert!(map(&tiles).find(&sample, Deadline::standard().unwrap()).is_err());
++        }
++    }
++
++    #[test]
++    fn refuse_low_information_or_invalid_regions() {
++        let scene = map(&[]);
++        for r in [[0, 0, 32, 32], [0, 0, 193, 40], [0, 0, 64, 31],
++                  [usize::MAX, 1, 32, 32], [0, usize::MAX, 48, 48]] {
++            assert!(scene.sample(1, r).is_err());
++        }
++    }
++}
 diff --git a/crates/windows/src/actions/gs_control/raster.rs b/crates/windows/src/actions/gs_control/raster.rs
 new file mode 100644
-index 0000000..acc42cc
+index 0000000..1ed7d97
 --- /dev/null
 +++ b/crates/windows/src/actions/gs_control/raster.rs
-@@ -0,0 +1,129 @@
-+//! Explicit visual verification for one vertical scroll request. Pixel bytes
+@@ -0,0 +1,133 @@
++//! Verification for scrolling and scoped canvas operations. Pixel bytes
 +//! never leave the process. The public identity includes the current view.
 +use super::*;
 +use crate::system::capture::{capture_window, native_call};
@@ -796,6 +1376,10 @@ index 0000000..acc42cc
 +
 +#[path = "selection.rs"]
 +pub(super) mod selection;
++#[path = "pattern.rs"]
++mod pattern;
++#[path = "gesture.rs"]
++pub(super) mod gesture;
 +
 +pub(super) struct Frame {
 +    pixels: Vec<u8>,
@@ -919,10 +1503,10 @@ index 0000000..acc42cc
 +}
 diff --git a/crates/windows/src/actions/gs_control/selection.rs b/crates/windows/src/actions/gs_control/selection.rs
 new file mode 100644
-index 0000000..1b3849e
+index 0000000..650a4e6
 --- /dev/null
 +++ b/crates/windows/src/actions/gs_control/selection.rs
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,235 @@
 +//! Opt-in selection for a canvas that commits a selection on release alone.
 +//! Two observed appearances are mandatory. No point or message comes from the
 +//! caller at dispatch. An observed appearance alone does not grant permission.
@@ -1068,7 +1652,11 @@ index 0000000..1b3849e
 +    Ok(ticket)
 +}
 +
-+fn idle() -> bool {
++pub(super) fn left_released() -> bool {
++    unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) >= 0 }
++}
++
++pub(super) fn idle() -> bool {
 +    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2, VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
 +        .into_iter().all(|key| unsafe { GetAsyncKeyState(i32::from(key)) } >= 0)
 +}
@@ -1156,10 +1744,10 @@ index 0000000..1b3849e
 +}
 diff --git a/crates/windows/src/actions/gs_control/surface.rs b/crates/windows/src/actions/gs_control/surface.rs
 new file mode 100644
-index 0000000..04569c9
+index 0000000..f2cc955
 --- /dev/null
 +++ b/crates/windows/src/actions/gs_control/surface.rs
-@@ -0,0 +1,440 @@
+@@ -0,0 +1,444 @@
 +//! Explicitly selected native twins and owner-rendered editor margins.
 +//! The token is a freshness check, never authority to send arbitrary messages.
 +use super::*;
@@ -1257,7 +1845,7 @@ index 0000000..04569c9
 +        let is_button = kind.eq_ignore_ascii_case("Button");
 +        let style = unsafe { GetWindowLongW(h, GWL_STYLE) };
 +        let scroll_leaf = !is_button && kind != "Scintilla" && style & WS_VSCROLL as i32 != 0;
-+        let visual = (self.op == 0 && matches!(self.line, 1..=3)) || matches!(self.op, 13..=15);
++        let visual = (self.op == 0 && matches!(self.line, 1..=5)) || matches!(self.op, 13..=17);
 +        if visual {
 +            if is_button || kind == "Scintilla" || crate::system::app_ops::is_protected_process(&self.app)
 +            { return Err(refused()); }
@@ -1301,7 +1889,7 @@ index 0000000..04569c9
 +                Some(ControlType::Pane | ControlType::Custom | ControlType::Group))
 +                || element.0.is_password().ok() != Some(false)
 +            { return Err(refused()); }
-+            let selecting = self.op == 15 || (self.op == 0 && self.line > 1);
++            let selecting = matches!(self.op, 15..=17) || (self.op == 0 && self.line > 1);
 +            let sampled = raster::observe(h, root, selecting, deadline)?;
 +            if selecting {
 +                ticket["active"] = json!(state.hwndActive as usize);
@@ -1395,10 +1983,11 @@ index 0000000..04569c9
 +    }
 +
 +    pub fn inspect(&self, query: Option<&Value>) -> Result<Value, AdapterError> {
-+        if self.op != 0 || self.line > 3 || query.is_some() != (self.line > 1) { return Err(refused()); }
++        if self.op != 0 || self.line > 5 || query.is_some() != (self.line > 1) { return Err(refused()); }
 +        let deadline = Deadline::standard()?;
 +        let live = self.live(deadline)?;
 +        match query {
++            Some(q) if self.line >= 4 => raster::gesture::inspect(&live, self.line, q, deadline),
 +            Some(q) => raster::selection::inspect(&live, self.line, q, deadline),
 +            None => Ok(live.ticket),
 +        }
@@ -1409,6 +1998,9 @@ index 0000000..04569c9
 +        let fg = unsafe { GetForegroundWindow() };
 +        let live = self.live(deadline)?;
 +        if fg.is_null() || unsafe { GetForegroundWindow() } != fg { return Err(refused()); }
++        if matches!(self.op, 16 | 17) {
++            return raster::gesture::apply(self, &live, expected, fg, deadline);
++        }
 +        if self.op == 15 {
 +            return raster::selection::select(self, &live, expected, fg, deadline);
 +        }

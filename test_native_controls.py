@@ -182,6 +182,22 @@ class InactiveWindowTests(unittest.TestCase):
                             self.assertTrue(result["recheck_before_retry"])
                         self.assertEqual((root / f"{side}.tile").read_text(), f"514/{cx}/50\n")
                         verify()
+                    # After A's release, both tiles share an appearance but not an HWND.
+                    sample = api.raster_sample(*args["A"], (20, 18, 64, 64), expected_pid=proc.pid)
+                    for side, cx in (("B", 144), ("A", 52)):
+                        request = (*args[side], sample)
+                        spot = api.raster_find(*request, expected_pid=proc.pid)
+                        self.assertEqual(spot["point"], [cx, 50])
+                        result = api.raster_gesture(*request, spot["target"], expected_pid=proc.pid,
+                                                    background_safe=True, apply=True)
+                        if side == "A":
+                            self.assertEqual(result["results"], ["local_change"], result)
+                        else:
+                            self.assertEqual(result["results"], ["unknown"], result)
+                            self.assertTrue(result["recheck_before_retry"])
+                        self.assertEqual((root / f"{side}.tile").read_text().splitlines(),
+                                         [f"514/{cx}/50", f"513/{cx}/50", f"514/{cx}/50"])
+                        verify()
                 finally:
                     (root / "done").touch()
                     proc.wait(timeout=8)
@@ -405,6 +421,77 @@ class NativeControlTests(unittest.TestCase):
         self.assertEqual((result["previous_state"], result["observed_state"]), ("unchecked", "mixed"))
         self.assertEqual(result["next_target"], module._public_target(dict(item, state=2))["target"])
         self.assertEqual(writes, [(12, 0)] * 6)
+        self.act.assert_not_called()
+
+    def test_single_observation_and_scoped_gestures(self):
+        self.scoped(direct=True)
+        api = self.enterContext(module.NativeControls())
+        probe = self.lib.ad_gs_surface_v1
+        canvas = ("w-9", "Demo.exe", 55)
+        view = dict(window=9, pid=120, hwnd=55, app="Demo.exe", parent=9, kind="raster",
+                    frame="a" * 16, size=[320, 240], rect=[0, 0, 320, 240])
+        calls = []
+        region = [40, 24, 80, 80]
+        point = [80, 64]
+        key = "b" * 16
+
+        def reply(*args):
+            op, mode, payload = args[5:8]
+            query = json.loads(payload)
+            if op:
+                self.assertEqual(mode, 0)
+                calls.append(op)
+                ack = dict(hwnd=55, op=op, line=0, point=point, end=query["end"],
+                           status="local_change" if op == 16 else "translation_verified")
+                if len(calls) == 3:
+                    ack["end"] = [1, 1]
+                return self.reply("gs_surface", ack)(*args)
+            if mode == 4:
+                self.assertEqual(query, {"region": [30, 45, 64, 64]})
+                return self.reply("gs_surface", dict(view, sample=key))(*args)
+            self.assertEqual(mode, 5)
+            self.assertEqual(query["sample"], key)
+            end = [p+d for p, d in zip(point, query["delta"])]
+            item = dict(view, gesture=query, point=point, region=region, end=end)
+            return self.reply("gs_surface", item)(*args)
+        probe.side_effect = reply
+        for bad in ([True, 1, 32, 32], [0, 0, 31, 40], [-1, 1, 60, 40], [0, 0, 40, 193]):
+            with self.assertRaises(ValueError):
+                api.raster_sample(*canvas, bad, expected_pid=120)
+        probe.assert_not_called()
+        sample = api.raster_sample(*canvas, [30, 45, 64, 64], expected_pid=120)
+        self.assertEqual(sample, key)
+        for delta in ((0, 0), (7, 1), (513, 0), (True, 90), (1,), (-41, 8), (0, 137)):
+            with self.assertRaises(ValueError):
+                api.raster_find(*canvas, sample, expected_pid=120, drag_by=delta)
+        loc = api.raster_find(*canvas, sample, expected_pid=120)
+        self.assertEqual(loc["point"], loc["end"])
+        self.assertNotIn("gesture", loc)
+        move = (12, 17)
+        drag = api.raster_find(*canvas, sample, expected_pid=120, drag_by=move)
+        self.assertEqual(drag["end"], [92, 81])
+
+        def act(t=loc, delta=None, safe=True, apply=True, token=sample):
+            return api.raster_gesture(*canvas, token, t["target"], expected_pid=120,
+                                      drag_by=delta, background_safe=safe, apply=apply)
+
+        self.assertEqual(act(apply=False)["results"], ["planned"])
+        for bad in (act(safe=False), act(safe=1), act(apply=1), act(token="c"*16),
+                    act(delta=move), act(drag), act(drag, (11, 17))):
+            self.assertFalse(bad["recheck_before_retry"])
+        view["frame"] = "e" * 16
+        self.assertFalse(act()["recheck_before_retry"])
+        view["frame"] = "a" * 16
+        region[2] = 100
+        self.assertFalse(act()["recheck_before_retry"])
+        region[2] = 80
+        self.assertFalse(calls)
+        self.assertEqual(act()["results"], ["local_change"])
+        self.assertEqual(act(drag, move)["results"], ["translation_verified"])
+        unknown = act(drag, move)
+        self.assertEqual(unknown["results"], ["unknown"])
+        self.assertTrue(unknown["recheck_before_retry"])
+        self.assertEqual(calls, [16, 17, 17])
         self.act.assert_not_called()
 
     def test_selection_binds_the_appearance_location_and_foreground_safe_route(self):

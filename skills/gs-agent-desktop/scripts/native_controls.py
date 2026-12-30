@@ -20,7 +20,7 @@ from background_controls import CONTROLS, check_background_window, outcome, plan
 
 # Only the bundled path gets the GS pin. Explicit DLL paths retain the upstream pin.
 BUNDLED_DLL = Path(__file__).resolve().parents[1] / "bin/windows-x64/gs_agent_window.dll"
-BUNDLED_SHA256 = "c636d7c84d1d937555d5db681d8c853e936d55c42c776b10fb22a79f96cbe0b9"
+BUNDLED_SHA256 = "b2b75b2315f5dc3538b4068dec43af160cffa3efee48f890aebead334da7acec"
 DLL_SHA256 = "ffcea7ea9a9a4a4d85802b78ca08af0d437ba09b59d4bd5d3e299927eccba798"
 EXE_SHA256 = "48a53a92809ea506985ae67d3961327474670964899307e0657ca65ae811192c"
 KINDS = {"click": 0, "check": 10, "uncheck": 11}
@@ -219,6 +219,7 @@ class NativeControls:
         self._surface = (_bind(lib, "gs_surface_v1", i, p, u, u, u, s, u, u, s, out)
                          if self._control is not None else None)
         self._marks = {}
+        self._samples = {}
         self._destroy = _bind(lib, "adapter_destroy", None, p)
         self._lib = lib
         self.owner = threading.current_thread()
@@ -378,6 +379,79 @@ class NativeControls:
     def raster_target(self, window, app, child, *, expected_pid):
         """Explicitly sample one authorized canvas. No frame data leaves the DLL."""
         return _public_target(self._raster(window, app, child, expected_pid))
+
+    def raster_sample(self, window, app, child, region, *, expected_pid):
+        """Observe a single distinctive motif. Colour statistics stay inside the DLL."""
+        require(type(region) in (list, tuple) and len(region) == 4 and
+                all(type(v) is int and 0 <= v <= 4096 for v in region) and
+                all(32 <= v <= 192 for v in region[2:]), "invalid single-sample rectangle")
+        item = self._raster(window, app, child, expected_pid, mode=4, query={"region": list(region)})
+        key = item["sample"]
+        require(type(key) is str and re.fullmatch(r"[0-9a-f]{16}", key) and
+                all(region[i] + region[i+2] <= item["size"][i] for i in range(2)), "bad sample")
+        self._samples.pop(key, None)
+        self._samples[key] = (app, *region[2:])
+        if len(self._samples) > 16:
+            del self._samples[next(iter(self._samples))]
+        return key
+
+    def _find_sample(self, window, app, child, sample, delta, pid):
+        self._ready()
+        require(type(sample) is str and sample in self._samples and self._samples[sample][0] == app,
+                "expected an in-session sample from this application")
+        if delta is None:
+            delta = (0, 0)
+        else:
+            require(type(delta) in (list, tuple) and len(delta) == 2 and
+                    all(type(v) is int for v in delta) and 8 <= max(map(abs, delta)) <= 512,
+                    "expected an explicit bounded drag displacement")
+        query = {"sample": sample, "delta": list(delta)}
+        item = self._raster(window, app, child, pid, mode=5, query=query)
+        region, point, end = item["region"], item["point"], item["end"]
+        require(item["gesture"] == query and all(type(v) is list and len(v) == count and
+                all(type(n) is int for n in v) for v, count in ((region, 4), (point, 2), (end, 2))),
+                "inconsistent visual search")
+        for i in range(2):
+            left, span = region[i], region[i+2]
+            origin = self._samples[sample][i+1]
+            require((origin * 75 + 50)//100 <= span <= (origin * 150 + 50)//100 and
+                    0 <= left <= item["size"][i] - span and
+                    0 <= left + delta[i] <= item["size"][i] - span and
+                    point[i] == left + span//2 and end[i] == point[i] + delta[i],
+                    "unexpected scale, center or endpoint")
+        return item
+
+    def raster_find(self, window, app, child, sample, *, expected_pid, drag_by=None):
+        """Read-only search. A displacement binds a future drag to the current view."""
+        item = self._find_sample(window, app, child, sample, drag_by, expected_pid)
+        return dict(_public_target(item), region=item["region"], point=item["point"], end=item["end"])
+
+    def raster_gesture(self, window, app, child, sample, target, *, expected_pid,
+                       drag_by=None, background_safe=False, apply=False):
+        """Opt in only for known nonactivating handlers. Never fall back to physical input."""
+        report = {"apply": apply is True, "results": []}
+        sent = False
+        try:
+            require(type(apply) is bool and background_safe is True and type(target) is str and
+                    re.fullmatch(r"[0-9a-f]{64}", target), "confirm a safe handler and inspected target")
+            item = self._find_sample(window, app, child, sample, drag_by, expected_pid)
+            require(_public_target(item)["target"] == target, "match, displacement or canvas changed")
+            if not apply:
+                return dict(apply=False, results=["planned"], point=item["point"], end=item["end"])
+            op, status = (16, "local_change") if drag_by is None else (17, "translation_verified")
+            encoded = _ticket_bytes(item)
+            hwnd = _check_owner(window, expected_pid)
+            report["results"] = ["unknown"]
+            sent = True
+            data = self._read("gs_surface", self._surface, hwnd, expected_pid, child, app.encode(), op, 0, encoded)
+            require((data["hwnd"], data["op"], data["line"], data["status"]) == (child, op, 0, status)
+                    and data["point"] == item["point"] and data["end"] == item["end"],
+                    "unconfirmed local gesture")
+            report.update(results=[status], point=item["point"], end=item["end"])
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, C.ArgumentError) as exc:
+            report.update(error=str(exc) if isinstance(exc, ValueError) else type(exc).__name__,
+                          recheck_before_retry=sent)
+        return report
 
     def raster_mark(self, window, app, child, region, *, expected_pid):
         """Sample one authorized client rectangle (x, y, width, height). No pixel export."""
