@@ -61,6 +61,11 @@ def walk(node):
         yield from walk(child)
 
 
+def is_virtualized(record):
+    return (record.get("virtualized") is True or record.get("visible_only") is True
+            or not {"virtualized","virtualizing"}.isdisjoint(record.get("states") or ()))
+
+
 def resolve_targets(snap, window, app, actions, *, native_tristate=False):
     """Validate the whole observation before preparing any action."""
     require(snap["complete"] is True and snap["window"]["id"] == window and snap["app"] == app,
@@ -69,7 +74,9 @@ def resolve_targets(snap, window, app, actions, *, native_tristate=False):
     require(re.fullmatch(r"s[a-z0-9]+", sid), "invalid snapshot id")
     kinds = {**CONTROLS, "mixed": ("checkbox", "Toggle")} if native_tristate else CONTROLS
     targets = {(kinds[cmd][0], name): [] for cmd, name in actions}
+    require(not is_virtualized(snap), "virtualized snapshot cannot prove a unique name")
     for node in walk(snap["tree"]):
+        require(not is_virtualized(node), "virtualized rows cannot prove a unique name")
         key = (node.get("role"), node.get("name"))
         if key in targets:
             targets[key].append(node)

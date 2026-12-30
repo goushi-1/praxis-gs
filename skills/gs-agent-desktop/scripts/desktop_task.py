@@ -16,6 +16,7 @@ from pathlib import Path
 from secrets import token_hex
 
 import native_controls as nc
+from background_controls import is_virtualized
 
 
 RECOVERY = {
@@ -159,6 +160,8 @@ FIELDS = ("role", "name", "id", "id_kind", "states", "actions", "bounds", "path"
           "description", "role_description", "subrole", "native_id", "ref_id", "automation_id",
           "available_actions", "window_id", "pid", "app", "parent_role", "parent_id", "group_id",
           "node_id", "observation")
+OBSERVATION_FIELDS = frozenset(("ref_id", "observation"))
+EXPECT_FIELDS = frozenset(FIELDS) - OBSERVATION_FIELDS
 DEFAULT_FIELDS = ("role", "name", "id", "bounds", "path", "states", "actions")
 
 
@@ -185,8 +188,7 @@ class View:
             self._nodes[path] = node
             if _protected(node) or path and path[:-1] in self._redacted:
                 self._redacted.add(path)
-            if (node.get("virtualized") is True or node.get("visible_only") is True
-                    or {"virtualized", "virtualizing"}.intersection(node.get("states") or ())):
+            if is_virtualized(node):
                 self.virtualized = True
             for k, v in (("role", node.get("role")), ("id", _node_id(node))):
                 if type(v) is str:
@@ -195,9 +197,10 @@ class View:
                 visit(child, path+(i,))
             self._end[path] = len(self._nodes)
 
-        if snap.get("virtualized") is True or snap.get("visible_only") is True:
+        if is_virtualized(snap):
             self.virtualized = True
         visit(deepcopy(snap["tree"]), ())
+        self._limited = self.virtualized is True
         self._paths = list(self._nodes)
         self.partial = not self.complete or any(n.get("subtree_truncated") for n in self._nodes.values())
 
@@ -302,7 +305,7 @@ class View:
     @staticmethod
     def _validate(q, depth=0, *, snapshot=False):
         check(type(q) is dict and depth <= 6, "bad selector or excessive nesting")
-        if "ref_id" in q or "observation" in q:
+        if OBSERVATION_FIELDS.intersection(q):
             check(snapshot and q.get("observation"), "references belong to one observation", "window_changed")
         for k, v in q.items():
             check(k in (*FIELDS, "within", "parent", "has", "region", "relative"), "unknown selector field")
@@ -397,6 +400,10 @@ class View:
 
     def one(self, where):
         return self._values(self._one(where))
+
+    def _require_global(self):
+        check(not self._limited, "visible rows cannot establish a unique target", "unavailable",
+              evidence="virtualized")
 
     def _qualified(self, ref):
         return (type(ref) is str and re.fullmatch(r"s[a-z0-9]+", self.sid) and
@@ -592,6 +599,9 @@ class DesktopTask:
         self._listed = {}
         self._windows = {}
         self._observations = {}
+        self._observed_titles = {}
+        self._virtualized = set()
+        self._pending_recovery = None
         self.grants = set()
         self.paused = False
         self._unconfirmed_dispatch = False
@@ -648,7 +658,16 @@ class DesktopTask:
     def windows(self, app):
         self.ready()
         with self.timed("lookup"):
-            return self.backend.native.windows(app)
+            rows = self.backend.native.windows(app)
+            for row in rows:
+                self._note_title(row)
+            return rows
+
+    def _note_title(self, row):
+        hwnd = int(row["window_id"][2:])
+        title = self._observed_titles.get(hwnd)
+        if title is not None and row.get("title") != title:
+            self._observations.pop(hwnd, None)
 
     def displays(self):
         """One fresh DLL list, no screenshot and no raw adapter access."""
@@ -668,6 +687,7 @@ class DesktopTask:
                 seen = {}
                 for row in rows:
                     wid = row["window_id"]
+                    self._note_title(row)
                     check(wid not in seen, "duplicate exact window", "ambiguous")
                     check(wid not in self._retired, "window reappeared", "window_changed")
                     scope = self.backend.identity(wid, row["app"], row["pid"])
@@ -685,9 +705,11 @@ class DesktopTask:
                 self._listed[app.casefold()] = set(seen)
                 self.instances.update(seen)
                 return rows
-        except TaskError:
-            raise
         except (ValueError, OSError) as exc:
+            for wid in self._listed.get(app.casefold(), ()):
+                self._observations.pop(int(wid[2:]), None)
+            if isinstance(exc, TaskError):
+                raise
             raise TaskError(_native_error(exc), "exact window enumeration failed") from exc
 
     def attach_exact(self, record, *, depth=16):
@@ -699,7 +721,9 @@ class DesktopTask:
         check(len(matches)==1, "exact window changed", "window_changed")
         row, = matches
         check(row["accessible"], "no accessibility evidence", "unavailable")
-        return self.window(row["window_id"], row["app"], row["pid"], title=row["title"], depth=depth)
+        win = self.window(row["window_id"], row["app"], row["pid"], title=row["title"], depth=depth)
+        win._exact = True
+        return win
 
     def window(self, window, app, pid, *, depth=16, title=None):
         self.ready()
@@ -707,9 +731,13 @@ class DesktopTask:
               and type(pid) is int and pid>0 and type(app) is str and re.fullmatch(r"[^/\\\x00]+\.exe",app,re.I)
               and type(depth) is int and 1<=depth<=64, "need a window ID, EXE, PID and depth")
         check(title is None or type(title) is str, "invalid document title")
-        scope = self.backend.identity(window, app, pid)
-        check(window not in self._retired and self.instances.setdefault(window,scope)==scope,
-              "window identity changed","window_changed")
+        try:
+            scope = self.backend.identity(window, app, pid)
+            check(window not in self._retired and self.instances.setdefault(window,scope)==scope,
+                  "window identity changed","window_changed")
+        except (ValueError, OSError):
+            self._observations.pop(int(window[2:]), None)
+            raise
         key = (scope, depth, title)
         if key not in self._windows:
             self._windows[key] = Window(self,scope,depth,title)
@@ -741,6 +769,9 @@ class DesktopTask:
     def resume(self, *, inspected=False):
         self.ready()
         check(inspected is True, "confirm independent inspection", "permission")
+        if self._pending_recovery is not None:
+            # Only a fresh, matching journal postcondition can clear this barrier.
+            return
         self.paused = False
         self._unconfirmed_dispatch = False
         for win in self._windows.values():
@@ -756,6 +787,7 @@ def _backoff(end, seconds, message):
 class Window:
     def __init__(self, task, scope, depth, title):
         self.title = title
+        self._exact = False
         self.task, self.scope, self.depth = task, scope, depth
         self.hwnd = int(scope[0][2:])
         self.backend = task.backend
@@ -776,6 +808,24 @@ class Window:
             check(self.scope[0] not in self.task._retired and self.backend.identity(*self.scope[:3])==self.scope,
                   "window or process changed", "window_changed")
         except (OSError, ValueError):
+            self.task._observations.pop(self.hwnd, None)
+            raise
+
+    def _dispatch_identity(self):
+        """Recheck the bound document outside the DLL's non-reentrant action lease."""
+        self.verify()
+        if self.title is None:
+            return
+        try:
+            wid, app, pid = self.scope[:3]
+            rows = self.task.exact_windows(app) if self._exact else self.task.windows(app)
+            match = [r for r in rows if r["window_id"] == wid]
+            check(len(match) == 1 and match[0]["pid"] == pid and match[0]["app"] == app
+                  and match[0].get("title") == self.title, "document changed", "window_changed")
+            if self._exact:
+                check(match[0]["accessible"], "lost accessibility evidence", "unavailable")
+            self.verify()
+        except Exception:
             self.task._observations.pop(self.hwnd, None)
             raise
 
@@ -839,6 +889,13 @@ class Window:
         view = View(data, self.scope, depth, self.generation, key,
                     live=lambda token: observations.get(hwnd) == token)
         observations[hwnd] = view.observation
+        self.task._observed_titles[hwnd] = self.title
+        if view.virtualized:
+            self.task._virtualized.add(hwnd)
+        elif root is None and not view.partial and view.virtualized is False:
+            self.task._virtualized.discard(hwnd)
+        # Absence of metadata on a later slice cannot disprove an earlier warning.
+        view._limited = hwnd in self.task._virtualized
         if root is None:
             self.latest = view
             self.task.counts["full_snapshots"] += 1
@@ -900,7 +957,7 @@ class Window:
                 break
         return result
 
-    def wait(self, where, predicate, *, timeout_ms=3000, subtree=None):
+    def wait(self, where, predicate, *, timeout_ms=3000, subtree=None, _global=False):
         """Predicate receives a fresh projected node. No action is ever repeated."""
         View._validate(where)
         end = time.monotonic()+_timeout(timeout_ms)/1000
@@ -911,6 +968,8 @@ class Window:
             check(left>0, last, "timeout")
             try:
                 view = self.inspect(timeout_ms=left,subtree=subtree)
+                if _global:
+                    view._require_global()
                 node = view.one(where)
                 if not view.partial and predicate(node) is True:
                     check(time.monotonic()<=end, "observation deadline", "timeout")
@@ -955,6 +1014,7 @@ class Window:
         if self.title is not None:
             self.inspect()
         if self.backend.front()!=self.hwnd:
+            self._dispatch_identity()
             tick = self.backend.input_tick()
             check(self.backend.activate(self.hwnd) and self.backend.front()==self.hwnd,
                   "activation not confirmed", "unavailable")
@@ -1022,7 +1082,7 @@ class Window:
                 self.task.paused = True
 
     def capability(self, where, verb, *, mode="background", value=None, expected=None,
-                   plain=False, timeout_ms=3000):
+                   plain=False, timeout_ms=3000, field_panel=None):
         """Read-only preflight for one explicit route. Never grant, activate, send or switch."""
         def result(status, code, **details):
             return dict(status=status, code=code, mode=mode, probe_delivery="not_sent",
@@ -1047,18 +1107,18 @@ class Window:
                 return result("unsupported", "verb")
             if mode == "foreground":
                 self._approved(verb)
+                if field_panel is not None:
+                    return result("insufficient_evidence", "background_field_required")
             end = time.monotonic() + _timeout(timeout_ms)/1000
             # Share target, ref, protected ancestor and value checks with the action path.
             self.perform(where, verb, mode="read", value=value, expected=expected, plain=plain,
-                         timeout_ms=timeout_ms)
+                         timeout_ms=timeout_ms, field_panel=field_panel)
             view = self.latest
             node = view.one(where)
             self.verify()
             check(time.monotonic() <= end, "preflight deadline", "timeout")
             if mode == "read":
                 return result("planned", "preview_only")
-            if view.virtualized:
-                return result("insufficient_evidence", "virtualized")
             if mode == "background" and verb in ("focus", "double_click", "key"):
                 return result("unsupported", "foreground_only")
             if mode == "background" and verb == "select" and {"collapsed", "haspopup"} <= set(node["states"]):
@@ -1082,13 +1142,15 @@ class Window:
                           requires_verifier=verb in ("click", "right_click", "scroll", "scroll_to", "key"))
         except (ValueError, OSError, KeyError, TypeError, AttributeError, C.ArgumentError) as exc:
             code = _native_error(exc) if isinstance(exc, (ValueError, OSError)) else "unavailable"
+            if isinstance(exc, TaskError) and "evidence" in exc.info:
+                return result("insufficient_evidence", exc.info["evidence"])
             status = {"permission":"permission", "policy_denied":"policy_denied", "unknown":"unknown",
                       "input_conflict":"policy_denied", "unsupported":"unsupported"}.get(code)
             return result(status or "insufficient_evidence", code, recheck_before_retry=code=="unknown")
 
     def perform(self, where, verb, *, mode="read", value=None, expected=None,
                 plain=False, verify=None, observe=None, timeout_ms=3000, before_send=None, local=None,
-                _saving=None):
+                field_panel=None, _saving=None):
         """A fresh unique match per write. Returns a receipt or raises TaskError."""
         sent = ack = False
         delivery = {}
@@ -1107,13 +1169,21 @@ class Window:
             probe = None
             eligible = (mode=="background" and verb=="set_value" and verify is None and observe is None
                         and plain is True and getattr(self.backend, "local_fields", False))
+            if field_panel is not None:
+                from desktop_series import FieldPanel
+                check(type(field_panel) is FieldPanel and field_panel.win is self
+                      and (mode == "read" or eligible) and verb == "set_value"
+                      and getattr(self.backend, "local_fields", False)
+                      and local is not False and where.get("role") == "textfield" and where.get("id"),
+                      "require an independent panel for this exact background field", "unavailable")
             if local is True:
                 check(eligible, "local verification requires an exact background plain edit", "unsupported")
             a = _make_action(verb, value)
             with self._guard(headed) if mode!="read" else _readonly_guard(self) as guard:
                 if (eligible and getattr(self.backend,"direct_fields",False) and before_send is None
-                        and (local is True or (local is None and type(where) is dict
-                        and where.get("id") and where.get("role")=="textfield"
+                        and field_panel is None and self.hwnd not in t._virtualized
+                        and where.get("id") and (local is True or (local is None
+                        and where.get("role")=="textfield"
                         and set(where) - {"within"} == {"id","role","name"}
                         and (not "within" in where or type(where["within"]) is dict
                              and set(where["within"])=={"name"})))):
@@ -1132,15 +1202,31 @@ class Window:
                     ref = view._ref(path)
                     check(node["visible"] and not any(BLOCKED.intersection(n.get("states",())) for n in chain),
                           "control not available", "unavailable")
+                    if field_panel is None:
+                        view._require_global()
                     if verb=="set_value":
-                        check(plain is True and isinstance(expected,str) and isinstance(node["value"],str)
-                              and node["editable"] and node["role"] in {"textfield","text_field","textbox","edit",
-                                                                       "search_field","searchbox","combobox"}
-                              and not view._nodes[path].get("children") and "\ufffc" not in node["value"]
-                              and "\ufffc" not in value,
-                              "plain leaf and readable old value required", "unsupported")
+                        check(plain is True and isinstance(expected,str),
+                              "declare plain text and provide the expected value", "unavailable",
+                              evidence="plain_precondition")
+                        check(node["role"], "field role unavailable", "unavailable", evidence="role_unavailable")
+                        check(node["role"] in {"textfield","text_field","textbox","edit","search_field",
+                                               "searchbox","combobox"} and not view._nodes[path].get("children")
+                              and "\ufffc" not in value, "plain leaf required", "unsupported")
+                        check(isinstance(node["value"],str), "no readable text value", "unavailable",
+                              evidence="value_unavailable")
+                        check("\ufffc" not in node["value"], "embedded objects are not plain text", "unsupported")
+                        check("SetValue" in node["actions"], "SetValue is not advertised", "unavailable",
+                              evidence="action_not_advertised")
+                        check(node["editable"], "field is not editable", "unavailable", evidence="not_editable")
                         check(node["value"]==expected, "text changed", "window_changed")
                         check("value" not in where, "use a stable selector independent of the old value")
+                        if field_panel is not None:
+                            from desktop_series import _field_probe, _fields, _confirm
+                            probe = _field_probe(where)
+                            check(node["id_kind"] == "automation_id" and node["automation_id"] == probe["id"]
+                                  and view._one({"id":probe["id"]}, full=True) == path,
+                                  "require an unambiguous automation ID", "unavailable")
+                            local_before = field_panel._confirm_field(probe, expected)
                         if value==expected:
                             return dict(status="already", delivery="not_sent")
                     if headed and verb in ("click","double_click","right_click","scroll"):
@@ -1169,7 +1255,9 @@ class Window:
                               "supply an independent result check")
                     else:
                         check(callable(verify), "verification callback required")
-                if local is True or (eligible and local is None and set(where) in (
+                if probe is not None:
+                    check(timeout_ms > 130, "timeout too short to verify a plain edit", "timeout")
+                elif local is True or (eligible and local is None and set(where) in (
                         {"id","role","name"},{"id","role","name","within"})
                         and where.get("role")=="textfield" and where.get("id")
                         and len(where["id"].encode())<=512 and set(where.get("within",{}))<={"name"}
@@ -1194,6 +1282,8 @@ class Window:
                         check(_fields(self,[probe])[0] == local_before, "field changed in callback",
                               "window_changed")
                         guard()
+                self._dispatch_identity()
+                guard()
                 check(view._current() and not t.paused, "preflight changed", "window_changed")
                 with t.timed("action"):
                     t._observations.pop(self.hwnd, None)
@@ -1227,7 +1317,7 @@ class Window:
                     if probe is not None:
                         _confirm(self,probe,local_before,value,guard,timeout_ms,result)
                     else:
-                        self.wait(observe or where, verified, timeout_ms=timeout_ms)
+                        self.wait(observe or where, verified, timeout_ms=timeout_ms, _global=True)
                     guard()
             t.counts[mode+"_verified"] += 1
             return dict(status="verified", delivery="confirmed", mode=mode)

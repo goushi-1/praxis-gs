@@ -28,6 +28,7 @@ class InactiveWindows {
   [DllImport(U,CharSet=CharSet.Unicode)] static extern IntPtr DispatchMessage(ref Msg m);
   [DllImport(U)] static extern bool ShowWindow(IntPtr h,int how);
   [DllImport(U)] static extern bool DestroyWindow(IntPtr h);
+  [DllImport(U,CharSet=CharSet.Unicode)] static extern bool SetWindowText(IntPtr h, string title);
   [DllImport(U)] static extern void PostQuitMessage(int code);
   [DllImport(U)] static extern IntPtr SetTimer(IntPtr h,IntPtr id,uint period,IntPtr fn);
   [DllImport(U)] static extern uint IsDlgButtonChecked(IntPtr h,int id);
@@ -133,6 +134,9 @@ class InactiveWindows {
         string row = w.ToInt64() + "/" + buttons[l] + "/" + IsDlgButtonChecked(h, 102) + "/"
                      + IsDlgButtonChecked(h, 103) + "/" + IsDlgButtonChecked(h, 106);
         File.AppendAllText(site + ".events", row + "\n");
+      }
+      if (msg == WM_TIMER && site == "A" && File.Exists("rename") && !File.Exists("renamed")) {
+        if (SetWindowText(h, "GS second document")) File.WriteAllText("renamed", "1");
       }
       if (msg == WM_TIMER && (parent.HasExited || elapsed.Elapsed.TotalSeconds > 90 || File.Exists("done"))) {
         DestroyWindow(h);

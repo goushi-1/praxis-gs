@@ -9,7 +9,7 @@ import time
 _SETTLE = .130
 
 from desktop_task import TaskError, View, check, digest, nc, _native_error, _timeout
-from desktop_flow import _journal
+from desktop_flow import _plan_journal
 
 
 def _write(win, mode, data, tokens, records, mark):
@@ -51,6 +51,7 @@ def _write(win, mode, data, tokens, records, mark):
 
     try:
         with win._guard(False) as guard:
+            win._dispatch_identity()
             guard()
             task.counts["native_batches"] += 1
             with task.timed("native_batch"):
@@ -115,6 +116,7 @@ def _text_rows(entries):
 
 
 def _text_value(view, row):
+    view._require_global()
     q = dict(id=row["id"], role="textfield", name=row["name"])
     if row["within"] is not None:
         q["within"] = {"name":row["within"]}
@@ -129,7 +131,6 @@ def _text_value(view, row):
 
 def native_renames(win, entries, checkpoint, *, apply=False, timeout_ms=5000):
     """For independent, already confirmed plain text leaves, never opaque rich text."""
-    win.verify()
     rows = _text_rows(entries)
     _timeout(timeout_ms)
     check(not apply or timeout_ms > 130, "timeout too short to verify a plain edit", "timeout")
@@ -137,21 +138,22 @@ def native_renames(win, entries, checkpoint, *, apply=False, timeout_ms=5000):
     if not apply:
         view = win.inspect(timeout_ms=timeout_ms)
         return dict(status="planned", matches=[_text_value(view,r) == r["old"] for r in rows], writes=0)
-    check(win.task.write and not win.task.paused, "task paused or read-only", "permission")
     plan = digest(["text-v1", win.scope, win.title, win.depth, rows])
-    with _journal(checkpoint, plan) as (records, mark):
+    with _plan_journal(win, checkpoint, plan) as (records, mark, pending, confirm):
+        win.verify()
+        check(win.hwnd not in win.task._virtualized, "visible rows cannot identify batch targets", "unavailable")
         current = win.inspect(timeout_ms=timeout_ms) if records else None
-        todo, tokens = [], []
+        todo, tokens, observed = [], [], set()
         for row in rows:
             token = digest(row["id"])
             if records.get(token):
                 check(_text_value(current,row) == row["new"], "previous step diverged, never replay", "unknown",
                       delivery="unknown", recheck_before_retry=True)
-                if records[token] != "done":
-                    mark(token, "done")
+                observed.add(token)
             else:
                 todo.append(row)
                 tokens.append(token)
+        confirm(observed)
         receipt = dict(observations=0,field_reads=0)
         if todo:
             data = dict(rows=todo, depth=win.depth, title=win.title, timeout=timeout_ms)
@@ -347,6 +349,8 @@ def _direct_edit(win, where, old, new, guard, timeout_ms, saving, delivery):
             return 0
 
     payload = dict(rows=[dict(row, old=old, new=new, proof=before["proof"])])
+    win._dispatch_identity()
+    guard()
     task._observations.pop(win.hwnd, None)
     win.latest = None
     win._subroots.clear()
@@ -442,6 +446,14 @@ class FieldPanel:
         self._proof = proof
         return {t["id"]:t["value"] for t in items}
 
+    def _confirm_field(self, row, expected):
+        """Bind an explicit ID to the independently sampled control and ancestor runtime IDs."""
+        check(row in self._rows, "target not in the pinned panel", "unavailable")
+        item = _fields(self.win, [row])[0]
+        check(item["proof"] == self._proof[self._rows.index(row)] and item["value"] == expected,
+              "editor identity or value changed", "window_changed")
+        return item
+
 
 class CheckboxPanel:
     """An explicit list of auto-checkboxes on one verified window. Reads do not mutate."""
@@ -531,31 +543,29 @@ class CheckboxPanel:
 
     def set(self, desired, checkpoint, *, apply=False):
         w = self.win
-        w.verify()
         check(type(desired) in (tuple,list) and len(desired) == len(self.handles)
               and all(type(v) is bool for v in desired) and type(apply) is bool, "one boolean per target")
         wants = tuple(desired)
         if not apply:
             return dict(status="planned", before=self.read(), desired=wants, writes=0)
-        check(w.task.write and not w.task.paused, "task paused or read-only", "permission")
         plan = digest(["checks-v1",w.scope,w.title,self._identity,wants])
-        with _journal(checkpoint,plan) as (records,mark):
+        with _plan_journal(w, checkpoint, plan) as (records, mark, pending, confirm):
             before = self.values
             # Refresh transient thread focus before a new command. The DLL compares the
             # full fresh ticket (including focus) under lease and after each write.
             self.read()
-            rows, tokens = [], []
+            rows, tokens, observed = [], [], set()
             for i,(h,t,want) in enumerate(zip(self.handles,self._tickets,wants)):
                 token = digest(h)
                 if records.get(token):
                     check(t["checked"] == want, "previous checkbox diverged", "unknown",
                           delivery="unknown", recheck_before_retry=True)
-                    if records[token] != "done":
-                        mark(token,"done")
+                    observed.add(token)
                 else:
                     check(t["checked"] == before[i], "checkbox changed before update","window_changed")
                 rows.append(dict(hwnd=h,target=t,want=want))
                 tokens.append(token)
+            confirm(observed)
             if self.values == wants:
                 for token in tokens:
                     if records.get(token) != "done":

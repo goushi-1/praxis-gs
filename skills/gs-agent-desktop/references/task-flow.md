@@ -183,6 +183,8 @@ if initial == expected:
 - 首次读数可以来自原生 `delivered_verified` 且范围是 `element_value`、值严格相等的动作回执。其余情况重新查询，允许在首次匹配前读到旧值。每次都重新按窗口、唯一性、父链运行时标识和值独立核验，第一次匹配后至少等 130 毫秒才发起最终查询，避免把查询本身的耗时算入稳定观察。局部写入验证的超时须大于 130 毫秒，并预留查询时间。除前文限定的原生单项原值复查外，出现回滚、意外值、目标替换或超时时暂停并检查状态。只轮询读取，禁止补发。此检查只代表采样时的控件状态，自动保存、素材关联或持久化须独立验证。
 - `task.metrics()` 的 `receipt_reads`、`field_reads` 分别统计单项回执采信和局部读取。原生批次的 `native_receipt_reads`、`native_field_reads`（字段数）、`native_field_queries`（局部查询次数）、`native_snapshots`（整窗观察次数） 单独统计。批次内耗时可看 `native_preflight`、`native_dispatch` 和 `native_verify`。它们已计入批次总时间，原生派发本身包含焦点监测和原生回读。
 
+虚拟列表里使用 `field_panel=panel` 时，先独立确认应用为目标分配了稳定且不随行复用的自动化 ID。用同一个 `win` 和精确的 `role="textfield"`、`id`、`name` 及可选具名祖先创建 `panel = FieldPanel(win, [q])`。将该对象传给 `win.capability` 和 `win.perform`，仅限后台 `set_value`，提供 `plain=True`、预期旧值和新值。两处都会重新检查整窗里的目标、独立 UIA 读取的旧值、控件及祖先的运行时身份。回调后再核对，写入后仍须稳定回读。面板不提供写权限。若列表会复用同一控件和祖先来显示另一条记录，或无法核实应用的标识约定，请保持只读。批处理不接受面板作为虚拟行的验收凭据。
+
 ### 经授权的后台批处理
 
 ```python
@@ -263,6 +265,8 @@ report = batch(win, steps, checkpoint, apply=True, on_failure="pause")
 
 `checkpoint` 选用当前项目独立文件。计划可包含 `id`、`needs`（仅依赖前项）、`where`、`verb`、`value`、`timeout_ms`、`mode`。纯文本用 `old`、`plain=True`，其他动作包括等待均需 `observe` 和 `expect`。进入编辑等临时步骤可设 `persistent=False`，最终验收只跳过这些明确声明的临时状态。默认遇错暂停。`skip` 只跳过未派发且不涉及权限、窗口身份或输入冲突的步骤，未满足依赖的步骤不能执行。`limit` 限制本次写入数。
 
+批次开始前检查所有步骤。单次观察的 `ref_id` 和 `observation` 只用于本次只读投影和过滤，禁止放入 `where`、`observe` 或 `expect`。等待步骤也受此限制，队尾有非法条件时整批零派发，不建立检查点。
+
 批次报告的 `items` 记录已完成步骤，`failures` 保留每项错误，`checkpoints` 按步骤 ID 列出已持久化的 `pending` 或 `done`。写入检查点失败时停止，即使指定了 `skip`。报告中的 `writes` 统计本次实际派发次数，包含送达未知的尝试。回读旧检查点和无需发送的步骤不增加次数。
 
 最终整窗读取失败、快照不完整或验收比较抛错时，`final_error` 单独保留错误信息，`invalid` 列出未能通过验收的持久步骤。即使所有步骤都是临时状态，仍要求整窗读取完整。实际写入后最终验收失败，`delivery` 为 `acknowledged`，已有的 `unknown` 优先保留。直接调用也会暂停任务。先只读核对界面和检查点，确认后执行 `task.resume(inspected=True)`，再按原计划续做。新建队列无法解除暂停。
@@ -272,6 +276,8 @@ report = batch(win, steps, checkpoint, apply=True, on_failure="pause")
 - 步骤失败（`failure`，包括跳过失败项后仍未完成）或最终验收失败（`invalid`）会终止队列并暂停任务，抛出 `batch_paused`。先核实实际效果与检查点，再显式恢复任务。
 - 仅因达到主动设置的写入上限（`limit`）且计划还有剩余步骤时，队列以 `batch_limit` 停止，防止依赖项提前执行。单纯达到上限不会把任务标记为失败暂停。若其他窗口仍有未确认的保存，则必须先核实它们。恰好在最后一步达到上限且验收成功时正常完成。
 - 两种队列错误均通过 `TaskError.info["batch"]` 保留批次报告。`completed` 只包含此前完整结束的队列步骤。使用原计划和原检查点续做，先完成批次再安排依赖步骤。
+
+恢复 `batch`、`native_renames` 或 `CheckboxPanel.set` 时，只要读到 `pending`，当前任务立即暂停写入，能力查询报告 `unknown`。仍可独立读取状态。旧值未变、读取失败或身份不明均不能证明没有送达。此时仅调用 `task.resume(inspected=True)` 无法解锁。核实后在队列外直接提交同一路径、同一计划的恢复请求。先逐项从应用重读全部未决结果，全部匹配并写入 `done` 后才允许执行尚未尝试的步骤。新任务需要先恢复原检查点，系统不会在其他目录自动搜索历史计划。
 
 同一检查点持锁执行。只写计划摘要、步骤摘要、待确认和已完成状态。先持久化待确认，再发送。恢复时使用原计划、原进程实例和同一窗口，按实际状态核对。已成功或可能送达的步骤都不重放。应用重启、外部改名、旧值或计划变化时重新审查，禁止删除检查点后盲目重跑。最后重新观察整窗验收。检查点不包含明文，摘要仍应作为项目数据保护。
 
