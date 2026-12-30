@@ -31,8 +31,19 @@ class InactiveWindows {
   [DllImport(U)] static extern void PostQuitMessage(int code);
   [DllImport(U)] static extern IntPtr SetTimer(IntPtr h,IntPtr id,uint period,IntPtr fn);
   [DllImport(U)] static extern uint IsDlgButtonChecked(IntPtr h,int id);
-  const uint WM_ACTIVATE = 6, WM_COMMAND = 273, WM_TIMER = 275, WM_DESTROY = 2;
-  const uint BS_AUTOCHECKBOX = 3, BS_AUTO3STATE = 6;
+  [DllImport(U)] static extern bool CheckDlgButton(IntPtr h, int id, uint state);
+  [StructLayout(LayoutKind.Sequential)] struct Rect { public int x, y, r, b; }
+  [StructLayout(LayoutKind.Sequential)] struct DrawItem {
+    public uint type, id, item, action, state;
+    public IntPtr window, dc;
+    public Rect rect;
+    public UIntPtr data;
+  }
+  [DllImport(U)] static extern bool DrawFrameControl(IntPtr dc, ref Rect r, uint type, uint state);
+  [DllImport(U, CharSet=CharSet.Unicode)] static extern int DrawText(IntPtr dc, string text, int n, ref Rect rect, uint format);
+  static readonly Dictionary<IntPtr,string> buttons = new Dictionary<IntPtr,string>();
+  const uint WM_DRAWITEM = 43, WM_ACTIVATE = 6, WM_COMMAND = 273, WM_TIMER = 275, WM_DESTROY = 2;
+  const uint BS_AUTOCHECKBOX = 3, BS_AUTO3STATE = 6, BS_3STATE = 5, BS_OWNERDRAW = 11;
   const int SW_SHOWNOACTIVATE = 4;
   static readonly Dictionary<IntPtr,string> sites = new Dictionary<IntPtr,string>();
   static readonly Handler handler = ProcessMsg;
@@ -44,8 +55,21 @@ class InactiveWindows {
     if (sites.TryGetValue(h, out site)) {
       if (msg == WM_ACTIVATE && (w.ToInt64() & 65535) != 0)
         File.WriteAllText(site + ".activated", "1");
-      if (msg == WM_COMMAND && (w.ToInt64() >> 16) == 0 && l != IntPtr.Zero)
-        File.AppendAllText(site + ".events", w.ToInt64() + "/" + IsDlgButtonChecked(h, 102) + "\n");
+      if (msg == WM_DRAWITEM && w.ToInt64() == 105) {
+        var draw = (DrawItem)Marshal.PtrToStructure(l, typeof(DrawItem));
+        DrawFrameControl(draw.dc, ref draw.rect, 4, 16);
+        DrawText(draw.dc, "Drawn", -1, ref draw.rect, 37);
+        File.WriteAllText(site + ".drawn", "1");
+        return new IntPtr(1);
+      }
+      if (msg == WM_COMMAND && (w.ToInt64() >> 16) == 0 && l != IntPtr.Zero) {
+        if (w.ToInt64() == 106)
+          CheckDlgButton(h, 106, IsDlgButtonChecked(h, 106) == 1 ? 0u : 1u);
+        // Log both the low word and actual sender, including the two buttons numbered 104.
+        string row = w.ToInt64() + "/" + buttons[l] + "/" + IsDlgButtonChecked(h, 102) + "/"
+                     + IsDlgButtonChecked(h, 103) + "/" + IsDlgButtonChecked(h, 106);
+        File.AppendAllText(site + ".events", row + "\n");
+      }
       if (msg == WM_TIMER && (parent.HasExited || elapsed.Elapsed.TotalSeconds > 90 || File.Exists("done"))) {
         DestroyWindow(h);
         return IntPtr.Zero;
@@ -63,12 +87,12 @@ class InactiveWindows {
     IntPtr module = GetModuleHandle(null);
     var c = new ClassInfo { fn = handler, module = module, name = "GsControls", brush = new IntPtr(6) };
     if (RegisterClass(ref c) == 0) return 2;
-    string[] names = { "Count", "Preview", "Three states", "Duplicate", "Another" };
-    uint[] styles = { 0, BS_AUTOCHECKBOX, BS_AUTO3STATE, 0, 0 };
-    int[] ids = { 101, 102, 103, 104, 104 };
+    string[] names = { "Count", "Preview", "Three states", "Duplicate", "Another", "Drawn", "Manual", "Same", "Same" };
+    uint[] styles = { 0, BS_AUTOCHECKBOX, BS_AUTO3STATE, 0, 0, BS_OWNERDRAW, BS_3STATE, 0, 0 };
+    int[] ids = { 101, 102, 103, 104, 104, 105, 106, 107, 107 };
     for (int i = 0; i < 2; i++) {
       string site = i == 0 ? "A" : "B";
-      IntPtr h = CreateWindowEx(0, c.name, "GS test", 0x00c80000, 32+300*i, 50, 275, 235,
+      IntPtr h = CreateWindowEx(0, c.name, "GS test", 0x00c80000, 32+300*i, 50, 275, 365,
                                 IntPtr.Zero, IntPtr.Zero, module, IntPtr.Zero);
       if (h == IntPtr.Zero) return 3;
       sites.Add(h, site);
@@ -76,7 +100,10 @@ class InactiveWindows {
         var ctl = CreateWindowEx(0, "BUTTON", names[j], 0x50010000u + styles[j], 10, 8+33*j,
                                  190, 29, h, new IntPtr(ids[j]), module, IntPtr.Zero);
         if (ctl == IntPtr.Zero) return 4;
+        buttons.Add(ctl, site + "-" + names[j]);
       }
+      CheckDlgButton(h, 103, 2);
+      CheckDlgButton(h, 106, 2);
       ShowWindow(h, SW_SHOWNOACTIVATE);
       if (SetTimer(h, new IntPtr(1), 120, IntPtr.Zero) == IntPtr.Zero) return 5;
       File.WriteAllText(site + ".hwnd", h.ToInt64().ToString());

@@ -1,43 +1,122 @@
 diff --git a/crates/core/src/actions/action_request.rs b/crates/core/src/actions/action_request.rs
-index 2b52409..2643a84 100644
+index 2b52409..19c8de6 100644
 --- a/crates/core/src/actions/action_request.rs
 +++ b/crates/core/src/actions/action_request.rs
-@@ -14,6 +14,9 @@ pub struct ActionRequest {
+@@ -14,6 +14,11 @@ pub struct ActionRequest {
      pub(crate) verified_point: Option<Point>,
      #[serde(skip)]
      pub(crate) expected_process: Option<crate::ProcessIdentity>,
 +    // Praxis GS: explicit window + PID for the opt-in Windows control entry only.
 +    #[serde(skip)]
 +    pub gs_window: Option<(u32, u32)>,
++    #[serde(skip)]
++    pub gs_name: Option<String>,
      #[serde(skip)]
      pub typing_mode: TypingMode,
  }
-@@ -30,6 +33,7 @@ impl ActionRequest {
+@@ -30,6 +35,8 @@ impl ActionRequest {
              policy: InteractionPolicy::headless(),
              timeout_ms: None,
              verified_point: None,
 +            gs_window: None,
++            gs_name: None,
              expected_process: None,
              typing_mode: TypingMode::default(),
          }
-@@ -41,6 +45,7 @@ impl ActionRequest {
+@@ -41,6 +48,8 @@ impl ActionRequest {
              policy: InteractionPolicy::focus_fallback(),
              timeout_ms: None,
              verified_point: None,
 +            gs_window: None,
++            gs_name: None,
              expected_process: None,
              typing_mode: TypingMode::default(),
          }
-@@ -52,6 +57,7 @@ impl ActionRequest {
+@@ -52,6 +61,8 @@ impl ActionRequest {
              policy: InteractionPolicy::headed(),
              timeout_ms: None,
              verified_point: None,
 +            gs_window: None,
++            gs_name: None,
              expected_process: None,
              typing_mode: TypingMode::default(),
          }
+diff --git a/crates/core/src/actions/post_action.rs b/crates/core/src/actions/post_action.rs
+index 656f338..c6d83f9 100644
+--- a/crates/core/src/actions/post_action.rs
++++ b/crates/core/src/actions/post_action.rs
+@@ -122,10 +122,13 @@ fn run_readback_action(
+ ) -> Result<ActionResult, AdapterError> {
+     let action = request.action.clone();
+     let deadline = lease.deadline();
+-    let before = matches!(action, Action::TypeText(_) | Action::Toggle)
++    // Only the dedicated GS mixed-state entry supplies a scoped Toggle.
++    // Never lower that absolute target to a binary inversion.
++    let gs_mixed = request.gs_window.is_some() && matches!(action, Action::Toggle);
++    let before = (!gs_mixed && matches!(action, Action::TypeText(_) | Action::Toggle))
+         .then(|| adapter.get_live_element(handle, deadline).ok())
+         .flatten();
+-    if matches!(action, Action::Toggle)
++    if !gs_mixed && matches!(action, Action::Toggle)
+         && let Some(checked) = before.as_ref().and_then(checked)
+     {
+         request.action = if checked {
+@@ -145,6 +148,15 @@ fn run_readback_action(
+         }),
+         _ => None,
+     };
++    let satisfied = |current: &LiveElement| {
++        if gs_mixed {
++            use crate::tree::state::{CHECKED, INDETERMINATE, has_state};
++            let states = &current.state.states;
++            current.states_complete.then(|| has_state(states, INDETERMINATE) && !has_state(states, CHECKED))
++        } else {
++            matches_postcondition(&action, before.as_ref(), expected_text.as_deref(), current)
++        }
++    };
+     let acknowledged = adapter.execute_action(handle, request, lease);
+     mark.dispatched();
+     let execution = acknowledged.map_err(settle_disposition).map(|mut result| {
+@@ -175,8 +187,7 @@ fn run_readback_action(
+     let mut changing = true;
+     while execution.is_ok()
+         && observed.as_ref().is_ok_and(|observed| {
+-            matches_postcondition(&action, before.as_ref(), expected_text.as_deref(), observed)
+-                == Some(false)
++            satisfied(observed) == Some(false)
+         })
+         && (settle_deadline.remaining() > settle
+             || (drains && changing && deadline.remaining() > settle))
+@@ -193,12 +204,7 @@ fn run_readback_action(
+                 let details = error.details.get_or_insert_with(|| serde_json::json!({}));
+                 if let Some(details) = details.as_object_mut() {
+                     details.insert("post_state".into(), serde_json::json!(observed.state));
+-                    if let Some(satisfied) = matches_postcondition(
+-                        &action,
+-                        before.as_ref(),
+-                        expected_text.as_deref(),
+-                        &observed,
+-                    ) {
++                    if let Some(satisfied) = satisfied(&observed) {
+                         details.insert("postcondition_satisfied".into(), satisfied.into());
+                     }
+                 }
+@@ -210,12 +216,7 @@ fn run_readback_action(
+         Ok(observed) => observed,
+         Err(error) => return replaced::target_replaced_or_error(result, error),
+     };
+-    let verified = matches_postcondition(
+-        &action,
+-        before.as_ref(),
+-        expected_text.as_deref(),
+-        &observed,
+-    );
++    let verified = satisfied(&observed);
+     let physical_text_mismatch = verified == Some(false) && typed_by_keys(&action, &result);
+     if verified.is_none() || physical_text_mismatch {
+         let reason = if physical_text_mismatch {
 diff --git a/crates/core/src/commands/execute_by_ref.rs b/crates/core/src/commands/execute_by_ref.rs
-index 82009ef..2d5000a 100644
+index 82009ef..dc8aa99 100644
 --- a/crates/core/src/commands/execute_by_ref.rs
 +++ b/crates/core/src/commands/execute_by_ref.rs
 @@ -34,6 +34,17 @@ pub fn execute_with_timeout(
@@ -58,36 +137,39 @@ index 82009ef..2d5000a 100644
  ) -> Result<Value, AppError> {
      let ExecuteByRefArgs {
          ref_id,
-@@ -46,6 +57,7 @@ pub fn execute_with_timeout(
+@@ -46,6 +57,8 @@ pub fn execute_with_timeout(
          policy: caller_policy,
          timeout_ms,
          verified_point: None,
 +        gs_window,
++        gs_name: None,
          expected_process: None,
          typing_mode: crate::actions::TypingMode::default(),
      };
 diff --git a/crates/core/src/context/mod.rs b/crates/core/src/context/mod.rs
-index 9468c51..1db0d04 100644
+index 9468c51..e65a8fa 100644
 --- a/crates/core/src/context/mod.rs
 +++ b/crates/core/src/context/mod.rs
-@@ -218,6 +218,7 @@ impl CommandContext {
+@@ -218,6 +218,8 @@ impl CommandContext {
              policy: self.policy_with_base(base),
              timeout_ms: None,
              verified_point: None,
++            gs_name: None,
 +            gs_window: None, // Praxis GS: normal requests retain upstream dispatch.
              expected_process: None,
              typing_mode: crate::actions::TypingMode::default(),
          }
 diff --git a/crates/core/src/ref_action/mod.rs b/crates/core/src/ref_action/mod.rs
-index eaf0fd3..d8fd930 100644
+index eaf0fd3..dc9b146 100644
 --- a/crates/core/src/ref_action/mod.rs
 +++ b/crates/core/src/ref_action/mod.rs
-@@ -78,6 +78,15 @@ pub(crate) fn dispatch_resolved_landing(
+@@ -78,6 +78,16 @@ pub(crate) fn dispatch_resolved_landing(
      lease: &crate::InteractionLease,
      resolved: Option<NativeHandle>,
  ) -> Result<ref_action_dispatched::DispatchedAction, AppError> {
 +    // A qualified reference from a different window in the same process is not interchangeable.
 +    if let Some((hwnd, pid)) = request.gs_window {
++        request.gs_name = target.entry.identity.name.clone();
 +        let id = format!("w-{hwnd}");
 +        if target.entry.source.source_window_id.as_deref() != Some(id.as_str())
 +            || target.entry.process.pid.get() != pid
@@ -113,15 +195,15 @@ index a27b297..167a017 100644
          && !crate::ref_action::ref_action_poll::is_permanent_error(&error.code)
  }
 diff --git a/crates/ffi/src/commands/execute_by_ref_timeout.rs b/crates/ffi/src/commands/execute_by_ref_timeout.rs
-index 3ec73ae..b46221a 100644
+index 3ec73ae..d549228 100644
 --- a/crates/ffi/src/commands/execute_by_ref_timeout.rs
 +++ b/crates/ffi/src/commands/execute_by_ref_timeout.rs
-@@ -27,6 +27,39 @@ pub unsafe extern "C" fn ad_execute_by_ref_timeout(
+@@ -27,12 +27,68 @@ pub unsafe extern "C" fn ad_execute_by_ref_timeout(
      policy: i32,
      timeout_ms: i64,
      out: *mut *mut c_char,
 +) -> AdResult {
-+    unsafe { execute_impl(adapter, ref_id, action, policy, timeout_ms, out, None) }
++    unsafe { execute_impl(adapter, ref_id, Some(action), policy, timeout_ms, out, None) }
 +}
 +
 +/// Praxis GS. A window-scoped button/checkbox request. Always headless.
@@ -140,7 +222,28 @@ index 3ec73ae..b46221a 100644
 +) -> AdResult {
 +    unsafe {
 +        execute_impl(
-+            adapter, ref_id, action, AdPolicyKind::Headless as i32, -1, out, Some((hwnd, pid)),
++            adapter, ref_id, Some(action), AdPolicyKind::Headless as i32, -1, out, Some((hwnd, pid)),
++        )
++    }
++}
++
++/// Set only a confirmed native automatic three-state checkbox to indeterminate.
++/// This is a distinct operation, never a generic one-step toggle.
++///
++/// # Safety
++/// The same pointer and lifetime requirements as ad_execute_by_ref apply.
++#[cfg(target_os = "windows")]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn ad_gs_set_mixed_v1(
++    adapter: *const AdAdapter,
++    ref_id: *const c_char,
++    hwnd: u32,
++    pid: u32,
++    out: *mut *mut c_char,
++) -> AdResult {
++    unsafe {
++        execute_impl(
++            adapter, ref_id, None, AdPolicyKind::Headless as i32, -1, out, Some((hwnd, pid)),
 +        )
 +    }
 +}
@@ -148,7 +251,7 @@ index 3ec73ae..b46221a 100644
 +unsafe fn execute_impl(
 +    adapter: *const AdAdapter,
 +    ref_id: *const c_char,
-+    action: *const AdAction,
++    action: Option<*const AdAction>,
 +    policy: i32,
 +    timeout_ms: i64,
 +    out: *mut *mut c_char,
@@ -156,13 +259,39 @@ index 3ec73ae..b46221a 100644
  ) -> AdResult {
      guard_non_null!(out, c"out is null");
      unsafe { *out = ptr::null_mut() };
-@@ -74,6 +107,13 @@ pub unsafe extern "C" fn ad_execute_by_ref_timeout(
+     trap_panic(|| {
+         guard_non_null!(adapter, c"adapter is null");
+-        guard_non_null!(action, c"action is null");
++        if let Some(action) = action {
++            guard_non_null!(action, c"action is null");
++        }
+         let timeout_ms = match decode_ref_action_timeout(timeout_ms) {
+             Ok(timeout_ms) => timeout_ms,
+             Err(err) => {
+@@ -66,7 +122,13 @@ pub unsafe extern "C" fn ad_execute_by_ref_timeout(
+             }
+         };
+
+-        let core_action = match unsafe { action_from_c(&*action) } {
++        // The Toggle preflight checks whether this element is toggleable. A
++        // scoped Toggle must be handled in gs_control or denied, without fallback.
++        let decoded = match action {
++            Some(raw) => unsafe { action_from_c(&*raw) },
++            None => Ok(agent_desktop_core::Action::Toggle),
++        };
++        let core_action = match decoded {
+             Ok(a) => a,
+             Err(msg) => {
+                 set_last_error(&AdapterError::new(ErrorCode::InvalidArgs, msg));
+@@ -74,6 +136,15 @@ pub unsafe extern "C" fn ad_execute_by_ref_timeout(
              }
          };
 
 +        if let Some((window, pid)) = gs_window {
 +            use agent_desktop_core::Action;
-+            if window == 0 || pid == 0 || !matches!(core_action, Action::Click | Action::Check | Action::Uncheck) {
++            if window == 0 || pid == 0 || (action.is_some()
++                && !matches!(core_action, Action::Click | Action::Check | Action::Uncheck))
++            {
 +                set_last_error(&AdapterError::new(ErrorCode::InvalidArgs, "expected a window, PID and control action"));
 +                return AdResult::ErrInvalidArgs;
 +            }
@@ -170,7 +299,7 @@ index 3ec73ae..b46221a 100644
          let caller_ip = caller_policy.to_interaction_policy();
 
          let adapter_ref = crate::adapter::acquire_adapter!(adapter);
-@@ -88,7 +128,7 @@ pub unsafe extern "C" fn ad_execute_by_ref_timeout(
+@@ -88,7 +159,7 @@ pub unsafe extern "C" fn ad_execute_by_ref_timeout(
 
          let scope = crate::commands::mutating_command_scope!(context, "execute_by_ref");
 
@@ -179,7 +308,7 @@ index 3ec73ae..b46221a 100644
              agent_desktop_core::commands::execute_by_ref::ExecuteByRefArgs {
                  ref_id: &ref_str,
                  action: core_action,
-@@ -97,6 +137,7 @@ pub unsafe extern "C" fn ad_execute_by_ref_timeout(
+@@ -97,6 +168,7 @@ pub unsafe extern "C" fn ad_execute_by_ref_timeout(
              timeout_ms,
              adapter_ref.inner.as_ref(),
              &context,
@@ -208,11 +337,11 @@ index 51f9c07..c8a5d19 100644
                  let steps = click_steps(element, request.policy, deadline)?;
 diff --git a/crates/windows/src/actions/gs_control.rs b/crates/windows/src/actions/gs_control.rs
 new file mode 100644
-index 0000000..3ed48ed
+index 0000000..cedd945
 --- /dev/null
 +++ b/crates/windows/src/actions/gs_control.rs
-@@ -0,0 +1,227 @@
-+//! Praxis GS. A scoped alternative for inactive native controls only.
+@@ -0,0 +1,324 @@
++//! Praxis GS. Scoped, verified dispatch for native Windows controls.
 +//! No input injection, focus calls, replays, or application-name exceptions.
 +//! Runs after the canonical by-ref preflight, inside the interaction lease.
 +use super::chain::{after_delivery, poll_until};
@@ -231,16 +360,16 @@ index 0000000..3ed48ed
 +use windows_sys::Win32::Foundation::HWND;
 +use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 +use windows_sys::Win32::UI::WindowsAndMessaging::{
-+    BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_CHECKBOX, BS_DEFPUSHBUTTON,
-+    BS_PUSHBUTTON, BS_TYPEMASK, GA_ROOT, GUITHREADINFO, GUI_CARETBLINKING, GWL_STYLE, GW_CHILD,
-+    GetAncestor, GetClassNameW, GetDlgCtrlID, GetDlgItem, GetForegroundWindow, GetGUIThreadInfo,
++    BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_3STATE, BS_AUTO3STATE, BS_AUTOCHECKBOX, BS_CHECKBOX, BS_DEFPUSHBUTTON,
++    BS_OWNERDRAW, BS_PUSHBUTTON, BS_TYPEMASK, GA_ROOT, GUITHREADINFO, GUI_CARETBLINKING, GWL_STYLE, GW_CHILD,
++    GetAncestor, GetClassNameW, GetDlgCtrlID, GetForegroundWindow, GetWindowTextW, GetGUIThreadInfo,
 +    GetParent, GetWindow, GetWindowLongW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GW_HWNDNEXT,
 +    SBS_SIZEBOX, SBS_VERT, SB_LINEDOWN, SB_LINEUP, WM_COMMAND, WM_VSCROLL, WS_CHILD,
 +};
 +
 +fn refused() -> AdapterError {
 +    AdapterError::new(ErrorCode::PolicyDenied,
-+        "Cannot prove a focus-preserving route for this inactive control")
++        "Cannot prove a focus-preserving route for this control")
 +        .with_disposition(DeliverySemantics::not_delivered())
 +}
 +
@@ -261,30 +390,64 @@ index 0000000..3ed48ed
 +    unsafe { IsWindowVisible(h) != 0 && IsWindowEnabled(h) != 0 }
 +}
 +
-+// A parent may use only the low word of WM_COMMAND. Reject collisions even
-+// when GetDlgItem happens to return the desired child. Bound the walk if the
-+// sibling list keeps changing while it is being inspected.
-+fn unique_id(root: HWND, control: HWND, id: i32) -> bool {
++// Compare the cached native button caption to the snapshot and live UIA name.
++// Ignore accelerator markers but preserve doubled ampersands. Never use a
++// caption to look up a different HWND when a check fails.
++fn caption(h: HWND) -> Option<String> {
++    let mut buf = [0; 512];
++    let n = unsafe { GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32) };
++    if n <= 0 || n as usize >= buf.len() - 1 { return None; }
++    let raw = String::from_utf16(&buf[..n as usize]).ok()?;
++    let mut chars = raw.chars().peekable();
++    let mut text = String::new();
++    while let Some(ch) = chars.next() {
++        if ch == '&' {
++            if chars.peek() != Some(&'&') { continue; }
++            chars.next();
++        }
++        text.push(ch);
++    }
++    (!text.trim().is_empty()).then_some(text)
++}
++
++// Only exact 16-bit collisions are eligible. Reject truncated IDs, stale
++// siblings and incomplete walks. Never select the first child by ID.
++fn siblings(root: HWND, child: HWND, id: i32) -> Result<Vec<HWND>, AdapterError> {
 +    let mut h = unsafe { GetWindow(root, GW_CHILD) };
++    let mut peers = Vec::new();
 +    let mut seen = false;
 +    for _ in 0..1024 {
-+        if h.is_null() { return seen; }
-+        if unsafe { GetDlgCtrlID(h) } as u16 == id as u16 {
-+            if seen || h != control { return false; }
-+            seen = true;
++        if h.is_null() { return if seen { Ok(peers) } else { Err(refused()) }; }
++        let value = unsafe { GetDlgCtrlID(h) };
++        if value as u16 == id as u16 {
++            if value != id { return Err(refused()); }
++            if h == child {
++                if seen { return Err(refused()); }
++                seen = true;
++            } else {
++                peers.push(h);
++            }
 +        }
 +        h = unsafe { GetWindow(h, GW_HWNDNEXT) };
 +    }
-+    false
++    Err(refused())
++}
++
++fn special_style(style: i32) -> bool {
++    matches!(style & BS_TYPEMASK, BS_3STATE | BS_AUTO3STATE | BS_OWNERDRAW)
 +}
 +
 +struct Target {
 +    root: NativeWindow,
++    parent: NativeWindow,
 +    child: NativeWindow,
 +    thread: (u32, u32),
 +    id: i32,
 +    style: i32,
 +    class: String,
++    thread_active: bool,
++    name: Option<String>,
++    peers: Vec<HWND>,
 +}
 +
 +fn thread_info(tid: u32) -> Result<GUITHREADINFO, AdapterError> {
@@ -301,32 +464,55 @@ index 0000000..3ed48ed
 +impl Target {
 +    fn validate(&self) -> Result<(), AdapterError> {
 +        let root = self.root.hwnd as HWND;
++        let parent = self.parent.hwnd as HWND;
 +        let h = self.child.hwnd as HWND;
 +        self.root.ensure_owned(self.root.hwnd)?;
 +        self.child.ensure_owned(self.child.hwnd)?;
 +        let state = thread_info(self.thread.0)?;
-+        // Only a direct, unique standard control. Never reach into a dialog's
-+        // sibling, a nested form, a menu loop, a drag, or a disabled owner.
++        // A property sheet hosts controls in a child dialog. Only allow one
++        // verified dialog level and address the actual notification receiver.
++        if parent != root {
++            self.parent.ensure_owned(self.parent.hwnd)?;
++            if self.name.is_none() || !visible(parent) || owner(parent) != self.thread
++                || class(parent) != "#32770" || class(root) != "#32770"
++                || unsafe { GetParent(parent) != root || GetAncestor(parent, GA_ROOT) != root
++                    || GetWindowLongW(parent, GWL_STYLE) & WS_CHILD as i32 == 0 }
++            { return Err(refused()); }
++        }
 +        if owner(root) != self.thread || owner(h) != self.thread || root == h
 +            || !visible(root) || !visible(h) || !(1..=65535).contains(&self.id)
-+            || !state.hwndActive.is_null() || !state.hwndFocus.is_null()
++            || (self.thread_active && state.hwndActive != root)
++            || (!self.thread_active && (!state.hwndActive.is_null() || !state.hwndFocus.is_null()))
 +            || !state.hwndCapture.is_null() || state.flags & !GUI_CARETBLINKING != 0
 +            || self.style & WS_CHILD as i32 == 0 || self.class != class(h)
-+            || !unique_id(root, h, self.id)
++            || siblings(parent, h, self.id)? != self.peers
 +            || unsafe {
-+                GetParent(h) != root || GetAncestor(h, GA_ROOT) != root
-+                || GetDlgCtrlID(h) != self.id || GetDlgItem(root, self.id) != h
++                GetParent(h) != parent || GetAncestor(h, GA_ROOT) != root
++                || GetDlgCtrlID(h) != self.id
 +                || GetWindowLongW(h, GWL_STYLE) != self.style || IsIconic(root) != 0
 +                || GetForegroundWindow() == root
 +            }
 +        { return Err(refused()); }
++        if let Some(name) = &self.name {
++            if !self.class.eq_ignore_ascii_case("Button") || caption(h).as_ref() != Some(name) {
++                return Err(refused());
++            }
++            for &peer in &self.peers {
++                if owner(peer) != self.thread || !class(peer).eq_ignore_ascii_case("Button")
++                    || unsafe { GetParent(peer) != parent }
++                    || caption(peer).is_none_or(|other| other == *name)
++                { return Err(refused()); }
++            }
++        } else if !self.peers.is_empty() {
++            return Err(refused());
++        }
 +        Ok(())
 +    }
 +
 +    fn notify(&self, message: u32, param: usize, deadline: Deadline) -> Result<(), AdapterError> {
 +        self.validate()?;
 +        deadline.ensure_remaining()?;
-+        send(&self.root, message, param, self.child.hwnd, deadline)?;
++        send(&self.parent, message, param, self.child.hwnd, deadline)?;
 +        Ok(())
 +    }
 +
@@ -334,26 +520,29 @@ index 0000000..3ed48ed
 +        self.notify(WM_COMMAND, self.id as usize | ((BN_CLICKED as usize) << 16), deadline)
 +    }
 +
-+    fn check(&self, element: &UIAElement, want: bool, deadline: Deadline) -> Result<ActionStep, AdapterError> {
++    fn check(&self, element: &UIAElement, want: isize, deadline: Deadline) -> Result<ActionStep, AdapterError> {
 +        let kind = self.style & BS_TYPEMASK;
-+        if !matches!(kind, BS_CHECKBOX | BS_AUTOCHECKBOX) { return Err(refused()); }
++        let tri = matches!(kind, BS_3STATE | BS_AUTO3STATE);
++        if !(tri || matches!(kind, BS_CHECKBOX | BS_AUTOCHECKBOX))
++            || (want == 2 && kind != BS_AUTO3STATE)
++        { return Err(refused()); }
 +        let read = || read_one(element, TreeProperty::ToggleState).number();
 +        self.validate()?;
 +        let before = send(&self.child, BM_GETCHECK, 0, 0, deadline)?;
-+        if !matches!(before, 0 | 1) || read() != Some(before as i32) { return Err(refused()); }
-+        if before == want as isize {
++        if !(matches!(before, 0 | 1) || (tri && before == 2)) || read() != Some(before as i32) { return Err(refused()); }
++        if before == want {
 +            return Ok(DeliveryOutcome::Satisfied.step(super::chain::ALREADY_LABEL));
 +        }
-+        // BS_CHECKBOX delegates the change to its parent. For BS_AUTOCHECKBOX,
++        // Manual styles delegate the change to their parent. For automatic styles,
 +        // set the requested state before BN_CLICKED as the control itself would.
 +        // Once a write was attempted, never issue a compensating click or retry.
 +        self.validate()?;
 +        if send(&self.child, BM_GETCHECK, 0, 0, deadline)? != before { return Err(refused()); }
-+        if kind == BS_AUTOCHECKBOX {
++        if matches!(kind, BS_AUTOCHECKBOX | BS_AUTO3STATE) {
 +            self.validate()?;
 +            deadline.ensure_remaining()?;
 +            send(&self.child, BM_SETCHECK, want as usize, 0, deadline)?;
-+            if send(&self.child, BM_GETCHECK, 0, 0, deadline).map_err(after_delivery)? != want as isize {
++            if send(&self.child, BM_GETCHECK, 0, 0, deadline).map_err(after_delivery)? != want {
 +                return Err(after_delivery(refused()));
 +            }
 +            self.click(deadline).map_err(after_delivery)?;
@@ -362,8 +551,13 @@ index 0000000..3ed48ed
 +        }
 +        let reached = poll_until(deadline, Duration::from_millis(600), || read() == Some(want as i32));
 +        let verified = reached && send(&self.child, BM_GETCHECK, 0, 0, deadline)
-+            .map_err(after_delivery)? == want as isize;
-+        Ok(DeliveryOutcome::from_delivery(true, verified).step("Win32.CheckNotification"))
++            .map_err(after_delivery)? == want;
++        if !verified {
++            return Err(after_delivery(AdapterError::new(
++                ErrorCode::ActionFailed, "Native and UIA checkbox readback did not confirm the target",
++            )));
++        }
++        Ok(DeliveryOutcome::from_delivery(true, true).step("Win32.CheckNotification"))
 +    }
 +}
 +
@@ -376,13 +570,29 @@ index 0000000..3ed48ed
 +        || element.0.get_process_id().ok() != Some(pid)
 +        || !visible(root) || unsafe { GetAncestor(root, GA_ROOT) != root || IsIconic(root) != 0 }
 +    { return Err(refused()); }
++    let mixed = matches!(request.action, Action::Toggle);
 +    if unsafe { GetWindow(root, GW_CHILD) }.is_null() {
-+        return Ok(None);
++        return if mixed { Err(refused()) } else { Ok(None) };
 +    }
 +    let active = thread_info(thread.0)?.hwndActive;
-+    if active == root { return Ok(None); }
-+    if !active.is_null() || element.0.is_enabled().ok() != Some(true)
-+    { return Err(refused()); }
++    if !active.is_null() && active != root { return Err(refused()); }
++    // Keep the original route for ordinary active-thread controls. Special
++    // controls must never become generic toggles or ambiguous ID lookups.
++    if active == root && !mixed {
++        let raw: isize = match element.0.get_native_window_handle() {
++            Ok(value) => value.into(),
++            Err(_) => return Ok(None),
++        };
++        let h = raw as HWND;
++        if !class(h).eq_ignore_ascii_case("Button") {
++            return Ok(None);
++        }
++        let parent = unsafe { GetParent(h) };
++        if !special_style(unsafe { GetWindowLongW(h, GWL_STYLE) })
++            && (parent.is_null() || siblings(parent, h, unsafe { GetDlgCtrlID(h) })?.is_empty())
++        { return Ok(None); }
++    }
++    if element.0.is_enabled().ok() != Some(true) { return Err(refused()); }
 +    let role = element.0.get_control_type().map_err(|_| refused())?;
 +    let automation_id = element.0.get_automation_id().map_err(|_| refused())?;
 +    let arrow = match (role, automation_id.as_str()) {
@@ -411,10 +621,25 @@ index 0000000..3ed48ed
 +        element.0.get_native_window_handle().map_err(|_| refused())?.into()
 +    };
 +    let h = raw as HWND;
++    let style = unsafe { GetWindowLongW(h, GWL_STYLE) };
++    let id = unsafe { GetDlgCtrlID(h) };
++    let parent = unsafe { GetParent(h) };
++    if parent.is_null() || owner(parent) != thread || unsafe { GetAncestor(h, GA_ROOT) != root } {
++        return Err(refused());
++    }
++    let peers = siblings(parent, h, id)?;
++    let name = if !peers.is_empty() || (arrow.is_none() && special_style(style)) {
++        let original = request.gs_name.as_deref().ok_or_else(refused)?;
++        if original.trim().is_empty() || element.0.get_name().ok().as_deref() != Some(original) {
++            return Err(refused());
++        }
++        Some(original.to_owned())
++    } else { None };
 +    let target = Target {
 +        root: NativeWindow::of(root as isize, element).ok_or_else(refused)?,
++        parent: NativeWindow::of(parent as isize, element).ok_or_else(refused)?,
 +        child: NativeWindow::of(raw, element).ok_or_else(refused)?,
-+        thread, id: unsafe { GetDlgCtrlID(h) }, style: unsafe { GetWindowLongW(h, GWL_STYLE) },
++        thread, id, style, name, peers, thread_active: active == root,
 +        class: class(h),
 +    };
 +    target.validate()?;
@@ -429,10 +654,11 @@ index 0000000..3ed48ed
 +        return Err(refused());
 +    }
 +    match (&request.action, role) {
-+        (Action::Check | Action::Uncheck, ControlType::CheckBox) => {
-+            target.check(element, matches!(request.action, Action::Check), deadline).map(Some)
++        (Action::Check | Action::Uncheck | Action::Toggle, ControlType::CheckBox) => {
++            let want = if mixed { 2 } else { isize::from(matches!(request.action, Action::Check)) };
++            target.check(element, want, deadline).map(Some)
 +        }
-+        (Action::Click, ControlType::Button) if matches!(target.style & BS_TYPEMASK, BS_PUSHBUTTON | BS_DEFPUSHBUTTON) => {
++        (Action::Click, ControlType::Button) if matches!(target.style & BS_TYPEMASK, BS_PUSHBUTTON | BS_DEFPUSHBUTTON | BS_OWNERDRAW) => {
 +            target.click(deadline)?;
 +            Ok(Some(DeliveryOutcome::from_delivery(true, false).step("Win32.ButtonNotification")))
 +        }

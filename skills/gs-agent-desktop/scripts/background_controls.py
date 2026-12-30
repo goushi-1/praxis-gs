@@ -81,20 +81,21 @@ def plan(exe, window, app, actions, independent):
     return resolve_targets(snap, window, app, actions)
 
 
-def resolve_targets(snap, window, app, actions):
+def resolve_targets(snap, window, app, actions, *, native_tristate=False):
     """Validate the whole observation before preparing any action."""
     require(snap["complete"] is True and snap["window"]["id"] == window and snap["app"] == app,
             "incomplete snapshot or wrong window/app")
     sid = snap["snapshot_id"]
     require(re.fullmatch(r"s[a-z0-9]+", sid), "invalid snapshot id")
-    targets = {(CONTROLS[cmd][0], name): [] for cmd, name in actions}
+    kinds = {**CONTROLS, "mixed": ("checkbox", "Toggle")} if native_tristate else CONTROLS
+    targets = {(kinds[cmd][0], name): [] for cmd, name in actions}
     for node in walk(snap["tree"]):
         key = (node.get("role"), node.get("name"))
         if key in targets:
             targets[key].append(node)
     seen, jobs, results = set(), [], []
     for i, (cmd, name) in enumerate(actions):
-        role, capability = CONTROLS[cmd]
+        role, capability = kinds[cmd]
         matches = targets[role, name]
         require(len(matches) == 1, f"target {i}: missing or ambiguous")
         node = matches[0]
@@ -105,7 +106,9 @@ def resolve_targets(snap, window, app, actions):
         states = node.get("states", [])
         available = node.get("available_actions", [])
         require(isinstance(available, list) and capability in available and isinstance(states, list)
-                and not {"disabled", "offscreen", "hidden", "mixed", "indeterminate"}.intersection(states),
+                and not {"disabled", "offscreen", "hidden"}.intersection(states)
+                and (not {"mixed", "indeterminate"}.intersection(states)
+                     or (native_tristate and role == "checkbox" and "checked" not in states)),
                 f"target {i}: unavailable or indeterminate")
         # An absent state list alone does not prove that a checkbox is clear.
         if cmd == "check" and "checked" in states:
@@ -117,7 +120,7 @@ def resolve_targets(snap, window, app, actions):
 
 
 def outcome(cmd, data):
-    require(data["action"] == cmd, "wrong action")
+    require(data["action"] == ("toggle" if cmd == "mixed" else cmd), "wrong action")
     delivery = data["disposition"]["delivery"]
     if cmd == "click":
         require(delivery in ("delivered_verified", "delivered_unverified"), "uncertain click")
@@ -129,7 +132,7 @@ def outcome(cmd, data):
         and step.get("verified") is True for step in data.get("steps", []))
     require((delivery == "delivered_verified" or already) and post["role"] == "checkbox"
             and post["enabled"] is True and post["offscreen"] is False and isinstance(states, list)
-            and not {"mixed", "indeterminate"}.intersection(states)
+            and bool({"mixed", "indeterminate"}.intersection(states)) == (cmd == "mixed")
             and ("checked" in states) == (cmd == "check"), "unconfirmed checkbox state")
     return "already_in_state" if already else "state_verified"
 

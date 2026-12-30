@@ -56,19 +56,43 @@ class InactiveWindowTests(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "inactive native window"):
                             module.check_background_window(f"w-{hwnd}")
                     verify()
-                    for verb, name, event in (("click", "Count", "101/0"), ("check", "Preview", "102/1"),
-                                              ("uncheck", "Preview", "102/0")):
+                    # Log each notification's actual source (lParam), not just its ID.
+                    # Both windows start with the automatic and manual tri-state boxes mixed.
+                    sequence = (
+                        ("click", "Count", 101, "0/2/2"),
+                        ("check", "Preview", 102, "1/2/2"),
+                        ("uncheck", "Preview", 102, "0/2/2"),
+                        ("check", "Three states", 103, "0/1/2"),
+                        ("mixed", "Three states", 103, "0/2/2"),
+                        ("mixed", "Three states", None, "0/2/2"),
+                        ("uncheck", "Three states", 103, "0/0/2"),
+                        ("mixed", "Three states", 103, "0/2/2"),
+                        ("check", "Manual", 106, "0/2/1"),
+                        ("uncheck", "Manual", 106, "0/2/0"),
+                        ("click", "Duplicate", 104, "0/2/0"),
+                        ("click", "Another", 104, "0/2/0"),
+                        ("click", "Drawn", 105, "0/2/0"),
+                    )
+                    for verb, name, control, states in sequence:
                         for side, hwnd in windows.items():
                             out = api.single(f"w-{hwnd}", exe.name, verb, name, apply=True, expected_pid=proc.pid)
                             outcome = "verify_effect" if verb == "click" else "state_verified"
+                            if control is None:
+                                outcome = "already_in_state"
+                            else:
+                                expected[side].append(f"{control}/{side}-{name}/{states}")
                             self.assertEqual(out, {"apply": True, "results": [outcome]})
-                            expected[side].append(event)
                             verify()
-                    for verb, name in (("click", "Duplicate"), ("check", "Three states")):
-                        out = api.single(f"w-{windows['A']}", exe.name, verb, name, apply=True, expected_pid=proc.pid)
+                    for side in windows:
+                        self.assertTrue((root / f"{side}.drawn").is_file())
+                    for name in ("Preview", "Manual"):
+                        out = api.single(f"w-{windows['A']}", exe.name, "mixed", name, apply=True, expected_pid=proc.pid)
                         self.assertIn("POLICY_DENIED", out.get("error", ""))
-                        self.assertTrue(out["recheck_before_retry"])
                         verify()
+                    out = api.single(f"w-{windows['A']}", exe.name, "click", "Same", apply=True, expected_pid=proc.pid)
+                    self.assertIn("ambiguous", out.get("error", ""))
+                    self.assertFalse(out["recheck_before_retry"])
+                    verify()
                 finally:
                     (root / "done").touch()
                     proc.wait(timeout=8)
@@ -138,6 +162,7 @@ class NativeControlTests(unittest.TestCase):
         self.assertEqual(data[:2], b"MZ")
         self.assertIn(b"ad_gs_snapshot_window_v1", data)
         self.assertIn(b"ad_gs_execute_control_v1", data)
+        self.assertIn(b"ad_gs_set_mixed_v1", data)
         for filename in ("LICENSE", "THIRD-PARTY-NOTICES.txt", "COPYRIGHT-library.html"):
             self.assertTrue((base / filename).is_file())
 
@@ -176,6 +201,42 @@ class NativeControlTests(unittest.TestCase):
         self.assertEqual(scoped.call_count, 3)
         self.assertEqual(self.lib.ad_free_string.call_count, 6)
         self.guard.assert_not_called()
+        self.act.assert_not_called()
+        self.cli.assert_not_called()
+
+    def test_mixed_requires_bundled_state_confirmation_and_never_falls_back(self):
+        other = self.scoped(direct=True)
+        api = self.enterContext(module.NativeControls())
+        tri = self.snap["tree"]["children"][1]
+        tri["states"] = ["indeterminate"]
+        self.direct.side_effect = self.reply("snapshot", self.snap)
+        special = self.lib.ad_gs_set_mixed_v1
+        normal = self.lib.ad_gs_execute_control_v1
+
+        def request(client, verb, apply=True):
+            return client.single("w-9", "Demo.exe", verb, "Sound", apply=apply, expected_pid=120)
+
+        self.assertFalse(request(other, "mixed")["recheck_before_retry"])
+        self.assertFalse(request(other, "check")["recheck_before_retry"])
+        self.assertEqual(request(api, "mixed", False)["results"], ["planned"])
+        special.assert_not_called()
+        normal.side_effect = self.reply("execute_by_ref", checked())
+        self.assertEqual(request(api, "check")["results"], ["state_verified"])
+        tri["states"] = ["checked"]
+        reply = checked()
+        reply["action"] = "toggle"
+        for states in ([], ["checked"], ["checked", "mixed"], ["indeterminate"]):
+            reply["post_state"]["states"] = states
+            special.side_effect = self.reply("execute_by_ref", reply)
+            out = request(api, "mixed")
+            if states == ["indeterminate"]:
+                self.assertEqual(out["results"], ["state_verified"])
+            else:
+                self.assertTrue(out["recheck_before_retry"])
+                self.assertIn("unconfirmed", out["error"])
+        self.assertEqual(special.call_count, 4)
+        self.assertEqual(special.call_args.args[:4], (1234, b"@s1:e3", 9, 120))
+        normal.assert_called_once()
         self.act.assert_not_called()
         self.cli.assert_not_called()
 

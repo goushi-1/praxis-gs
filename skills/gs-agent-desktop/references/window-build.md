@@ -6,10 +6,10 @@ CC Switch 安装整个技能目录。对 Windows x64 Python 3.11+，直接使用
 
 | 项目 | 内容 |
 | --- | --- |
-| 文件 | `bin/windows-x64/gs_agent_window.dll`，5,652,992 字节，Windows x64，未签名 |
-| SHA-256 | `a882636b981ac188421a5c93f7d8388197a6d0d0e6ed7444330c1cfc40bde15f` |
+| 文件 | `bin/windows-x64/gs_agent_window.dll`，5,657,088 字节，Windows x64，未签名 |
+| SHA-256 | `f47e67c6c8b9c1eaee05f16bbf59a5a3a1a309d337c1da169a4cf3c9e8e2e8ca` |
 | 快照补丁 SHA-256 | `48d90d5959d89a4975f18d69212e47843e8af4894706fb8209c91c28f7dd7b97` |
-| 控件补丁 SHA-256 | `12c54ac7bb510db621203484bd99c160d355f1326a7e6b57202370c58ab1e3b7` |
+| 控件补丁 SHA-256 | `e63c76dc0e48f7e0debf9420412b1c2fa9b95eba8f4282705d7e1e583a0c2a28` |
 | 基线 | Vercel agent-desktop 1.4.1，Rust 1.89.0 MSVC，`release-ffi` |
 | 许可和修改 | [Apache 2.0](../bin/windows-x64/LICENSE) · [修改与依赖声明](../bin/windows-x64/THIRD-PARTY-NOTICES.txt) · [Rust 标准库声明](../bin/windows-x64/COPYRIGHT-library.html) |
 
@@ -30,9 +30,11 @@ AdResult ad_gs_snapshot_window_v1(const struct AdAdapter *adapter, uint32_t hwnd
 ```c
 AdResult ad_gs_execute_control_v1(const struct AdAdapter *adapter, const char *ref_id,
     const struct AdAction *action, uint32_t hwnd, uint32_t pid, char **out);
+AdResult ad_gs_set_mixed_v1(const struct AdAdapter *adapter, const char *ref_id,
+    uint32_t hwnd, uint32_t pid, char **out);
 ```
 
-只接受带快照标识的引用、非零窗口 ID 与进程号，动作限定为点击、勾选和取消勾选。沿用上游按引用执行的目标解析、可操作性检查、交互锁和超时。窗口与引用来源不符时拒绝，不自动滚动寻找不可见控件。输出的释放方式与快照相同。
+只接受带快照标识的引用、非零窗口 ID 与进程号，通用动作入口仅接受点击、勾选和取消勾选。`mixed` 使用独立入口明确设置自动三态框为混合状态，不循环切换。沿用上游按引用执行的目标解析、可操作性检查、交互锁和超时。窗口与引用来源不符时拒绝，不自动滚动寻找不可见控件。输出的释放方式与快照相同。
 
 每次遍历重新判断根元素。UI Automation 报告框架为 `Win32`、根窗口有原生句柄、根窗口和首个子窗口都属于提供该元素的进程时，使用上游已有的批量请求按元素读取本次遍历需要的属性。无需维护应用名、标题或窗口类清单。没有子窗口、信息不足、进程不符或其他框架时沿用上游的提供程序判断。
 
@@ -40,17 +42,19 @@ AdResult ad_gs_execute_control_v1(const struct AdAdapter *adapter, const char *r
 
 ### 后台操作的限制
 
-在含原生子窗口的界面上，上游动作有时会使非活动窗口短暂进入前台。随包 DLL 在派发时读取[线程状态](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getguithreadinfo)。目标为该线程的活动窗口，或没有原生子窗口时，继续走上游后台路径。另一个顶层窗口在线程内活动时仍拒绝。
+在含原生子窗口的界面上，上游动作有时会使非活动窗口短暂进入前台。随包 DLL 在派发时读取[线程状态](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getguithreadinfo)。线程内另一个顶层窗口活动时拒绝。目标在线程内活动时，普通控件保留上游路径，三态框、同编号按钮和自绘按钮仍需额外验证。没有原生子窗口时不支持 `mixed`。
 
-线程没有活动窗口、键盘焦点、捕获或菜单交互时，才检查以下例外。必须是同进程实例、同线程、可见且启用的直接子控件，窗口未最小化，控件编号唯一且能定位回同一句柄。每次通知前重新检查。未按软件名、标题或语言放行。
+下表适用于目标线程没有活动窗口和键盘焦点的情形，以及上述需要额外验证的按钮。要求目标窗口在系统后台、未最小化、无捕获或菜单交互，控件同进程实例、同线程、可见且启用。通常只接受直接子控件。对名称可验证的特殊按钮，允许属性页多一层直属的 `#32770` 子对话框，外层也须为 `#32770`。每次通知前重查父子关系、控件句柄、编号、样式和同编号的兄弟控件。
 
 | 控件 | 派发和核对方式 |
 | --- | --- |
-| 普通或默认按钮 | 只向直接父窗口发送一次 [BN_CLICKED](https://learn.microsoft.com/en-us/windows/win32/controls/bn-clicked)。返回 `verify_effect` 后独立核对应用结果。 |
+| 普通、默认或可验证的自绘按钮 | 自绘按钮要求原生 `Button`、[BS_OWNERDRAW 样式](https://learn.microsoft.com/en-us/windows/win32/controls/button-styles)及可核实的名称。只向直接父窗口发送一次 [BN_CLICKED](https://learn.microsoft.com/en-us/windows/win32/controls/bn-clicked)。返回 `verify_effect` 后独立核对应用结果。 |
 | 手动或自动二态复选框 | 比对 UI Automation 与原生状态。手动型由父窗口处理通知，自动型先用 [BM_SETCHECK](https://learn.microsoft.com/en-us/windows/win32/controls/bm-setcheck) 设置状态再通知。双重读回一致才报告 `state_verified`。 |
+| 自动或手动三态框 | 区分未选、选中、混合。`BS_AUTO3STATE` 支持 `check`、`uncheck` 和 `mixed`。`BS_3STATE` 只支持前两项，由应用处理一次通知。两种读回须一致，已处于目标状态时不发通知。 |
+| 同一父窗口下编号重复的按钮 | 需快照、实时可访问名称和原生标题能唯一确定同一个 `Button`，并核实同编号的其他按钮。`BN_CLICKED` 以子窗口句柄作为 `lParam`，不按编号猜测目标。应用可能只使用编号，因此还要核对相邻控件和实际效果。 |
 | 垂直滚动条行箭头 | 沿 UI Automation 父链确认标准滚动条，向直接父窗口发送一次 [WM_VSCROLL](https://learn.microsoft.com/en-us/windows/win32/controls/wm-vscroll)。独立核对滚动位置。 |
 
-不切前台、不移动鼠标、不模拟按键。应用处理通知时仍可能主动弹窗或激活，操作期间要监测前台事件。未知、超时或部分完成均先核对实际结果，不回滚或再点一次。禁用、三态、嵌套或自绘控件不在例外范围内。其他摘要的自建库、官方 DLL 和批处理脚本沿用 Python 的保守检查。
+不切前台、不移动鼠标、不模拟按键。应用处理通知时仍可能主动弹窗或激活，操作期间要监测前台事件。未知、超时或部分完成均先核对实际结果，不回滚或再点一次。禁用、身份不明、编号和名称均相同、无法验证的嵌套和纯画布绘制区域不走该路径。其他摘要的自建库、官方 DLL 和批处理脚本沿用 Python 的保守检查。
 
 ## 可选构建
 
@@ -60,7 +64,7 @@ AdResult ad_gs_execute_control_v1(const struct AdAdapter *adapter, const char *r
 $ErrorActionPreference = 'Stop'
 $patch = (Resolve-Path -LiteralPath '.\scripts\window_snapshot.patch').Path
 $controls = (Resolve-Path -LiteralPath '.\scripts\inactive_controls.patch').Path
-if ((Get-FileHash -LiteralPath $controls).Hash -ne '12C54AC7BB510DB621203484BD99C160D355F1326A7E6B57202370C58AB1E3B7') { throw 'Unexpected control patch' }
+if ((Get-FileHash -LiteralPath $controls).Hash -ne 'E63C76DC0E48F7E0DEBF9420412B1C2FA9B95EBA8F4282705D7E1E583A0C2A28') { throw 'Unexpected control patch' }
 $src = Join-Path $buildRoot 'agent-desktop'
 if (Test-Path -LiteralPath $src) { throw 'Use a fresh build directory' }
 git -c core.autocrlf=false clone --depth 1 --branch v1.4.1 --single-branch https://github.com/vercel-labs/agent-desktop.git $src
@@ -121,33 +125,29 @@ with NativeControls.from_window_build(dll_path, sha256=pinned_sha256) as desktop
 
 同一台 Windows x64 电脑，原版为未修改的 agent-desktop 1.4.1 Windows EXE。每次启动两个进程，分别按窗口 ID 取得新快照和按完整引用执行一个后台动作。随包 DLL 使用本页列出的 SHA-256，在同一 Python 进程内复用已初始化的适配器。比较整条调用路径，包含新快照、动作及上游交互锁。未计入应用启动、适配器初始化、预热或外部读回时间。
 
-### 常规后台操作
+### 真实软件对照
 
-每款软件开两个同名窗口，交替操作。准备阶段的辅助窗口在计时前解除临时前台保护并退出。操作时两个目标均为各自线程内的活动窗口，系统前台另有窗口。两轮对调顺序，各项每版共 24 次，包含两个方向。单位为毫秒，降幅按中位数计算，P95 取从小到大第 23 个样本。
+每项都开两个同名窗口交替操作。7-Zip 和字符映射表跑两轮，第二轮对调版本顺序。Windows 文件属性使用系统的 `SHMultiFileProperties`，每个属性页选择两个只读标志不同的临时文件。两版从相同状态执行勾选和取消勾选，另行恢复混合状态。最后取消属性页，核实文件属性未提交。
 
 | 后台操作 | 原版中位数 | 随包中位数 | 耗时降幅 | 原版 P95 | 随包 P95 | 原版正确 | 随包正确 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 字符映射表点击滚动箭头 | 888.3 | 463.7 | 47.8% | 938.5 | 486.6 | 24/24 | 24/24 |
-| 字符映射表切换高级查看 | 944.1 | 427.8 | 54.7% | 1099.2 | 452.9 | 24/24 | 24/24 |
-| 7-Zip 切换压缩共享文件 | 1620.0 | 584.6 | 63.9% | 1770.2 | 634.5 | 24/24 | 24/24 |
+| 7-Zip 切换压缩共享文件 | 1613.9 | 584.9 | 63.8% | 1979.5 | 608.8 | 24/24 | 24/24 |
+| 字符映射表点击滚动箭头 | 890.8 | 473.3 | 46.9% | 1026.2 | 516.1 | 24/24 | 24/24 |
+| 字符映射表切换高级查看 | 947.9 | 428.0 | 54.8% | 1035.1 | 470.8 | 24/24 | 24/24 |
+| Windows 文件属性的只读三态框 | 822.4 | 433.5 | 47.3% | 900.1 | 452.7 | 12/12 | 12/12 |
 
-两版均为 72/72。逐次独立读取滚动位置、勾选状态、展开高度、邻近控件和另一窗口。72 组同目标配对中随包调用均较快。应用启动时记录到目标进入前台。配对操作及预热期间，系统前台事件和 13,867 次轮询均未发现目标进入前台，未观察到剪贴板变化。
+单位为毫秒。P95 取排序后第 ⌈0.95 × 样本数⌉ 个值，降幅按未取整的中位数计算。两版均为 84/84，随包版在 84 组配对中均较快。逐次独立核对状态或滚动位置、相邻控件和另一窗口。结果包括进程启动方式和适配器复用带来的差异，不能单独归因于本次补丁。
 
-### 旧版会拒绝的非活动窗口
+应用启动时可能进入前台。准备阶段的辅助程序在计时前解除临时保护并退出。一次 7-Zip 准备过程未确认解锁，未派发操作，重新准备后完成该轮。完成的对照中，前台事件和 15,205 次轮询（含预热及组间状态恢复）均未检测到目标进入前台。
 
-另开两组同名窗口，将独立测试窗口留在前台。目标线程自然失去活动窗口和键盘焦点。每次先核对旧版随包入口（摘要以 `029cc89e` 开头）明确拒绝、未派发且状态未变，再用本版执行相同请求。正式操作中旧版拒绝 36 次，本版 36/36 正确。
+### 非活动窗口与控件专项
 
-| 操作 | 本版中位数（毫秒） | 正确次数 |
-| --- | ---: | ---: |
-| 字符映射表点击滚动箭头 | 466.1 | 12/12 |
-| 字符映射表切换高级查看 | 432.2 | 12/12 |
-| 7-Zip 切换压缩共享文件 | 598.2 | 12/12 |
-
-这组测试的前台事件和 2,983 次轮询未发现目标进入前台。另一次非活动窗口对照中，官方 EXE 首次预热勾选 7-Zip 时状态正确，但出现一次目标前台事件。操作前后的前台句柄相同，单靠前后对比会漏报。当场停止这组对照，未将其混入常规计时。以上数据仅覆盖本机测试的控件，应用仍可能自行激活或打开新窗口。
+- 在两个线程均无活动窗口的系统属性页上，随包 DLL 另行执行 16 次，全部正确，中位数 441.0 毫秒。监测到 0 次目标激活。此前一次补测在第 3 次操作前后发现系统前台句柄变化，状态读回正确且未记录到目标激活，但无法确认变化原因，已停止该轮并单独记录。
+- 同进程同名的两个 Win32 测试窗口实际处理绘制和通知。18 次状态变化或点击、2 次同状态请求和 6 次预期拒绝均符合预期，未观察到目标激活或误操作另一窗口。此项覆盖手动和自动三态框、同编号不同名按钮、自绘按钮、同编号同名冲突以及不支持的混合态请求。重复编号和自绘按钮的结果来自测试窗口，尚未在第三方应用中验证。
 
 ### 可选的 Windows 回归测试
 
-在仓库根目录、可交互的 Windows x64 桌面上运行。使用系统的 .NET Framework 4.x C# 编译器在临时目录构建两个同进程、同名的测试窗口。测试检查通知次数、相邻窗口、勾选状态和窗口激活消息，还会检查重复编号和三态框会被拒绝。默认测试发现会跳过这项实机测试。
+在仓库根目录、可交互的 Windows x64 桌面上运行。使用系统的 .NET Framework 4.x C# 编译器在临时目录构建两个同进程、同名的测试窗口。测试检查通知次数、相邻窗口、勾选状态和窗口激活消息，覆盖三态框、同编号不同名按钮及实际自绘的按钮，同时检查歧义目标和不支持的混合态请求会被拒绝。默认测试发现会跳过这项实机测试。
 
 ```powershell
 $previous = $env:GS_DESKTOP_LIVE_TEST
