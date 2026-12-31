@@ -15,7 +15,7 @@ if __name__ == "__main__":
     # Also work under python -I and when CC Switch links the whole skill.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from background_controls import CONTROLS, check_background_window, outcome, require, resolve_targets, walk
+from background_controls import CONTROLS, check_background_window, outcome, require, resolve_targets, scoped_nodes, walk
 
 
 # Only the bundled path gets the GS pin. Explicit DLL paths retain the upstream pin.
@@ -450,18 +450,15 @@ class NativeControls:
         hwnd = _check_owner(window, expected_pid)
         snap = self._read("snapshot", self._observe_window, hwnd)
         _check_owner(window, expected_pid)
-        require(snap["complete"] is True and snap["window"]["id"] == window and snap["app"] == app,
-                "incomplete snapshot or wrong window/app")
         return [dict(role=node["role"], name=node["name"], states=node.get("states", []))
-                for node in walk(snap["tree"]) if node.get("role") in ("button", "checkbox") and node.get("name")]
+                for node in scoped_nodes(snap, window, app)
+                if node.get("role") in ("button", "checkbox") and node.get("name")]
 
     def _snapshot_counts(self, window, app, pid, hwnd):
         snap = self._read("snapshot", self._observe_window, hwnd)
         _check_owner(window, pid)
-        require(snap["complete"] is True and snap["window"]["id"] == window and snap["app"] == app,
-                "incomplete snapshot or wrong window/app")
         counts = {}
-        for node in walk(snap["tree"]):
+        for node in scoped_nodes(snap, window, app):
             native = node.get("native_id") or {}
             role, label = node.get("role"), node.get("name")
             if role not in ("button", "checkbox") or not label or native.get("kind") != "automation_id":

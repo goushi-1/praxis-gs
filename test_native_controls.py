@@ -138,6 +138,44 @@ class InactiveWindowTests(unittest.TestCase):
             print("GS canvas plans",json.dumps(dict(stable=7,stale=2,dispatches=0,activations=0,
                                                        error=denied["error"])))
 
+    def test_manual_mixed_needs_all_names_even_when_snapshot_complete(self):
+        from test_desktop_readonly_review import ExactTitleWindows
+        with ExactTitleWindows.pair(self, nested_manual=True) as fixture:
+            task, root, proc, _, pair, a, b, _, finish = fixture
+            api = task.native
+
+            def states(wid):
+                view = task.backend.snapshot(int(wid[2:]), 32, None, 3000)
+                self.assertTrue(view["complete"] and view["window"]["id"] == wid)
+                return [bool({"mixed", "indeterminate"}.intersection(n.get("states", [])))
+                        for n in module.walk(view["tree"]) if n.get("name") == "Manual"]
+
+            def mixed(wid, apply):
+                return api.single(wid, pair[wid]["app"], "mixed", "Manual",
+                                  expected_pid=proc.pid, apply=apply)
+
+            self.assertEqual((states(a), states(b)), ([False], [False, False]))
+            compact = api._read("snapshot", api._observe_window, int(b[2:]))
+            self.assertTrue(compact["complete"] and compact["window"]["id"] == b)
+            nodes = list(module.walk(compact["tree"]))
+            self.assertEqual(sum(n.get("name") == "Manual" for n in nodes), 1)
+            self.assertTrue(any(n.get("children_count", 0) > len(n.get("children", [])) for n in nodes))
+            with patch.object(api, "_read", wraps=api._read) as calls:
+                ok = mixed(a, True)
+                preview = mixed(b, False)
+                refused = mixed(b, True)
+            after = states(a), states(b)
+            finish()
+            self.assertFalse(list(root.glob("*.events")))  # BM_SETCHECK can change state silently.
+            self.assertEqual(ok, dict(apply=True, results=["control_state_only"]))
+            self.assertEqual(after, ([True], [False, False]))
+            self.assertEqual([c.args[0] for c in calls.call_args_list],
+                             ["snapshot", "execute_by_ref", "snapshot", "snapshot"])
+            for row in (preview, refused):
+                self.assertEqual(row["results"], [])
+                self.assertIn("unexpanded", row["error"])
+                self.assertFalse(row["recheck_before_retry"])
+
     def test_bundled_win32_notifications(self):
         """A disposable process owns both windows and logs even transient WM_ACTIVATE."""
         import time
@@ -323,6 +361,8 @@ class InactiveWindowTests(unittest.TestCase):
                 finally:
                     (root / "done").touch()
                     proc.wait(timeout=8)
+                    for path in root.glob("*.activated"):
+                        print("GS fixture activation", path.stem, path.read_text().splitlines())
                 self.assertEqual(proc.returncode, 0)
                 self.assertFalse(list(root.glob("*.activated")))
 
@@ -1076,6 +1116,60 @@ class NativeControlTests(unittest.TestCase):
         self.assertEqual(self.lib.ad_free_string.call_count, 6)
         self.observe.assert_not_called()
         self.cli.assert_not_called()
+
+    def test_snapshot_veto_distinguishes_coverage_and_owner_before_dispatch(self):
+        self.scoped(direct=True)
+        api = self.enterContext(module.NativeControls())
+        cases = [
+            (dict(complete=False), "incomplete snapshot"),
+            (dict(complete=False, truncated=True), "truncated"),
+            (dict(complete=False, identity_unproven=True), "unproven"),
+            (dict(identity_unproven=True), "unproven"),
+            (dict(truncated=True), "truncated"),
+            (dict(window={"id": "w-8"}), "window mismatch"),
+            (dict(app="confidential.exe"), "app mismatch"),
+        ]
+        for change, reason in cases:
+            with self.subTest(reason=reason, keys=list(change)):
+                self.direct.side_effect = self.reply("snapshot", dict(self.snap, **change))
+                out = api.single("w-9", "Demo.exe", "mixed", "Sound", expected_pid=120, apply=True)
+                self.assertEqual(out["results"], [])
+                self.assertIn(reason, out["error"])
+                self.assertNotIn("confidential", out["error"])
+                self.assertFalse(out["recheck_before_retry"])
+        self.lib.ad_gs_set_mixed_v1.assert_not_called()
+        self.assertEqual(self.direct.call_count, len(cases))
+
+    def test_late_omitted_children_stop_single_and_discovery(self):
+        self.scoped(direct=True)
+        api = self.enterContext(module.NativeControls())
+        for edge in (dict(subtree_truncated=True), dict(children_count=1),
+                     dict(children_count=2, children=[button("Child")]),
+                     dict(children_count=-1), dict(children_count=True), dict(children_count="1")):
+            with self.subTest(edge=edge):
+                snap = dict(self.snap, tree=dict(children=[self.snap["tree"], edge]))
+                self.direct.side_effect = self.reply("snapshot", snap)
+                out = api.single("w-9", "Demo.exe", "check", "Sound", expected_pid=120, apply=True)
+                self.assertEqual(out["results"], [])
+                self.assertFalse(out["recheck_before_retry"])
+                with self.assertRaisesRegex(ValueError, "incomplete snapshot"):
+                    api.controls("w-9", "Demo.exe", expected_pid=120)
+                with self.assertRaisesRegex(ValueError, "incomplete snapshot"):
+                    api.targets("w-9", "Demo.exe", expected_pid=120)
+        self.lib.ad_gs_execute_control_v1.assert_not_called()
+        self.lib.ad_gs_surface_v1.assert_not_called()
+
+    def test_matching_child_count_still_allows_scoped_actions(self):
+        self.scoped(direct=True)
+        api = self.enterContext(module.NativeControls())
+        self.snap["tree"]["children_count"] = 2
+        self.snap["tree"]["children"][0]["children_count"] = 0
+        self.direct.side_effect = self.reply("snapshot", self.snap)
+        self.lib.ad_gs_execute_control_v1.side_effect = self.reply("execute_by_ref", checked())
+        out = api.single("w-9", "Demo.exe", "check", "Sound", expected_pid=120, apply=True)
+        self.assertEqual(out, dict(apply=True, results=["state_verified"]))
+        self.direct.assert_called_once()
+        self.lib.ad_gs_execute_control_v1.assert_called_once()
 
     def test_direct_rejects_stale_targets_and_ownership_changes(self):
         api = self.scoped(direct=True)

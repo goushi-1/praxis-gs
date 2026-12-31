@@ -238,6 +238,66 @@ class Receipts(unittest.TestCase):
         self.assertEqual((result["status"],result["delivery"]),("already","not_sent"))
         self.assertFalse(self.b.log or self.t.paused)
 
+    def test_input_before_first_review_sample_stops_without_replay(self):
+        self.b.active = 44
+        self.b.on_send = Mock(side_effect=TimeoutError)
+        observe = d.Receipt.observe
+
+        def interrupt(receipt, guard):
+            self.assertEqual(receipt.review_mode, "automatic")
+            self.b.tick += 1
+            return observe(receipt, guard)
+
+        with patch.object(d.Receipt, "observe", interrupt):
+            row = self.error("unknown", self.w.perform, MENU, "expand", mode="background",
+                             expect={"expanded": True})["receipt"]
+        self.assertEqual((row["effect"], row["delivery"], row["samples"]), ("unverified", "unknown", 0))
+        self.assertEqual((row["review_error"], row["review_conflict"]), ("input_conflict", "input_changed"))
+        self.assertEqual((row["input_source"], row["can_continue"], self.b.after), ("unknown", False, 0))
+        self.assertTrue(self.t.paused and self.t._unconfirmed_dispatch)
+        self.t.resume(inspected=True)
+        self.error("permission", self.resume, row)
+        stable = self.t.reconcile(row["action_id"])
+        self.assertEqual((stable["effect"], stable["delivery"]), ("verified", "unknown"))
+        self.assertGreaterEqual(stable["samples"], 2)
+        self.assertTrue(self.t.paused and self.t._unconfirmed_dispatch)
+        self.assertEqual(len(self.b.log), 1)
+
+    def test_unexpanded_sibling_is_readable_but_not_write_coverage(self):
+        self.b.active = 44
+        snapshot = self.b.snapshot
+
+        def limited(*args):
+            doc = snapshot(*args)
+            doc["tree"]["children"].append(widget("group", "More", "more", children_count=1))
+            return doc
+
+        with patch.object(self.b, "snapshot", limited):
+            view = self.w.inspect()
+            self.assertTrue(view.partial)
+            self.assertTrue(view.one({"id":"more"})["truncated"])
+            self.assertEqual(view.one(FIELD)["value"], "old-1")
+            self.assertEqual(self.w.capability(MENU, "expand", mode="background")["status"],
+                             "insufficient_evidence")
+            result = self.error("unavailable", self.w.perform, MENU, "expand", mode="background",
+                                expect={"expanded":True})
+            self.assertEqual(result["delivery"], "not_sent")
+            self.assertFalse(self.b.log)
+
+    def test_omitted_sibling_during_passive_review_cannot_verify(self):
+        self.b.active = 44
+        self.b.on_send = Mock(side_effect=TimeoutError)
+        self.b.on_read = lambda snap: snap["tree"]["children"].append(
+            widget("group", "More", "more", children_count=1))
+        row = self.error("unknown", self.w.perform, MENU, "expand", mode="background",
+                         expect={"expanded":True})["receipt"]
+        self.assertEqual((row["delivery"], row["effect"], row["review_error"]),
+                         ("unknown", "unverified", "unavailable"))
+        again = self.t.reconcile(row["action_id"])
+        self.assertEqual((again["effect"], again["review_error"]), ("unverified", "unavailable"))
+        self.assertTrue(self.t.paused and self.t._unconfirmed_dispatch)
+        self.assertEqual(len(self.b.log), 1)
+
     def test_background_review_stops_on_new_input_without_activation(self):
         self.b.active=44
         def lost():
@@ -762,7 +822,7 @@ class Receipts(unittest.TestCase):
 @unittest.skipUnless(sys.platform=="win32" and os.getenv("GS_DESKTOP_LIVE_TEST")=="1", "opt-in pair")
 class NativeReceipts(unittest.TestCase):
     """Only our temporary pair. Never inject a key or focus either window."""
-    def exercise(self, lost, *, handoff=False, fail_read=False):
+    def exercise(self, lost, *, handoff=False, fail_read=False, before_sample=False):
         from test_desktop_readonly_review import ExactTitleWindows
         with ExactTitleWindows.pair(self) as (task,root,_,_,pair,a,b,_,finish):
             win = task.attach_exact(pair[a])
@@ -771,8 +831,8 @@ class NativeReceipts(unittest.TestCase):
             send = task.backend.send
             sent = changed = False
             if handoff:
-                # Retain every real input change. Add a synthetic transition
-                # only after the first real post-send snapshot. No OS input.
+                # Preserve real ticks. An additional high bit models a change
+                # before or during the first passive read. No OS input.
                 tick = task.backend.input_tick
                 snapshot = task.backend.snapshot
 
@@ -785,7 +845,18 @@ class NativeReceipts(unittest.TestCase):
                             raise TimeoutError()
                     return result
 
-                self.enterContext(patch.object(task.backend,"snapshot",read))
+                if before_sample:
+                    observe = d.Receipt.observe
+
+                    def interrupt(receipt, guard):
+                        nonlocal changed
+                        self.assertTrue(sent and receipt.review_mode == "automatic")
+                        changed = True
+                        return observe(receipt, guard)
+
+                    self.enterContext(patch.object(d.Receipt, "observe", interrupt))
+                else:
+                    self.enterContext(patch.object(task.backend,"snapshot",read))
                 self.enterContext(patch.object(task.backend,"input_tick",lambda:tick()+(changed<<32)))
 
             def dispatch(*args):
@@ -828,6 +899,8 @@ class NativeReceipts(unittest.TestCase):
             if handoff:
                 self.assertTrue(changed)
                 self.assertEqual(row["effect"],"unverified")
+                if before_sample:
+                    self.assertEqual(row["samples"], 0)
                 self.assertEqual(row["review_error"],"timeout" if fail_read else "input_conflict")
                 self.assertEqual(row["review_conflict"],"input_changed")
             else:
@@ -842,6 +915,9 @@ class NativeReceipts(unittest.TestCase):
 
     def test_background_lost_return(self):
         self.exercise(True)
+
+    def test_lost_return_then_input_before_first_review_sample(self):
+        self.exercise(True, handoff=True, before_sample=True)
 
     def test_lost_return_then_input_during_review(self):
         self.exercise(True,handoff=True)

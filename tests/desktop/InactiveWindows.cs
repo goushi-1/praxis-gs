@@ -120,7 +120,8 @@ class InactiveWindows {
         File.AppendAllText(site + ".edits", GetWindowTextLengthW(editor) + "\n");
       }
       if (msg == WM_ACTIVATE && (w.ToInt64() & 65535) != 0)
-        File.WriteAllText(site + ".activated", "1");
+        // Preserve each WA_ACTIVE / WA_CLICKACTIVE, including transient activation.
+        File.AppendAllText(site + ".activated", (w.ToInt64() & 65535) + "\n");
       if (msg == WM_DRAWITEM && w.ToInt64() == 105) {
         var draw = (DrawItem)Marshal.PtrToStructure(l, typeof(DrawItem));
         DrawFrameControl(draw.dc, ref draw.rect, 4, 16);
@@ -208,7 +209,21 @@ class InactiveWindows {
       model.Add(h, 0u);
       File.WriteAllText(site + ".model", "0");
       CheckDlgButton(h, 103, 2);
-      CheckDlgButton(h, 106, 2);
+      bool nested = Array.IndexOf(args, "--nested-manual") >= 0;
+      CheckDlgButton(h, 106, nested ? 0u : 2u);
+      if (nested && site == "B") {
+        // The compact snapshot ends before the second manual checkbox.
+        IntPtr node = h;
+        for (int k = 0; k < 12; k++) {
+          node = CreateWindowEx(0, "BUTTON", "Nested" + k, 0x50000007u,
+                                0, k == 0 ? 525 : 0, 205, 19, node, new IntPtr(601+k), module, IntPtr.Zero);
+          if (node == IntPtr.Zero) return 16;
+        }
+        var other = CreateWindowEx(0, "BUTTON", "Manual", 0x50010000u + BS_3STATE,
+                                   0, 0, 180, 18, node, new IntPtr(888), module, IntPtr.Zero);
+        if (other == IntPtr.Zero) return 17;
+        buttons.Add(other, "B-other");
+      }
       ShowWindow(h, SW_SHOWNOACTIVATE);
       if (SetTimer(h, new IntPtr(1), 120, IntPtr.Zero) == IntPtr.Zero) return 5;
       File.WriteAllText(site + ".hwnd", h.ToInt64().ToString());

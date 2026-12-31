@@ -61,6 +61,29 @@ def walk(node):
         yield from walk(child)
 
 
+def omitted_children(node):
+    """A complete walk can still stop presenting descendants at its depth limit."""
+    if node.get("subtree_truncated"):
+        return True
+    if "children_count" not in node:
+        return False
+    count = node["children_count"]
+    return type(count) is not int or count != len(node.get("children", ()))
+
+
+def scoped_nodes(snap, window, app):
+    """Consume the whole iterator before trusting any match or count."""
+    owner = snap.get("window")
+    require(isinstance(owner, dict) and owner.get("id") == window, "snapshot window mismatch")
+    require(snap.get("app") == app, "snapshot app mismatch")
+    require(not snap.get("identity_unproven"), "incomplete snapshot (identity unproven)")
+    require(not snap.get("truncated"), "incomplete snapshot (truncated)")
+    require(snap.get("complete") is True, "incomplete snapshot")
+    for node in walk(snap["tree"]):
+        require(not omitted_children(node), "incomplete snapshot (unexpanded subtree)")
+        yield node
+
+
 def is_virtualized(record):
     return (record.get("virtualized") is True or record.get("visible_only") is True
             or not {"virtualized","virtualizing"}.isdisjoint(record.get("states") or ()))
@@ -68,14 +91,12 @@ def is_virtualized(record):
 
 def resolve_targets(snap, window, app, actions, *, native_tristate=False):
     """Validate the whole observation before preparing any action."""
-    require(snap["complete"] is True and snap["window"]["id"] == window and snap["app"] == app,
-            "incomplete snapshot or wrong window/app")
     sid = snap["snapshot_id"]
     require(re.fullmatch(r"s[a-z0-9]+", sid), "invalid snapshot id")
     kinds = {**CONTROLS, "mixed": ("checkbox", "Toggle")} if native_tristate else CONTROLS
     targets = {(kinds[cmd][0], name): [] for cmd, name in actions}
     require(not is_virtualized(snap), "virtualized snapshot cannot prove a unique name")
-    for node in walk(snap["tree"]):
+    for node in scoped_nodes(snap, window, app):
         require(not is_virtualized(node), "virtualized rows cannot prove a unique name")
         key = (node.get("role"), node.get("name"))
         if key in targets:

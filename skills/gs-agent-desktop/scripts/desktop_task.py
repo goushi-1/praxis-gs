@@ -16,7 +16,7 @@ from pathlib import Path
 from secrets import token_hex
 
 import native_controls as nc
-from background_controls import is_virtualized
+from background_controls import is_virtualized, omitted_children
 from desktop_receipt import Receipt
 
 
@@ -205,7 +205,7 @@ class View:
         visit(deepcopy(snap["tree"]), ())
         self._limited = self.virtualized is True
         self._paths = list(self._nodes)
-        self.partial = not self.complete or any(n.get("subtree_truncated") for n in self._nodes.values())
+        self.partial = not self.complete or any(map(omitted_children, self._nodes.values()))
 
     def _current(self):
         return self._live is None or self._live(self.observation)
@@ -267,7 +267,7 @@ class View:
                     focused="focused" in states, selected="selected" in states, expanded="expanded" in states,
                     editable=not secret and not {"disabled", "readonly", "read_only"}.intersection(states)
                     and ("SetValue" in actions or "editable" in states),
-                    truncated=bool(n.get("subtree_truncated")))
+                    truncated=omitted_children(n))
 
     def _match(self, path, q):
         self.visits += 1
