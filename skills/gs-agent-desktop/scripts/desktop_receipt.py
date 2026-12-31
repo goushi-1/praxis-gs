@@ -1,0 +1,298 @@
+"""Evidence for one Window.perform call. This module never sends or activates."""
+from __future__ import annotations
+
+from copy import deepcopy
+import math
+import time
+
+
+_STABLE_SECONDS = .130
+
+
+class Receipt:
+    """Keep selectors and comparison values private to the live task, never in reports."""
+    def __init__(self, window, mode, verb):
+        self.began = time.perf_counter()
+        from desktop_task import KINDS, digest
+        task = window.task
+        task._action_number += 1
+        self.window = window
+        self.mode = mode if mode in ("foreground","background") else None
+        self.verb = verb if type(verb) is str and verb in KINDS else None
+        self.identity = (window.scope, window.title, window.depth)
+        self.sequence = task._action_number
+        self.action_id = f"{task._receipt_scope}/{self.sequence}"
+        self.instance = digest([task._receipt_scope, window.scope[2:]])
+        self.order = []
+        self.front = None
+        self.goal = None
+        self.anchor = None
+        self.samples = 0
+        self._snapshots = set()
+        self.effect = "unverified"
+        self.review_error = None
+        self.review_conflict = None
+        self.review_mode = None
+        self.signal = None
+        self.started = False
+        self.delivery = "not_sent"
+        self.code = self.cause = None
+        self.retired = False
+
+    def report(self, *, continued=False):
+        """No raw input, label, field contents, callback or live target reference."""
+        task = self.window.task
+        scope = self.identity[0]
+        reason, stage = self.signal or (None, None)
+        if reason not in ("input_changed","foreground_changed","target_thread_changed","monitor_failed",
+                          "writer_busy","foreground_mismatch"):
+            reason = None
+        if stage not in ("entry","preflight","before_send","dispatch","verify"):
+            stage = None
+        if self.retired:
+            next_step = "inspect_original_document"
+        elif task._pending_recovery or task.counts["save_pending"]:
+            next_step = "inspect_checkpoint_or_save"
+        elif self.started and self.delivery=="unknown":
+            next_step = "inspect_without_replay"
+        elif self.started and self.goal and task.paused:
+            next_step = "inspect_and_confirm_handback"
+        elif task.paused:
+            next_step = "inspect_before_resume"
+        else:
+            next_step = "none" if continued else "check_preconditions"
+        return dict(action_id=self.action_id, sequence=self.sequence, window_id=scope[0], pid=scope[2],
+                    instance=self.instance, order=list(self.order),
+                    thread_id=scope[-1], mode=self.mode, verb=self.verb,
+                    code=self.code, cause=self.cause, dispatch_started=self.started,
+                    delivery=self.delivery, effect=self.effect, samples=self.samples,
+                    review=self.review_mode, review_error=self.review_error, review_conflict=self.review_conflict,
+                    retired=self.retired, next_step=next_step, interaction_conflict=bool(self.signal),
+                    conflict_reason=reason, stage=stage,
+                    input_source="unknown" if reason=="input_changed" else "not_established",
+                    business="not_checked", persistence="not_checked",
+                    retry_safe=False, requires_inspection=bool(task.paused or task._unconfirmed_dispatch
+                                                              or task.counts["save_pending"]),
+                    can_continue=bool(continued and not task.paused and not task._unconfirmed_dispatch
+                                      and not task._pending_recovery and not task.counts["save_pending"]))
+
+    def plan(self, where, observe, expect, value, timeout_ms):
+        """Only exact, positive predicates. No callbacks, mutable selectors or transient refs."""
+        from desktop_task import View, check, _timeout
+        self.ms = _timeout(timeout_ms)
+        self.end = self.began + self.ms / 1000
+        target = where if observe is None else observe
+        View._validate(target)
+        for selector in (where,target):
+            check(self.window.title and set(selector) in ({"id","role"}, {"id","role","name"})
+                  and selector["id"] and selector["role"], "bind the document title, control ID and role")
+        check(type(expect) is dict and expect, "declare an observable effect")
+        View._validate(expect)
+        for key, item in expect.items():
+            check((key in ("selected","focused","expanded","visible") and item is True)
+                  or key=="value" and type(item) is str or key=="states" and item==["checked"],
+                  "expected a positive state or exact value")
+        if self.verb not in ("key","click"):
+            required = {"expand":("expanded",True), "focus":("focused",True),
+                        "check":("states",["checked"]), "set_value":("value",value)}
+            check(self.verb in required and target == where, "confirm the original target")
+            key, desired = required[self.verb]
+            check(expect.get(key)==desired, "cannot substitute for the action's own effect")
+        self.goal = deepcopy((target,expect))
+        self.order.append("plan")
+        self.remaining()
+
+    @staticmethod
+    def acknowledged(result):
+        # The DLL adapter checks the outer envelope. A missing or negative
+        # inner receipt must not become an acknowledgement via UI evidence.
+        return bool(isinstance(result,dict) and result and result.get("ok",True) is True
+                    and not result.get("error") and result.get("success",True) is True
+                    and result.get("delivery","acknowledged") in ("acknowledged","confirmed")
+                    and result.get("status","returned") in ("returned","ok","success","verified","confirmed"))
+
+    def remaining(self, *, for_dispatch=False):
+        from desktop_task import check
+        seconds = self.end - time.perf_counter()
+        check(seconds > (_STABLE_SECONDS if for_dispatch else 0), "action observation deadline", "timeout")
+        return min(self.ms, math.ceil(seconds*1000))
+
+    def _matches(self, view):
+        from desktop_task import check, digest
+        target, expected = self.goal
+        check(view._current() and not view.partial and view.root is None,
+              "need a complete live observation", "unavailable")
+        view._require_global()
+        check(view.sid and view.sid not in self._snapshots, "snapshot reused", "unavailable")
+        self._snapshots.add(view.sid)
+        paths = view._find({"id":target["id"]})
+        if not paths:
+            return False
+        check(len(paths)==1, "ambiguous effect target", "ambiguous")
+        path, = paths
+        check(path not in view._redacted, "protected effect target", "permission")
+        check(view._match(path,target), "effect target changed", "window_changed")
+        node = view._values(path)
+        check(node["id_kind"], "missing ID kind", "unavailable")
+        identity = digest([(n["role"],n["id_kind"],n["id"],n["name"])
+                           for n in (view._values(path[:i]) for i in range(len(path)+1))])
+        if self.anchor is None:
+            self.anchor = identity
+        check(identity == self.anchor, "effect ownership changed", "window_changed")
+        if not node["visible"]:
+            return False
+        if "value" in expected:
+            check(type(node["value"]) is str, "missing value evidence", "unavailable")
+        if self.verb == "set_value":
+            check(not view._nodes[path].get("children") and node["editable"]
+                  and "SetValue" in node["actions"] and type(node["value"]) is str
+                  and "\ufffc" not in node["value"], "unreadable text leaf", "unavailable")
+        if self.verb == "check":
+            check(node["role"] in ("checkbox","switch") and "Toggle" in node["actions"]
+                  and not {"mixed","indeterminate"}.intersection(node["states"]),
+                  "unconfirmed checkbox state", "unavailable")
+        return view._match(path,expected)
+
+    def before(self, view, where, *, unchanged=False):
+        from desktop_task import check
+        source = view._one({"id":where["id"]}, full=True)
+        check(view._values(source)["id_kind"], "missing action ID kind", "unavailable")
+        present = self._matches(view)
+        if unchanged:
+            check(present, "unchanged text cannot satisfy the remaining conditions", "unavailable")
+            self._current()
+            return
+        # Secondary conditions must not authorize another toggle or key just
+        # because e.g. an already-open menu does not yet have focus.
+        target, expected = self.goal
+        if self.anchor is not None:
+            node = view._values(view._one(target))
+            present |= ("expanded" in expected and node["expanded"]
+                        or "states" in expected and "checked" in node["states"]
+                        or self.verb=="focus" and node["focused"])
+            if self.verb in ("key","click") and target != where and "visible" in expected:
+                present |= node["visible"]
+        check(not present, "effect already present before dispatch",
+              "unavailable", evidence="already_present")
+        self.remaining(for_dispatch=True)
+
+    def _current(self):
+        from desktop_task import check
+        w = self.window
+        check((w.scope,w.title,w.depth)==self.identity and not self.retired,
+              "original action window changed", "window_changed")
+        w._dispatch_identity()
+        check(not self.retired, "action window retired", "window_changed")
+        if self.mode=="foreground":
+            w._approved(self.verb)
+        self.remaining()
+
+    def observe(self, guard):
+        """Only immutable conditions, a fresh whole view and one absolute deadline."""
+        from desktop_task import check
+        self.effect = "unverified"
+        self.review_error = None
+        if self.review_mode is None:
+            self.order.append("observe")
+        first = None
+        delay = .012
+        while True:
+            guard()
+            self._current()
+            began = time.perf_counter()
+            view = self.window.inspect(timeout_ms=self.remaining())
+            self.samples += 1
+            self.remaining()
+            guard()
+            match = self._matches(view)
+            self._current()
+            guard()
+            self.remaining()
+            if match:
+                if first is None:
+                    first = time.perf_counter()
+                elif began >= first+_STABLE_SECONDS:
+                    self.effect = "verified"
+                    return
+            else:
+                check(first is None, "effect rolled back", "verification_failed")
+            now = time.perf_counter()
+            if first is None:
+                wait = delay
+                delay = min(.065,delay*1.6)
+            else:
+                wait = min(.065, max(0, first+_STABLE_SECONDS-now))
+            time.sleep(min(wait, max(0, self.end-now)))
+
+    def review(self, *, automatic=False):
+        """Never promote an observation to a native acknowledgement or clear a pause."""
+        from desktop_task import TaskError, _native_error, _conflict
+        w = self.window
+        self.review_mode = "automatic" if automatic else "explicit"
+        self.review_conflict = None
+        self.effect = "unverified"
+        try:
+            self.remaining()
+            with w._guard(self.mode=="foreground", reviewing=True) as guard:
+                if automatic and w.backend.front()!=self.front:
+                    raise _conflict("foreground_changed","verify")
+                self.observe(guard)
+            self.remaining()
+        except Exception as exc:
+            self.effect = "unverified"
+            self.review_error = _native_error(exc)
+            if self.review_error=="window_changed":
+                self.retired = True
+            if isinstance(exc,TaskError) and exc.code=="input_conflict":
+                self.review_conflict = exc.info.get("conflict_reason")
+                if self.review_conflict=="target_thread_changed":
+                    self.retired = True
+                if not self.signal:
+                    self.signal = (self.review_conflict,exc.info.get("stage"))
+        finally:
+            # Even a successful read during an interruption is not reusable write coverage.
+            w.task._invalidate_observations()
+
+    def interrupted(self, info):
+        self.code, self.cause = info["code"], info.get("cause")
+        self.delivery, self.started = info["delivery"], info["dispatch_started"]
+        if not self.signal and self.code=="input_conflict":
+            self.signal = (info.get("conflict_reason"),info.get("stage"))
+        if not self.started or self.goal is None:
+            return
+        task = self.window.task
+        self.effect = "unverified"
+        if self.cause in ("timeout","verification_failed","unavailable","ambiguous","permission","window_changed"):
+            self.review_error = self.cause
+        self.retired = self.retired or self.cause=="window_changed" or bool(
+            self.signal and self.signal[0]=="target_thread_changed")
+        # A single passive review may consume only the original time left.
+        if (not self.retired and not task.counts["save_pending"] and not task._pending_recovery
+                and not self.samples and self.cause in ("input_conflict","timeout","unknown","unavailable")
+                and self.signal in (None, ("input_changed","dispatch"))):
+            self.order.append("review")
+            self.review(automatic=True)
+
+    def reconcile(self, timeout_ms, resume):
+        from desktop_task import check, _timeout
+        task = self.window.task
+        check(self.started and self.goal and task.paused and task._interruption is self
+              and not self.retired and not task._pending_recovery and not task.counts["save_pending"]
+              and not getattr(task,"_running",False), "not a reconcilable action", "permission")
+        if resume:
+            check(self.delivery=="acknowledged" and not task._unconfirmed_dispatch and task.write
+                  and self.cause in {"timeout","input_conflict","verification_failed","unavailable"},
+                  "need an acknowledged action and independent inspection", "permission")
+        self.ms = _timeout(timeout_ms)
+        self.end = time.perf_counter() + self.ms/1000
+        self.review()
+        if resume:
+            check(self.effect=="verified" and not self.review_error and not self.retired
+                  and task._interruption is self
+                  and task.paused and task.write and not task.counts["save_pending"]
+                  and not task._unconfirmed_dispatch and not task._pending_recovery,
+                  "original effect not reconfirmed", "verification_failed", receipt=self.report())
+            self.remaining()
+            task._interruption = None
+            task.paused = False
+        return self.report(continued=resume)

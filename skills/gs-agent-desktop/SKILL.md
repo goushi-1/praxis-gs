@@ -22,6 +22,8 @@ python -I -B scripts/native_controls.py --app Demo.exe --window-id w-123 --pid 4
 
 ## 多步任务与节点编辑
 
+按键、展开或清空后需要确认效果时，先读[动作回执与暂停恢复](references/task-flow.md#动作回执与暂停恢复)。对已授权的单项操作可用 `perform(..., expect=...)` 声明同窗可见结果。发生中断先看 `task.inspect_interruption()`，分开判断是否进入派发、效果与用户接管。只读复核不会重发或解除暂停。即使界面已改变，送达未知、未决断点或未获交还时也不能继续。
+
 连续读取、定位和编辑优先在同一进程内使用 [DesktopTask](scripts/desktop_task.py)。先读[任务用法](references/task-flow.md)。一次任务建立一个适配器。利用同一观察做多个查询，按父子关系、标识、区域和状态定位。遇到歧义返回候选差异。通过 [desktop_flow.py](scripts/desktop_flow.py) 编排独立文本叶子编辑、依赖步骤、断点续做和统一验收。节点画布需要可验证的语义和坐标依据。
 
 - 刚打开的 Chromium 普通编辑器若还在加载，且已从目标文档确认预期原文，可先只读调用 `win.wait_editor(q, old)`，或在队列中使用 `wait_editor`。已有明确字段时直接使用后台编辑，首次会复核稳定性。仅在单项原生编辑配合 `SavedFile` 时允许一次限时原值复查。复查只读，不再发送输入。详见[首次编辑和短暂回滚](references/task-flow.md)。

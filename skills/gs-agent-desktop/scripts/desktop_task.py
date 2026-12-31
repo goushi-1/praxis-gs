@@ -17,6 +17,7 @@ from secrets import token_hex
 
 import native_controls as nc
 from background_controls import is_virtualized
+from desktop_receipt import Receipt
 
 
 RECOVERY = {
@@ -631,6 +632,10 @@ class DesktopTask:
         self.grants = set()
         self._paused = False
         self._unconfirmed_dispatch = False
+        self._receipt_scope = token_hex(16)
+        self._action_number = 0
+        self._last_receipt = None
+        self._interruption = None
 
     def _invalidate_observations(self, hwnd=None):
         """Expire live views in place, including every depth/title alias."""
@@ -653,6 +658,9 @@ class DesktopTask:
 
     @paused.setter
     def paused(self, value):
+        if not value:
+            check(not self._needs_reconciliation(), "explicit reconciliation required", "permission")
+            self._interruption = None
         self._paused = value
         if value:
             # The user may have visited any task window. Invalidate at the
@@ -679,6 +687,8 @@ class DesktopTask:
 
     def __exit__(self, *args):
         self.open = False
+        self._interruption = None
+        self._last_receipt = None
         self.grants.clear()
         self._invalidate_observations()
         self._windows.clear()
@@ -720,9 +730,17 @@ class DesktopTask:
 
     def _note_title(self, row):
         hwnd = int(row["window_id"][2:])
+        if self._interruption and self._interruption.identity[1] != row.get("title"):
+            self._retire_action(hwnd)
         title = self._observed_titles.get(hwnd)
         if title is not None and row.get("title") != title:
             self._invalidate_observations(hwnd)
+
+    def _retire_action(self, hwnd):
+        active = self._interruption
+        if active and active.window.hwnd == hwnd:
+            active.retired = True
+            active.effect = "unverified"
 
     def displays(self):
         """One fresh DLL list, no screenshot and no raw adapter access."""
@@ -756,6 +774,7 @@ class DesktopTask:
                 # the process, thread, title and numeric handle are reused.
                 for wid in self._listed.get(app.casefold(), set()) - seen.keys():
                     self._retired.add(wid)
+                    self._retire_action(int(wid[2:]))
                     self._invalidate_observations(int(wid[2:]))
                 self._listed[app.casefold()] = set(seen)
                 self.instances.update(seen)
@@ -791,6 +810,7 @@ class DesktopTask:
             check(window not in self._retired and self.instances.setdefault(window,scope)==scope,
                   "window identity changed","window_changed")
         except (ValueError, OSError):
+            self._retire_action(int(window[2:]))
             self._invalidate_observations(int(window[2:]))
             raise
         key = (scope, depth, title)
@@ -826,11 +846,43 @@ class DesktopTask:
             return {}
         return dict(previous_delivery="unknown", request_delivery="not_sent", recheck_before_retry=True)
 
+    def _needs_reconciliation(self):
+        active = self._interruption
+        return active is not None and active.started and active.goal is not None
+
+    def last_receipt(self):
+        """Detached at the return of the last non-read perform, not an ongoing authorization."""
+        self.ready()
+        return deepcopy(self._last_receipt)
+
+    def inspect_interruption(self):
+        """A detached summary, without reading a window or invoking callbacks."""
+        self.ready()
+        return self._interruption.report() if self._interruption else None
+
+    def _interrupted_action(self, action_id):
+        self.ready()
+        active = self._interruption
+        check(active and type(action_id) is str and action_id==active.action_id,
+              "require the current interrupted action in this task", "permission")
+        return active
+
+    def reconcile(self, action_id, *, timeout_ms=3000):
+        """Re-observe a declared effect without resuming or repeating the action."""
+        return self._interrupted_action(action_id).reconcile(timeout_ms, resume=False)
+
+    def resume_verified(self, action_id, *, inspected=False, control_returned=False, timeout_ms=3000):
+        """Require a fresh independent observation *and* the operator's explicit hand-back."""
+        active = self._interrupted_action(action_id)
+        check(inspected is True and control_returned is True,
+              "confirm independent inspection and return of control", "permission")
+        return active.reconcile(timeout_ms, resume=True)
+
     def resume(self, *, inspected=False):
         self.ready()
         check(inspected is True, "confirm independent inspection", "permission")
-        if self._pending_recovery is not None:
-            # Only a fresh, matching journal postcondition can clear this barrier.
+        if self._pending_recovery is not None or self._needs_reconciliation():
+            # Journal postconditions and declared action effects have their own barriers.
             return
         # Only post-pause observations can still be live. A local read cannot
         # reinstate an earlier token or prove that a record is still visible.
@@ -871,6 +923,7 @@ class Window:
             check(self.scope[0] not in self.task._retired and self.backend.identity(*self.scope[:3])==self.scope,
                   "window or process changed", "window_changed")
         except (OSError, ValueError):
+            self.task._retire_action(self.hwnd)
             self.task._invalidate_observations(self.hwnd)
             raise
 
@@ -970,6 +1023,8 @@ class Window:
         self.verify()
         check(type(data) is dict and type(data.get("window")) is dict and type(data.get("tree")) is dict
               and type(data.get("snapshot_id")) is str, "malformed observation", "unavailable")
+        if self.task._interruption and self.task._interruption.identity[1]!=data["window"].get("title"):
+            self.task._retire_action(self.hwnd)
         check(data.get("app")==self.scope[1] and data["window"].get("id")==self.scope[0]
               and not data.get("identity_unproven"), "snapshot owner mismatch", "window_changed")
         check(self.title is None or data["window"].get("title")==self.title,
@@ -1218,9 +1273,9 @@ class Window:
             raise error from exc
 
     @contextmanager
-    def _guard(self, headed):
+    def _guard(self, headed, receipt=None, *, reviewing=False):
         try:
-            with _exclusive(), self._watch(headed) as check_now:
+            with _exclusive(), self._watch(headed, receipt, reviewing=reviewing) as check_now:
                 yield check_now
         except TaskError as exc:
             if exc.code in {"input_conflict", "window_changed"}:
@@ -1228,18 +1283,23 @@ class Window:
             raise
 
     @contextmanager
-    def _watch(self, headed):
+    def _watch(self, headed, receipt=None, *, reviewing=False):
         self.verify()
+        monitor_input = headed or reviewing
         try:
-            tick = self.backend.input_tick() if headed else None
+            tick = self.backend.input_tick() if monitor_input else None
+            if monitor_input and type(tick) is not int:
+                raise ValueError("missing input monitor")
             start = self.backend.front()
         except Exception as exc:
             raise _conflict("monitor_failed","entry") from exc
         if not start or (start==self.hwnd)!=headed:
             raise _conflict("foreground_mismatch","entry")
+        if receipt is not None:
+            receipt.front = start
         conflict = threading.Event()
         done = threading.Event()
-        stage = "preflight"
+        stage = "verify" if reviewing else "preflight"
         first = {}
 
         def sample():
@@ -1248,14 +1308,16 @@ class Window:
                     reason = "foreground_changed"
                 elif hasattr(self.backend,"target_thread") and self.backend.target_thread(self.hwnd)!=self.scope[-1]:
                     reason = "target_thread_changed"
-                elif headed and self.backend.input_tick()!=tick:
+                elif monitor_input and self.backend.input_tick()!=tick:
                     reason = "input_changed"
                 else:
                     return
             except Exception:
                 reason = "monitor_failed"
             # Both samplers can observe the same change. Keep the first evidence.
-            first.setdefault("signal", (reason,stage))
+            event = (reason,stage)
+            if first.setdefault("signal", event) is event and receipt is not None:
+                receipt.order.append("conflict")
             conflict.set()
 
         def watch():
@@ -1268,10 +1330,15 @@ class Window:
             nonlocal stage
             if not conflict.is_set():
                 sample()
+            if not conflict.is_set():
+                self.verify()
+                if reviewing or receipt is not None and (next_stage=="dispatch" or done.is_set()):
+                    sample()
             if conflict.is_set():
                 self.task.paused = True
+                if receipt is not None:
+                    receipt.signal = first["signal"]
                 raise _conflict(*first["signal"])
-            self.verify()
             if next_stage:
                 stage = next_stage
 
@@ -1290,6 +1357,8 @@ class Window:
             watcher.join()
             if conflict.is_set():
                 self.task.paused = True
+                if receipt is not None:
+                    receipt.signal = first["signal"]
                 if first["signal"][0]=="foreground_changed":
                     self.task.counts["focus_changes"] += 1
         check_now()
@@ -1498,8 +1567,34 @@ class Window:
 
     def perform(self, where, verb, *, mode="read", value=None, expected=None,
                 plain=False, verify=None, observe=None, timeout_ms=3000, before_send=None, local=None,
-                field_panel=None, _saving=None):
+                field_panel=None, _saving=None, expect=None):
         """A fresh unique match per write. Returns a receipt or raises TaskError."""
+        t = self.task
+        t.ready()
+        was_paused = t.paused
+        record = None if mode=="read" else Receipt(self,mode,verb)
+        try:
+            result = self._perform(where, verb, mode, value, expected, plain, verify, observe, timeout_ms,
+                                   before_send, local, field_panel, _saving, expect, record)
+        except TaskError as exc:
+            if record is not None:
+                if t.paused and not was_paused and t._interruption is None:
+                    t._interruption = record
+                record.interrupted(exc.info)
+                exc.info["receipt"] = record.report()
+                t._last_receipt = deepcopy(exc.info["receipt"])
+            raise
+        if record is not None:
+            record.delivery = result["delivery"]
+            record.started = record.delivery != "not_sent"
+            record.effect = result["status"]
+            t._last_receipt = record.report(continued=_saving is None)
+            if expect is not None:
+                result["receipt"] = t.last_receipt()
+        return result
+
+    def _perform(self, where, verb, mode, value, expected, plain, verify, observe, timeout_ms,
+                 before_send, local, field_panel, _saving, expect, record):
         sent = ack = False
         delivery = {}
         t = self.task
@@ -1507,6 +1602,11 @@ class Window:
             check(mode in {"read","background","foreground"}, "choose one operating mode")
             View._validate(where)
             check(mode=="read" or (t.write and not t.paused), "read-only or paused task", "permission")
+            if expect is not None:
+                check(record is not None and verify is None and before_send is None and local is None
+                      and field_panel is None and _saving is None and not t.counts["save_pending"],
+                      "declared effects require a standalone write without callbacks or pending saves")
+                record.plan(where, observe, expect, value, timeout_ms)
             headed = mode=="foreground"
             if headed:
                 self._approved(verb)
@@ -1515,7 +1615,7 @@ class Window:
                 check(observe and (verb!="set_value" or observe==where), "confirm the edited field")
             check(local is None or type(local) is bool, "explicit local verification option")
             probe = None
-            eligible = (mode=="background" and verb=="set_value" and verify is None and observe is None
+            eligible = (expect is None and mode=="background" and verb=="set_value" and verify is None and observe is None
                         and plain is True and getattr(self.backend, "local_fields", False))
             if field_panel is not None:
                 from desktop_series import FieldPanel
@@ -1527,7 +1627,7 @@ class Window:
             if local is True:
                 check(eligible, "local verification requires an exact background plain edit", "unsupported")
             a = _make_action(verb, value)
-            with self._guard(headed) if mode!="read" else _readonly_guard(self) as guard:
+            with self._guard(headed, record) if mode!="read" else _readonly_guard(self) as guard:
                 if eligible and field_panel is None and self.hwnd in t._virtualized:
                     current = self._cached_coverage()
                     if current is not None:
@@ -1545,7 +1645,7 @@ class Window:
                         if direct["status"]=="verified":
                             t.counts["background_verified"] += 1
                         return direct
-                view = self.inspect(timeout_ms=timeout_ms)
+                view = self.inspect(timeout_ms=record.remaining() if expect is not None else timeout_ms)
                 with t.timed("locate"):
                     path, node, ref = self._resolve(view, where, verb, value, expected, plain,
                                                     panel=field_panel is not None)
@@ -1559,6 +1659,10 @@ class Window:
                             local_before = field_panel._confirm_field(probe, expected)
                             field_panel._check_record(required=view._limited)
                         if value==expected:
+                            if expect is not None:
+                                record.before(view, where, unchanged=True)
+                                guard()
+                                record.remaining()
                             return dict(status="already", delivery="not_sent")
                     if headed and verb in POINTER_ACTIONS:
                         check(node["bounds"] is not None and _inside(node["bounds"],view._values(())["bounds"]),
@@ -1576,7 +1680,9 @@ class Window:
                         _saving.arm(view)
                     if mode=="read":
                         return dict(status="planned", delivery="not_sent", node={k:node[k] for k in DEFAULT_FIELDS})
-                    if verify is None:
+                    if expect is not None:
+                        record.before(view, where)
+                    elif verify is None:
                         check(verb in {"set_value","select","check","uncheck","expand","collapse","focus"},
                               "supply an independent result check")
                     else:
@@ -1610,19 +1716,29 @@ class Window:
                         guard()
                 if field_panel is not None:
                     field_panel._check_record(required=view._limited)
-                self._dispatch_identity()
+                if expect is not None:
+                    record._current()
+                else:
+                    self._dispatch_identity()
                 guard("dispatch")
                 check(view._current() and not t.paused, "preflight changed", "window_changed")
+                check(t.write, "task is no longer writable", "permission")
                 with t.timed("action"):
+                    if expect is not None:
+                        record.remaining(for_dispatch=True)
                     t._observations.pop(self.hwnd, None)
                     t.counts[mode] += 1
                     if probe is not None:
                         self.latest = None
                         self._subroots.clear()
-                    sent = True
+                    sent = record.started = True
+                    record.order.append("dispatch")
                     result = self.backend.send(self.scope,ref,a,headed)
-                    check(isinstance(result,dict), "missing native receipt", "unknown")
+                    check(isinstance(result,dict) if expect is None else record.acknowledged(result),
+                          "missing native receipt", "unknown")
                     ack = True
+                    record.delivery = "acknowledged"
+                    record.order.append("acknowledged")
                 guard("verify")
                 with t.timed("verify"):
                     def verified(n):
@@ -1642,21 +1758,34 @@ class Window:
                         if verb=="focus":
                             return n["focused"]
                         return True
-                    if probe is not None:
+                    if expect is not None:
+                        record.observe(guard)
+                    elif probe is not None:
                         _confirm(self,probe,local_before,value,guard,timeout_ms,result)
                         if field_panel is not None:
                             field_panel._check_record(required=view._limited)
                     else:
                         self.wait(observe or where, verified, timeout_ms=timeout_ms, _global=True)
                     guard()
+            if expect is not None:
+                record.remaining()
             t.counts[mode+"_verified"] += 1
             return dict(status="verified", delivery="confirmed", mode=mode)
-        except Exception as exc:
+        except BaseException as exc:
             sent = sent or delivery.get("sent") is True
             ack = ack or delivery.get("ack")
             if sent:
                 t.paused = True
                 t._unconfirmed_dispatch = not ack
+            if not isinstance(exc, Exception):
+                if sent and record is not None:
+                    record.started = True
+                    record.delivery = "acknowledged" if ack else "unknown"
+                    record.code = record.cause = "unknown"
+                    t._interruption = record
+                    t._last_receipt = record.report()
+                raise
+            if sent:
                 code = ("input_conflict" if isinstance(exc,TaskError) and exc.code=="input_conflict"
                         else "verification_failed" if ack else "unknown")
                 details = dict(delivery="acknowledged" if ack else "unknown", recheck_before_retry=True,

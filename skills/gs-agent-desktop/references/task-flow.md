@@ -248,7 +248,55 @@ receipt = active.activation  # 仅当调用成功才执行下一步
 win.perform(field, "focus", mode="foreground")
 ```
 
-`window` 限当前窗口和可选标题，`app` 限本次同一个应用进程，`task` 限当前任务。授权只覆盖列出的动作，退出任务后失效。未单独授权 `activate` 时不可主动切换窗口。前台动作可能移动指针、改变焦点。代码检查窗口、目标线程和前台，前台模式还观察最后输入时间，不记录键值。检测冲突后停止后续步骤。轮询可能漏掉瞬时变化，已进入系统的同步调用无法撤回。系统可能把程序自己的合成输入也计入最后输入时间，此时同样暂停。只在独立核对后调用 `task.resume(inspected=True)`。不尝试抢回焦点。禁止在未确认结果时换入口重发。
+`window` 限当前窗口和可选标题，`app` 限本次同一个应用进程，`task` 限当前任务。授权只覆盖列出的动作，退出任务后失效。未单独授权 `activate` 时不可主动切换窗口。前台动作可能移动指针、改变焦点。代码检查窗口、目标线程和前台，前台模式还观察最后输入时间，不记录键值。检测冲突后停止后续步骤。轮询可能漏掉瞬时变化，已进入系统的同步调用无法撤回。系统可能把程序自己的合成输入也计入最后输入时间，此时同样暂停。普通暂停只在独立核对后调用 `task.resume(inspected=True)`。不尝试抢回焦点。禁止在未确认结果时换入口重发。
+
+### 动作回执与暂停恢复
+
+需要确认一次操作的界面变化时，在原来的 `win.perform` 上加 `expect`。下例假设已独立核准窗口实例和非空文档标题，任务允许写入，且用户已授权当前窗口的前台按键。焦点必须已在唯一的搜索框。示例中的 ID 应换成当前应用实际公开的稳定 ID。
+
+```python
+from desktop_task import TaskError
+
+try:
+    result = win.perform(
+        {"id": "search", "role": "textfield"}, "key", value="enter", mode="foreground",
+        observe={"id": "result-14", "role": "group"}, expect={"selected": True},
+        timeout_ms=3000,
+    )
+except TaskError as error:
+    # 保留原始错误并停止依赖步骤。不要在异常处理中重发或恢复。
+    receipt = error.info.get("receipt")
+    raise
+else:
+    receipt = result["receipt"]
+```
+
+| 要核实的效果 | 原动作与附加条件 |
+|---|---|
+| 按键或点击后的新结果 | `key` 或 `click` 配合 `observe`。只查同一窗口。要求新控件显现可用 `expect={"visible": True}`，已经可见时拒绝发送。 |
+| 展开、勾选或聚焦 | 对原控件分别用 `expand` 与 `{"expanded": True}`、`check` 与 `{"states": ["checked"]}`、`focus` 与 `{"focused": True}`。已满足主条件时不操作。 |
+| 清空普通输入框 | `win.perform(field, "set_value", mode="background", plain=True, expected=old, value="", expect={"value": ""})`。新值须为可读取的精确字符串，缺失或 `None` 不算空。 |
+
+- 此入口要求操作和验收选择器各有精确的 `id`、`role`，可加 `name`。省略 `observe` 就核对原控件。仅按键和点击可另选目标。可合并上表中的正向状态和字符串值，必须同一完整观察内全部满足。预先检查是否已满足，避免把原有结果归给新动作。普通文本旧值已等于新值且其余条件也已满足时沿用 `already / not_sent`。
+- 这是单项声明式核对。不能混用回调、局部字段选项、虚拟面板或保存证明，也不在有待确认保存时启动。既有 `verify`、批处理及保存流程继续使用原接口。复核不调用操作方的回调。对已知只露出局部行的窗口、受保护或不唯一的目标，不用相同 ID 推断业务身份。
+- 整次操作共用一个高精度单调期限，涵盖预检、单次派发、读取和自动复核。需要至少两次不同的新整窗观察，首次命中后满 130 毫秒再取样，期间观测到回滚就停止。派发前若连稳定确认所需的时间都没有，直接报 `timeout / not_sent`。原生同步调用可能晚归，迟到结果不能按期成功。
+- 发送时出现输入时间变化或丢失原生回执等情况，若尚未取到后置样本、仍有时间且身份和监测条件允许，会自动只读核对一次，期间可以分次取样。观察到前台切换、目标线程变化或监测失败会停止，不追随新焦点。复核也监测新输入并清除临时观察。系统可能把自身动作计入最后输入时间，此时 `input_source="unknown"`。即使预期结果已出现，仍然保留原错误和暂停。
+
+**看回执。** 新入口成功看 `result["receipt"]`，出错看 `TaskError.info["receipt"]`。旧调用成功返回格式不变。任务的 `last_receipt()` 返回上次非只读 `perform` 结束时的副本，后来的被拒请求也有自己的回执。暂停时用 `inspect_interruption()` 找到实际阻断的动作，无此动作时返回 `None`。两者均不读取窗口，均不代表新的写入许可。
+
+| 字段 | 用法 |
+|---|---|
+| `action_id`、`sequence`、`instance`、窗口、进程、线程 | 同一任务内关联原动作。只用原任务返回的 ID。回执省略按键正文、文本值、标题和选择器。 |
+| `verb`、`order`、`stage`、`conflict_reason` | 对声明式动作记录适配器调用和监测发现的先后。不能据此推断物理输入来源或系统完整事件序列。 |
+| `dispatch_started`、`delivery`、`code`、`cause` | 区分未进入发送、进入但送达未知、收到原生回执、正常完成。界面复核不改写原送达结论。 |
+| `effect`、`samples`、`review`、`review_error`、`review_conflict` | 核对界面条件、累计后置样本数、自动或显式复核与本次复核失败原因。界面已达成也可能是用户操作的结果。业务完成和持久化另查。 |
+| `requires_inspection`、`can_continue`、`next_step`、`retired` | 决定是否停止核对原实例。任何回执都不授权重放，`retry_safe` 始终为假。 |
+
+**中断后按以下顺序处理。**
+
+1. 停止所有窗口的后续写入。查看 `row = task.inspect_interruption()`。仍是该任务、该窗口和该目标时，可按需调用 `task.reconcile(row["action_id"], timeout_ms=3000)` 重新只读核对。显式请求有自己的时限，不续期原动作，不解锁任务。
+2. 只有声明了效果且已经进入发送、收到原生确认的可恢复动作，在独立核实原文档和实际效果、用户明确交还控制权后，才调用 `task.resume_verified(row["action_id"], inspected=True, control_returned=True)`。它会重新核对身份、权限、前台、输入和稳定效果。成功只解除暂停，原队列不会重启。按已完成步骤选择下一项。
+3. 送达未知、已失去身份、未决断点、保存尚未确认或再次发生接管时保持停止。不能仅凭界面相同、旧回执、换窗口或 `resume(inspected=True)` 清除此类动作的保护。已退役的身份、没有可靠送达证据的动作需要另行人工核对原应用，禁止用新任务重放。任务退出即丢弃内存中的验收条件，此功能不跨重启。
 
 ### 激活回执与冲突
 
