@@ -612,8 +612,36 @@ class DesktopTask:
         self._pending_recovery = None
         self._pending_steps = None
         self.grants = set()
-        self.paused = False
+        self._paused = False
         self._unconfirmed_dispatch = False
+
+    def _invalidate_observations(self, hwnd=None):
+        """Expire live views in place, including every depth/title alias."""
+        # Existing View objects close over this dictionary. Replacing it would
+        # leave their cursors and references usable after a handoff.
+        if hwnd is None:
+            self._observations.clear()
+        else:
+            self._observations.pop(hwnd, None)
+        for win in self._windows.values():
+            if hwnd is None or win.hwnd == hwnd:
+                win.latest = None
+                win._subroots.clear()
+                win._editor_sample = None
+                win._coverage_context = None
+
+    @property
+    def paused(self):
+        return self._paused
+
+    @paused.setter
+    def paused(self, value):
+        self._paused = value
+        if value:
+            # The user may have visited any task window. Invalidate at the
+            # pause boundary, not on resume: a later inspection may be valid.
+            # Never discard identity, virtualization warnings or delivery state.
+            self._invalidate_observations()
 
     @contextmanager
     def timed(self, stage):
@@ -635,8 +663,8 @@ class DesktopTask:
     def __exit__(self, *args):
         self.open = False
         self.grants.clear()
+        self._invalidate_observations()
         self._windows.clear()
-        self._observations.clear()
         try:
             self.backend.__exit__(*args)
         finally:
@@ -647,6 +675,7 @@ class DesktopTask:
         """Use the same adapter for guarded raster operations and native controls."""
         self.ready()
         check(self.write and not self.paused, "raw adapter access requires a live write task", "permission")
+        self._invalidate_observations()
         return self.backend.native
 
     def ready(self):
@@ -676,7 +705,7 @@ class DesktopTask:
         hwnd = int(row["window_id"][2:])
         title = self._observed_titles.get(hwnd)
         if title is not None and row.get("title") != title:
-            self._observations.pop(hwnd, None)
+            self._invalidate_observations(hwnd)
 
     def displays(self):
         """One fresh DLL list, no screenshot and no raw adapter access."""
@@ -710,13 +739,13 @@ class DesktopTask:
                 # the process, thread, title and numeric handle are reused.
                 for wid in self._listed.get(app.casefold(), set()) - seen.keys():
                     self._retired.add(wid)
-                    self._observations.pop(int(wid[2:]), None)
+                    self._invalidate_observations(int(wid[2:]))
                 self._listed[app.casefold()] = set(seen)
                 self.instances.update(seen)
                 return rows
         except (ValueError, OSError) as exc:
             for wid in self._listed.get(app.casefold(), ()):
-                self._observations.pop(int(wid[2:]), None)
+                self._invalidate_observations(int(wid[2:]))
             if isinstance(exc, TaskError):
                 raise
             raise TaskError(_native_error(exc), "exact window enumeration failed") from exc
@@ -745,7 +774,7 @@ class DesktopTask:
             check(window not in self._retired and self.instances.setdefault(window,scope)==scope,
                   "window identity changed","window_changed")
         except (ValueError, OSError):
-            self._observations.pop(int(window[2:]), None)
+            self._invalidate_observations(int(window[2:]))
             raise
         key = (scope, depth, title)
         if key not in self._windows:
@@ -786,6 +815,8 @@ class DesktopTask:
         if self._pending_recovery is not None:
             # Only a fresh, matching journal postcondition can clear this barrier.
             return
+        # Only post-pause observations can still be live. A local read cannot
+        # reinstate an earlier token or prove that a record is still visible.
         self.paused = False
         self._unconfirmed_dispatch = False
         for win in self._windows.values():
@@ -809,6 +840,7 @@ class Window:
         self.latest = None
         self._subroots = {}
         self._editor_sample = None
+        self._coverage_context = None
 
     def wait_editor(self, where, expected, *, timeout_ms=5000):
         """Read-only startup wait for a delayed Chromium plain editor. No write reference."""
@@ -822,7 +854,7 @@ class Window:
             check(self.scope[0] not in self.task._retired and self.backend.identity(*self.scope[:3])==self.scope,
                   "window or process changed", "window_changed")
         except (OSError, ValueError):
-            self.task._observations.pop(self.hwnd, None)
+            self.task._invalidate_observations(self.hwnd)
             raise
 
     def _dispatch_identity(self):
@@ -840,7 +872,7 @@ class Window:
                 check(match[0]["accessible"], "lost accessibility evidence", "unavailable")
             self.verify()
         except Exception:
-            self.task._observations.pop(self.hwnd, None)
+            self.task._invalidate_observations(self.hwnd)
             raise
 
     def _native_gate(self, view=None):
@@ -868,6 +900,17 @@ class Window:
         check(any((s,self.grant_key(s),action) in self.task.grants for s in ("window","app","task")),
               "no current foreground authorization", "permission")
 
+    def _background_context(self):
+        """A cache hint only. A foreground inspection cannot prime a background write."""
+        try:
+            front = self.backend.front()
+            if front and front != self.hwnd:
+                return front, self.backend.input_tick()
+        except (AttributeError, OSError, ValueError):
+            # The inspection itself remains useful for read-only queries.
+            pass
+        return None
+
     def inspect(self, *, depth=None, subtree=None, timeout_ms=3000):
         self.verify()
         depth = self.depth if depth is None else depth
@@ -891,6 +934,7 @@ class Window:
                 fingerprint = (n["id_kind"], n["id"], n["role"], n["name"])
         self._subroots.clear()
         observations.pop(self.hwnd, None)
+        context = self._background_context() if root is None and self.task.write else None
         with self.task.timed("snapshot"):
             try:
                 data = self.backend.snapshot(self.hwnd, depth, root, _timeout(timeout_ms))
@@ -919,6 +963,7 @@ class Window:
         view._limited = hwnd in self.task._virtualized
         if root is None:
             self.latest = view
+            self._coverage_context = context
             self.task.counts["full_snapshots"] += 1
         else:
             n = view._values(())
@@ -931,12 +976,23 @@ class Window:
                 self._subroots[key] = (view.observation, n["ref_id"], fingerprint)
         return view
 
+    def _cached_coverage(self):
+        view = self.latest
+        if (view is None or not view._current() or view.root is not None
+                or view.scope != self.scope or view.depth < self.depth or view.partial):
+            return None
+        # A paused task can still be inspected, including by a batch's final
+        # read. Do not reuse that evidence if control has since changed hands.
+        if self._coverage_context is None or self._coverage_context != self._background_context():
+            self.task._invalidate_observations(self.hwnd)
+            return None
+        return view
+
     def _write_view(self, timeout_ms, *, refresh=False):
         """Coverage for native writes without a reference. Never cache a negative by HWND."""
         self.verify()
-        view = self.latest
-        if (refresh or view is None or not view._current() or view.root is not None
-                or view.scope != self.scope or view.depth < self.depth or view.partial):
+        view = None if refresh else self._cached_coverage()
+        if view is None:
             view = self.inspect(timeout_ms=timeout_ms)
         else:
             self.task.counts["coverage_reused"] += 1
@@ -1050,6 +1106,7 @@ class Window:
         if self.backend.front()!=self.hwnd:
             self._dispatch_identity()
             tick = self.backend.input_tick()
+            self.task._invalidate_observations()
             check(self.backend.activate(self.hwnd) and self.backend.front()==self.hwnd,
                   "activation not confirmed", "unavailable")
             self.task.counts["focus_changes"] += 1
@@ -1108,12 +1165,18 @@ class Window:
         watcher.start()
         try:
             yield check_now
-            check_now()
+        except BaseException:
+            # A callback may fail before the next poll. Preserve its error
+            # while still revoking stale views in the owner thread.
+            if not conflict.is_set():
+                sample()
+            raise
         finally:
             done.set()
             watcher.join()
             if conflict.is_set():
                 self.task.paused = True
+        check_now()
 
     def capability(self, where, verb, *, mode="background", value=None, expected=None,
                    plain=False, timeout_ms=3000, field_panel=None):
@@ -1160,6 +1223,7 @@ class Window:
             front = self.backend.front()
             check(time.monotonic() <= end, "preflight deadline", "timeout")
             if not front or (front == self.hwnd) != (mode == "foreground"):
+                self.task._invalidate_observations()
                 return result("policy_denied", "input_conflict")
             if mode == "foreground" and verb in ("click", "double_click", "right_click", "scroll"):
                 # Bounds alone cannot attest to an unobstructed physical hit.
@@ -1214,6 +1278,10 @@ class Window:
                 check(eligible, "local verification requires an exact background plain edit", "unsupported")
             a = _make_action(verb, value)
             with self._guard(headed) if mode!="read" else _readonly_guard(self) as guard:
+                if eligible and field_panel is None and self.hwnd in t._virtualized:
+                    current = self._cached_coverage()
+                    if current is not None:
+                        current._require_global()
                 if (eligible and getattr(self.backend,"direct_fields",False) and before_send is None
                         and field_panel is None and self.hwnd not in t._virtualized
                         and where.get("id") and (local is True or (local is None

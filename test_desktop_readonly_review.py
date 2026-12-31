@@ -195,6 +195,48 @@ class ExactTitleWindows(unittest.TestCase):
             print("GS native gate",json.dumps(dict(attempted=info["attempted"],resubmitted=result["writes"],
                   events=[events,[]],activations=len(list(root.glob("*.activated"))))))
 
+    def test_handoff_invalidates_native_panel_coverage(self):
+        # The windows, DLL reads, panel and event logs are real. Inject only
+        # the foreground sample and the provider's change in visible scope.
+        with self.pair() as (task, root, _, _, pair, a, _, _, finish):
+            win = task.attach_exact(pair[a])
+            panel = series.CheckboxPanel.locate(win,[dict(role="checkbox",id="102",name="Preview")])
+            path = root / "handoff.json"
+            original = task.backend.snapshot
+            old = win.inspect()
+            cursor = old.page({},limit=1)["next_cursor"]
+            with patch.object(task.backend,"front",return_value=win.hwnd), self.assertRaises(d.TaskError) as caught:
+                win.perform(BUTTON,"click",mode="background",verify=lambda _:True)
+            self.assertEqual((caught.exception.code,caught.exception.info["delivery"]),("input_conflict","not_sent"))
+            self.assertTrue(task.paused)
+            expired_on_pause = not old._current()
+            self.assertEqual(panel.read(),(False,))
+            task.resume(inspected=True)
+            expired_on_resume = not old._current()
+
+            def visible(*args):
+                return dict(original(*args),visible_only=True)
+
+            with patch.object(task.backend,"snapshot",side_effect=visible) as observed:
+                try:
+                    result = panel.set([True],path,apply=True)
+                except d.TaskError as error:
+                    result = error.info
+            checked = panel.read()
+            finish()
+            events = [(root/name).read_text().splitlines() if (root/name).exists() else []
+                      for name in ("A.events","B.events")]
+            print("GS handoff",json.dumps(dict(injected=["foreground","visible_only"],scans=observed.call_count,
+                  writes=task.counts["background"],expired=[expired_on_pause,expired_on_resume],checked=checked,
+                  journal=path.exists(),events=events,activations=len(list(root.glob("*.activated"))))))
+            self.assertTrue(expired_on_pause and expired_on_resume)
+            self.assertIsNotNone(cursor)
+            with self.assertRaises(d.TaskError):
+                old.page({},limit=1,cursor=cursor)
+            self.assertEqual((observed.call_count,task.counts["background"],checked,events), (1,0,(False,),[[],[]]))
+            self.assertFalse(path.exists())
+            self.assertEqual((result["delivery"],result["evidence"]), ("not_sent","virtualized"))
+
     def test_unsafe_pixel_routes_reject_before_dispatch(self):
         with self.pair() as (task, root, proc, _, pair, a, b, _, finish):
             api = task.native

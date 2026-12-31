@@ -61,6 +61,9 @@ def _write(win, mode, data, tokens, records, mark, coverage):
         with win._guard(False) as guard:
             win._dispatch_identity()
             guard()
+            # Native plans acquire their coverage before the writer lock. The
+            # user may already have returned focus by the first guard sample.
+            check(win._cached_coverage() is coverage, "input changed before native batch", "input_conflict")
             task.counts["native_batches"] += 1
             with task.timed("native_batch"):
                 result = task.backend.series(win.scope, mode, data, event)
