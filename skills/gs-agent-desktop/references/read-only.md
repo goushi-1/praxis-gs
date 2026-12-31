@@ -50,6 +50,28 @@ def probe(win, field, old, new):
 
 `probe_delivery="not_sent"` 只描述本次查询。发生未知送达时 `delivery="unknown"` 并要求 `recheck_before_retry`。恢复检查点遇到身份不符时，请分别查看本次请求的 `request_delivery` 与历史操作的 `previous_delivery`。原生策略拒绝与技术不支持分别映射，不能通过权限或策略错误推导自动降级。此阶段不提供自动前台回退。
 
+## 同一观察批量预检
+
+同一窗口做多项判断时，使用 `win.capabilities(requests, view=None, timeout_ms=3000)`。已有整窗观察且正在分页时显式传入该对象。原单项 `capability` 对符合前置条件的请求仍会重新观察，可能令原游标失效。
+
+```python
+def preview_fields(win, entries):
+    view = win.inspect()
+    requests = [
+        dict(where=selector, verb="set_value", mode="background",
+             expected=old, value=new, plain=True)
+        for selector, old, new in entries
+    ]
+    report = win.capabilities(requests, view=view, timeout_ms=2000)
+    return report["observation"], report["items"]
+```
+
+- 每批 1–256 个字典，必填 `where`、`verb`，可选 `mode`、`value`、`expected`、`plain`。不接受回调、瞬时引用、逐项超时或 `field_panel`。需要独立业务身份读取器时使用原单项接口。请求不授权、不激活、不发送。
+- 按输入顺序返回与单项相同的判定结构。只读任务预览用 `mode="read"`。检查后台或前台需相应任务权限。保存待核实、暂停或送达未知时返回相应阻断结果，`observation` 为 None，不额外读树。
+- 不传 `view` 时优先复用该窗口当前完整且深度足够的整窗观察。缺少时最多补一次。显式传入的对象必须属于本任务的同一个窗口对象且仍有效。子树、不完整、旧版或其他别名的观察不能替换成新观察继续。只读复用不会打断有效游标。
+- 单项缺失、歧义、缺证或未授权可逐项报告。整批共享一条截止时间。窗口、输入上下文、权限或观察换代，以及原值不符等导致整批失效时抛出 `TaskError`，不交付半批结果。先检查原任务和当前窗口，不能拼接不同版本的页或绕过暂停。
+- 已有观察只代表采样时的控件状态。应用可能在没有输入时自行更新。需要最新内容时先 `inspect()`。执行时仍须重新验证目标、旧值、交互条件和送达。批量预检不发放写入引用。
+
 ## 按观察分页和比较
 
 ```python
