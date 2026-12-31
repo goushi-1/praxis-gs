@@ -23,6 +23,56 @@ with patch.dict(sys.modules, background_controls=controls):
 @unittest.skipUnless(sys.platform == "win32" and os.getenv("GS_DESKTOP_LIVE_TEST") == "1",
                      "opt-in interactive Windows test")
 class InactiveWindowTests(unittest.TestCase):
+    def test_stable_and_changed_document_canvas_previews(self):
+        """The same pixels can belong to a different document. No physical input."""
+        from test_desktop_readonly_review import ExactTitleWindows
+        with ExactTitleWindows.pair(self,physical_pixels=True) as fixture:
+            task,root,proc,_,pair,a,b,wait_for,finish = fixture
+            api = task.native
+            # Use the same PID, two equal titles and two different positions.
+            args = {}
+            marks = {}
+            options = dict(expected_pid=proc.pid,release_only=True)
+            for site,wid,x in (("A",a,20),("B",b,112)):
+                child = int((root/(site+".canvas")).read_text())
+                args[site] = wid,pair[wid]["app"],child
+                marks[site] = api.raster_mark(*args[site],(x,18,64,64),expected_pid=proc.pid)
+
+            requests = {}
+            for site,other,cx in (("A","B",52),("B","A",144)):
+                request = (*args[site],marks[site],marks[other])
+                match = api.raster_locate(*request,expected_pid=proc.pid)
+                self.assertEqual(match["point"],[cx,50])
+                requests[site] = (*request, match["target"])
+
+            def preview(site):
+                plan = api.raster_select(*requests[site],**options)
+                self.assertEqual(plan["results"],["planned"],(site,plan))
+                self.assertFalse(plan["apply"])
+                self.assertEqual(plan["point"],[52 if site=="A" else 144,50])
+
+            with patch.object(api,"_read",wraps=api._read) as native:
+                for _ in range(3):
+                    preview("A")
+                    preview("B")
+                # Change only the fixture's own A title. Never ask it for focus.
+                (root/"rename").touch()
+                wait_for("renamed")
+                for apply in (False,True):
+                    denied = api.raster_select(*requests["A"],apply=apply,**options)
+                    self.assertEqual(denied["results"],[],denied)
+                    self.assertIn("canvas, match or expected appearance changed",denied["error"])
+                    self.assertFalse(denied["recheck_before_retry"])
+                preview("B")
+                # Operation zero is a native inspection. Operation 15 sends a release.
+                operations = [c.args[6] for c in native.call_args_list if c.args[0]=="gs_surface"]
+                self.assertEqual(operations,[0]*9)
+            finish()
+            self.assertFalse(list(root.glob("*.events")))
+            self.assertFalse(list(root.glob("*.tile")))
+            print("GS canvas plans",json.dumps(dict(stable=7,stale=2,dispatches=0,activations=0,
+                                                       error=denied["error"])))
+
     def test_bundled_win32_notifications(self):
         """A disposable process owns both windows and logs even transient WM_ACTIVATE."""
         import time
@@ -170,7 +220,7 @@ class InactiveWindowTests(unittest.TestCase):
                         self.assertEqual(match["point"], [cx, 50])
                         options = dict(release_only=True, expected_pid=proc.pid)
                         plan = api.raster_select(*request, match["target"], **options)
-                        self.assertEqual(plan["results"], ["planned"])
+                        self.assertEqual(plan["results"], ["planned"], (side, plan))
                         self.assertFalse((root / f"{side}.tile").exists())
                         result = api.raster_select(*request, match["target"], apply=True, **options)
                         if side == "A":

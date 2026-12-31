@@ -224,6 +224,15 @@ class Receipt:
                 wait = min(.065, max(0, first+_STABLE_SECONDS-now))
             time.sleep(min(wait, max(0, self.end-now)))
 
+    def note_conflict(self, signal, *, reviewing, thread_changed=False):
+        """Keep the original dispatch evidence and the latest review independent."""
+        if self.signal is None:
+            self.signal = signal
+        if reviewing:
+            self.review_conflict = signal[0]
+        if thread_changed or signal[0]=="target_thread_changed":
+            self.retired = True
+
     def review(self, *, automatic=False):
         """Never promote an observation to a native acknowledgement or clear a pause."""
         from desktop_task import TaskError, _native_error, _conflict
@@ -233,7 +242,7 @@ class Receipt:
         self.effect = "unverified"
         try:
             self.remaining()
-            with w._guard(self.mode=="foreground", reviewing=True) as guard:
+            with w._guard(self.mode=="foreground", self, reviewing=True) as guard:
                 if automatic and w.backend.front()!=self.front:
                     raise _conflict("foreground_changed","verify")
                 self.observe(guard)
@@ -243,12 +252,9 @@ class Receipt:
             self.review_error = _native_error(exc)
             if self.review_error=="window_changed":
                 self.retired = True
-            if isinstance(exc,TaskError) and exc.code=="input_conflict":
-                self.review_conflict = exc.info.get("conflict_reason")
-                if self.review_conflict=="target_thread_changed":
-                    self.retired = True
-                if not self.signal:
-                    self.signal = (self.review_conflict,exc.info.get("stage"))
+            if isinstance(exc,TaskError) and exc.code=="input_conflict" and not self.review_conflict:
+                # Entry rejection can happen before the watcher starts.
+                self.note_conflict((exc.info.get("conflict_reason"),exc.info.get("stage")),reviewing=True)
         finally:
             # Even a successful read during an interruption is not reusable write coverage.
             w.task._invalidate_observations()
@@ -257,15 +263,14 @@ class Receipt:
         self.code, self.cause = info["code"], info.get("cause")
         self.delivery, self.started = info["delivery"], info["dispatch_started"]
         if not self.signal and self.code=="input_conflict":
-            self.signal = (info.get("conflict_reason"),info.get("stage"))
+            self.note_conflict((info.get("conflict_reason"),info.get("stage")),reviewing=False)
         if not self.started or self.goal is None:
             return
         task = self.window.task
         self.effect = "unverified"
         if self.cause in ("timeout","verification_failed","unavailable","ambiguous","permission","window_changed"):
             self.review_error = self.cause
-        self.retired = self.retired or self.cause=="window_changed" or bool(
-            self.signal and self.signal[0]=="target_thread_changed")
+        self.retired = self.retired or self.cause=="window_changed"
         # A single passive review may consume only the original time left.
         if (not self.retired and not task.counts["save_pending"] and not task._pending_recovery
                 and not self.samples and self.cause in ("input_conflict","timeout","unknown","unavailable")

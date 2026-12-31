@@ -1295,7 +1295,8 @@ class Window:
             raise _conflict("monitor_failed","entry") from exc
         if not start or (start==self.hwnd)!=headed:
             raise _conflict("foreground_mismatch","entry")
-        if receipt is not None:
+        if receipt is not None and not reviewing:
+            # A review must compare against the original dispatch foreground.
             receipt.front = start
         conflict = threading.Event()
         done = threading.Event()
@@ -1304,9 +1305,15 @@ class Window:
 
         def sample():
             try:
-                if self.backend.front()!=start:
+                switched = self.backend.front()!=start
+                changed = (hasattr(self.backend,"target_thread")
+                           and self.backend.target_thread(self.hwnd)!=self.scope[-1])
+                if changed:
+                    # Identity loss is terminal even if another signal was first.
+                    first["thread_changed"] = True
+                if switched:
                     reason = "foreground_changed"
-                elif hasattr(self.backend,"target_thread") and self.backend.target_thread(self.hwnd)!=self.scope[-1]:
+                elif changed:
                     reason = "target_thread_changed"
                 elif monitor_input and self.backend.input_tick()!=tick:
                     reason = "input_changed"
@@ -1316,7 +1323,7 @@ class Window:
                 reason = "monitor_failed"
             # Both samplers can observe the same change. Keep the first evidence.
             event = (reason,stage)
-            if first.setdefault("signal", event) is event and receipt is not None:
+            if first.setdefault("signal", event) is event and receipt is not None and not reviewing:
                 receipt.order.append("conflict")
             conflict.set()
 
@@ -1325,6 +1332,14 @@ class Window:
                 sample()
                 if conflict.is_set():
                     return
+
+        def pause():
+            # Publish on the owner thread, including when the guarded read
+            # raised before the next poll. Do not replace that exception.
+            self.task.paused = True
+            if receipt is not None:
+                receipt.note_conflict(first["signal"], reviewing=reviewing,
+                                      thread_changed=first.get("thread_changed",False))
 
         def check_now(next_stage=None):
             nonlocal stage
@@ -1335,9 +1350,7 @@ class Window:
                 if reviewing or receipt is not None and (next_stage=="dispatch" or done.is_set()):
                     sample()
             if conflict.is_set():
-                self.task.paused = True
-                if receipt is not None:
-                    receipt.signal = first["signal"]
+                pause()
                 raise _conflict(*first["signal"])
             if next_stage:
                 stage = next_stage
@@ -1349,16 +1362,14 @@ class Window:
         except BaseException:
             # A callback may fail before the next poll. Preserve its error
             # while still revoking stale views in the owner thread.
-            if not conflict.is_set():
+            if not conflict.is_set() or reviewing:
                 sample()
             raise
         finally:
             done.set()
             watcher.join()
             if conflict.is_set():
-                self.task.paused = True
-                if receipt is not None:
-                    receipt.signal = first["signal"]
+                pause()
                 if first["signal"][0]=="foreground_changed":
                     self.task.counts["focus_changes"] += 1
         check_now()

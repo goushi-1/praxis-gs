@@ -252,6 +252,126 @@ class Receipts(unittest.TestCase):
         self.assertEqual((len(self.b.log),self.b.active,self.b.after),(1,44,1))
         self.assertTrue(self.t.paused)
 
+    def _review_fault(self, signal, *, explicit=False, acknowledged=False):
+        # Simulate two events in one synchronous observation. The observer
+        # fails before it could call guard() again, but the monitor still ran.
+        def broken(_):
+            if signal=="input_changed":
+                self.b.tick+=1
+            elif signal=="foreground_changed":
+                self.b.active=77
+            elif signal=="target_thread_changed":
+                self.b.thread+=1
+            elif signal=="monitor_failed":
+                self.b.input_tick=Mock(side_effect=OSError())
+            raise TimeoutError()
+
+        if not explicit:
+            self.b.on_read=broken
+        if acknowledged:
+            row=self.handoff()
+        else:
+            self.b.active=44
+            self.b.on_send=Mock(side_effect=TimeoutError())
+            row=self.error("unknown",self.w.perform,FIELD,"set_value",**CLEAR)["receipt"]
+        if explicit:
+            self.assertEqual(row["effect"],"verified")
+            self.b.on_read=broken
+            row=self.t.reconcile(row["action_id"])
+
+        self.assertEqual(row["review"],"explicit" if explicit else "automatic")
+        self.assertEqual((row["effect"],row["review_error"]),("unverified","timeout"))
+        self.assertEqual(row["delivery"],"acknowledged" if acknowledged else "unknown")
+        self.assertEqual((len(self.b.log),row["can_continue"]),(1,False))
+        self.assertTrue(self.t.paused)
+        self.assertIsNone(self.w.latest)
+        self.assertEqual(self.t.inspect_interruption(),row)
+        return row
+
+    def test_timeout_does_not_hide_input_during_passive_review(self):
+        row=self._review_fault("input_changed")
+        self.assertTrue(row["interaction_conflict"])
+        self.assertEqual((row["review_conflict"],row["stage"]),("input_changed","verify"))
+        self.assertTrue(self.t._unconfirmed_dispatch)
+        self.t.resume(inspected=True)
+        self.error("permission",self.resume,row)
+        self.assertTrue(self.t.paused)
+        self.assertEqual(len(self.b.log),1)
+
+    def test_timeout_does_not_hide_focus_loss_in_explicit_review(self):
+        row=self._review_fault("foreground_changed",explicit=True)
+        self.assertEqual((row["review_conflict"],row["conflict_reason"]),
+                         ("foreground_changed","foreground_changed"))
+        self.assertTrue(self.t._unconfirmed_dispatch)
+        self.assertEqual(self.b.active,77)
+
+    def test_monitor_fault_and_observation_error_are_distinct(self):
+        row=self._review_fault("monitor_failed")
+        self.assertEqual(row["review_conflict"],"monitor_failed")
+        self.assertTrue(row["interaction_conflict"])
+
+    def test_snapshot_timeout_only_does_not_invent_an_input_conflict(self):
+        row=self._review_fault(None)
+        self.assertFalse(row["interaction_conflict"] or row["retired"])
+        self.assertIsNone(row["review_conflict"])
+        self.b.on_read=None
+        fresh=self.t.reconcile(row["action_id"])
+        self.assertEqual((fresh["delivery"],fresh["effect"]),("unknown","verified"))
+        self.assertIsNone(fresh["review_error"])
+        self.assertTrue(self.t.paused and self.t._unconfirmed_dispatch)
+        self.assertEqual(len(self.b.log),1)
+
+    def _retired_after_failed_read(self, *, explicit):
+        row=self._review_fault("target_thread_changed",explicit=explicit,acknowledged=True)
+        # The same numeric ID has returned. A known loss of identity is final.
+        self.b.thread=8
+        self.b.on_read=None
+        reads=len(self.b.observations)
+        self.t.resume(inspected=True)
+        self.error("permission",self.resume,row)
+        self.error("permission",self.t.reconcile,row["action_id"])
+        self.error("permission",self.other.perform,FIELD,"set_value",**CLEAR)
+        self.assertTrue(self.t.paused and row["retired"])
+        self.assertEqual((len(self.b.log),len(self.b.observations)),(1,reads))
+        self.assertEqual((row["conflict_reason"],row["stage"]),("input_changed","dispatch"))
+        self.assertEqual(row["review_conflict"],"target_thread_changed")
+
+    def test_changed_thread_during_failed_automatic_review_is_terminal(self):
+        self._retired_after_failed_read(explicit=False)
+
+    def test_changed_thread_during_failed_explicit_review_is_terminal(self):
+        self._retired_after_failed_read(explicit=True)
+
+    def test_new_foreground_before_automatic_review_never_replaces_original(self):
+        self.b.active=44
+        self.b.on_send=Mock(side_effect=TimeoutError())
+        old=self.b.front
+        # Simulate a handoff in the gap between the two interaction leases.
+        def current():
+            return 77 if self.t._interruption is not None else old()
+        with patch.object(self.b,"front",side_effect=current):
+            row=self.error("unknown",self.w.perform,FIELD,"set_value",**CLEAR)["receipt"]
+        self.assertEqual((row["review_conflict"],row["samples"]),("foreground_changed",0))
+        self.assertEqual((len(self.b.log),self.b.after),(1,0))
+        self.assertTrue(self.t.paused and self.t._unconfirmed_dispatch)
+
+    def test_focus_change_cannot_mask_concurrent_loss_of_identity(self):
+        row=self.handoff()
+        def interrupted(_):
+            self.b.active=77
+            self.b.thread+=1
+            raise TimeoutError()
+        self.b.on_read=interrupted
+        review=self.t.reconcile(row["action_id"])
+        self.b.active=9
+        self.b.thread=8
+        self.b.on_read=None
+        self.assertEqual((review["conflict_reason"],review["review_error"]),("input_changed","timeout"))
+        self.assertTrue(review["retired"])
+        self.error("permission",self.resume,row)
+        self.assertTrue(self.t.paused)
+        self.assertEqual(len(self.b.log),1)
+
     def test_second_condition_cannot_mask_an_already_open_menu(self):
         self.b.active=44
         self.b.state=True
@@ -642,16 +762,36 @@ class Receipts(unittest.TestCase):
 @unittest.skipUnless(sys.platform=="win32" and os.getenv("GS_DESKTOP_LIVE_TEST")=="1", "opt-in pair")
 class NativeReceipts(unittest.TestCase):
     """Only our temporary pair. Never inject a key or focus either window."""
-    def exercise(self, lost):
+    def exercise(self, lost, *, handoff=False, fail_read=False):
         from test_desktop_readonly_review import ExactTitleWindows
         with ExactTitleWindows.pair(self) as (task,root,_,_,pair,a,b,_,finish):
             win = task.attach_exact(pair[a])
             task.attach_exact(pair[b])
             target = dict(id="102",role="checkbox",name="Preview")
             send = task.backend.send
+            sent = changed = False
+            if handoff:
+                # Retain every real input change. Add a synthetic transition
+                # only after the first real post-send snapshot. No OS input.
+                tick = task.backend.input_tick
+                snapshot = task.backend.snapshot
+
+                def read(*args):
+                    nonlocal changed
+                    result = snapshot(*args)
+                    if sent:
+                        changed = True
+                        if fail_read:
+                            raise TimeoutError()
+                    return result
+
+                self.enterContext(patch.object(task.backend,"snapshot",read))
+                self.enterContext(patch.object(task.backend,"input_tick",lambda:tick()+(changed<<32)))
 
             def dispatch(*args):
+                nonlocal sent
                 response = send(*args)
+                sent = True
                 if lost:
                     # Lose the return only after the actual DLL call completed.
                     raise TimeoutError()
@@ -673,7 +813,6 @@ class NativeReceipts(unittest.TestCase):
                     row = check()["receipt"]
                     self.assertEqual(row["delivery"],"confirmed")
                     self.assertFalse(task.paused)
-                self.assertEqual(row["effect"],"verified")
                 self.assertEqual(row["can_continue"],not lost)
                 self.assertEqual(spy.call_count,1)
             finish()
@@ -682,11 +821,30 @@ class NativeReceipts(unittest.TestCase):
                 return file.read_text().splitlines() if file.exists() else []
             self.assertEqual((events("A"),events("B")),(["102/A-Preview/1/2/2"],[]))
             print("GS receipt",json.dumps(dict(lost=lost,delivery=row["delivery"],effect=row["effect"],
+                                                handoff=handoff,fail_read=fail_read,samples=row["samples"],
+                                                review_error=row["review_error"],conflict=row["review_conflict"],
                                                 paused=task.paused,sent=spy.call_count,activations=0,
                                                 events=[events("A"),events("B")])))
+            if handoff:
+                self.assertTrue(changed)
+                self.assertEqual(row["effect"],"unverified")
+                self.assertEqual(row["review_error"],"timeout" if fail_read else "input_conflict")
+                self.assertEqual(row["review_conflict"],"input_changed")
+            else:
+                self.assertEqual(row["effect"],"verified",
+                                 (row["review_error"],row["review_conflict"],row["samples"]))
+                self.assertIsNone(row["review_error"])
+                self.assertIsNone(row["review_conflict"])
+                self.assertGreaterEqual(row["samples"],2)
 
     def test_background_ack(self):
         self.exercise(False)
 
     def test_background_lost_return(self):
         self.exercise(True)
+
+    def test_lost_return_then_input_during_review(self):
+        self.exercise(True,handoff=True)
+
+    def test_lost_return_then_concurrent_input_and_timeout(self):
+        self.exercise(True,handoff=True,fail_read=True)

@@ -25,7 +25,7 @@ SECOND = "GS second document"
                      "opt-in disposable Windows pair")
 class ExactTitleWindows(unittest.TestCase):
     @contextmanager
-    def pair(self):
+    def pair(self, *, physical_pixels=False):
         # The temporary process owns both windows. Always reap it, even on an assertion.
         source = Path(__file__).resolve().parent / "tests/desktop/InactiveWindows.cs"
         compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
@@ -35,7 +35,10 @@ class ExactTitleWindows(unittest.TestCase):
             subprocess.run([compiler, "/nologo", "/target:winexe", "/platform:x64", f"/out:{exe}", source],
                            check=True, cwd=root, timeout=30)
             with patch.dict(os.environ, AGENT_DESKTOP_HOME=str(root/"state")), d.DesktopTask(write=True) as task:
-                proc = subprocess.Popen([exe, str(os.getpid())], cwd=root)
+                args = [exe, str(os.getpid())]
+                if physical_pixels:
+                    args.append("--physical-pixels")
+                proc = subprocess.Popen(args, cwd=root)
 
                 def wait_for(name):
                     end = time.monotonic()+5
