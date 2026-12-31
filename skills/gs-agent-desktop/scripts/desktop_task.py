@@ -1191,14 +1191,12 @@ class Window:
         """Read-only, one complete observation or no results. Never accepts callbacks."""
         task = self.task
         task.ready()
-        budget = _timeout(timeout_ms)/1000
-        end = time.monotonic() + budget
-        precise_end = time.perf_counter() + budget
+        # A single GetTickCount64 tick on Windows Python 3.12 can exceed the
+        # entire budget. Use one high-resolution monotonic deadline throughout.
+        end = time.perf_counter() + _timeout(timeout_ms)/1000
 
         def remaining():
-            # On Windows Python 3.12 a whole short batch can fit between monotonic
-            # ticks. Enforce the same budget on high-resolution elapsed time too.
-            left = min(end-time.monotonic(), precise_end-time.perf_counter())
+            left = end - time.perf_counter()
             check(left > 0, "capability batch deadline", "timeout")
             return left
 
@@ -1243,10 +1241,17 @@ class Window:
             check(whole(view), "need a complete full-depth observation", "unavailable")
         try:
             context = self._interaction_context()
+            remaining()
             self._dispatch_identity()
             if view is None:
-                view = (self.latest if whole(self.latest) else
-                        self.inspect(timeout_ms=max(1, int(remaining()*1000))))
+                if whole(self.latest):
+                    view = self.latest
+                else:
+                    # Only the snapshot API requires whole milliseconds. Keep
+                    # the fractional remainder and enforce the original cutoff.
+                    ms = min(timeout_ms, math.ceil(remaining()*1000))
+                    view = self.inspect(timeout_ms=ms)
+                    remaining()
             check(whole(view), "incomplete capability observation", "unavailable")
             items = []
             for req in requests:

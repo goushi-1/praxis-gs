@@ -201,7 +201,7 @@ class Bulk(unittest.TestCase):
         def late(*args,**kw):
             clock[0]+=.03
             return original(*args,**kw)
-        with patch.object(v,"_one",side_effect=late),patch.object(d.time,"monotonic",lambda:clock[0]):
+        with patch.object(v,"_one",side_effect=late),patch.object(d.time,"perf_counter",lambda:clock[0]):
             self.assertEqual(self.error(self.w.capabilities,[EDIT],view=v,timeout_ms=20),"timeout")
 
     def test_weak_virtual_identity_and_redaction(self):
@@ -319,11 +319,128 @@ class ReadOnlyBatch(unittest.TestCase):
             return d.View._one(view, *args, **kw)
         # Use 0.6 ms before the row and 19.2 ms inside it. The final identity
         # check uses no further budget. Only the original 20 ms deadline applies.
-        with patch.object(d.time, "monotonic", lambda: clock[0]), \
+        with patch.object(d.time, "perf_counter", lambda: clock[0]), \
                 patch.object(d.View, "_validate", staticmethod(prepare)), \
                 patch.object(view, "_one", side_effect=resolve):
             report = self.w.capabilities([self.preview], view=view, timeout_ms=20)
         self.assertEqual(report["items"][0]["code"], "preview_only")
+
+
+class ShortBudget(unittest.TestCase):
+    preview = dict(EDIT, mode="read")
+
+    def setUp(self):
+        self.coarse, self.precise = 10., 100.
+        self.enterContext(patch.object(d.time, "monotonic", lambda: self.coarse))
+        self.enterContext(patch.object(d.time, "perf_counter", lambda: self.precise))
+        self.b = Fake()
+        self.t = self.enterContext(d.DesktopTask(backend=self.b))
+        self.w = self.t.window("w-9", "demo.exe", 100)
+        for method in ("activate", "send"):
+            self.enterContext(patch.object(self.b, method, side_effect=AssertionError))
+
+    def expired(self, **options):
+        with self.assertRaises(d.TaskError) as error:
+            self.w.capabilities([self.preview]*2, timeout_ms=10, **options)
+        self.assertEqual((error.exception.code, error.exception.info["delivery"]), ("timeout", "not_sent"))
+        self.assertNotIn("items", error.exception.info)
+
+    def check_paths(self, coarse_ms, precise_ms, expired):
+        validate = d.View._validate
+        def advance_once(*args, **kw):
+            validate(*args, **kw)
+            self.coarse = 10. + coarse_ms/1000
+            self.precise = 100. + precise_ms/1000
+
+        def state():
+            return self.t.paused, self.t._unconfirmed_dispatch, self.t.counts["save_pending"]
+
+        for path in ("cold", "explicit", "implicit", "paused", "save_pending", "unknown"):
+            with self.subTest(path=path):
+                self.coarse, self.precise = 10., 100.
+                self.t.paused = path in ("paused", "unknown")
+                self.t._unconfirmed_dispatch = path == "unknown"
+                self.t.counts["save_pending"] = int(path == "save_pending")
+                view = self.w.inspect() if path in ("explicit", "implicit") else None
+                options = {"view":view} if path == "explicit" else {}
+                before, reads = state(), len(self.b.observations)
+                with patch.object(d.View, "_validate", staticmethod(advance_once)):
+                    if expired:
+                        self.expired(**options)
+                    else:
+                        report = self.w.capabilities([self.preview]*2, timeout_ms=10, **options)
+                        expected = path if any(before) else "preview_only"
+                        self.assertEqual([item["code"] for item in report["items"]], [expected]*2)
+                        self.assertEqual(report["observation"], None if any(before) else self.w.latest.observation)
+                self.assertEqual(before, state())
+                self.assertEqual(len(self.b.observations)-reads, int(path == "cold" and not expired))
+
+    def test_one_coarse_tick_cannot_spend_ten_ms(self):
+        self.check_paths(15, .25, False)
+
+    def test_real_timeout_while_coarse_clock_stalls(self):
+        self.check_paths(0, 11, True)
+
+    def test_real_timeout_across_coarse_tick(self):
+        self.check_paths(16, 11, True)
+
+    def test_cold_snapshot_keeps_fraction_and_cannot_extend_deadline(self):
+        identity = self.w._dispatch_identity
+        def prepare():
+            identity()
+            self.precise = max(self.precise, 100.00025)
+        def read(*args):
+            # Only the backend accepts whole milliseconds. A 9.6 ms read
+            # still fits the 9.75 ms left after the first identity check.
+            self.assertEqual(args[-1], 10)
+            self.precise = finish
+            return Fake.snapshot(self.b, *args)
+        for finish in (100.00985, 100.010, 100.011):
+            with self.subTest(finish=finish), patch.object(self.w, "_dispatch_identity", side_effect=prepare), \
+                    patch.object(self.b, "snapshot", side_effect=read):
+                self.t._invalidate_observations()
+                self.precise = 100.
+                if finish < 100.010:
+                    result = self.w.capabilities([self.preview], timeout_ms=10)
+                    self.assertEqual(result["items"][0]["code"], "preview_only")
+                else:
+                    self.expired()
+        self.assertEqual(len(self.b.observations), 3)
+
+    def test_final_identity_and_delivery_share_the_original_deadline(self):
+        view = self.w.inspect()
+        identity, context = self.w._dispatch_identity, self.w._interaction_context
+        for phase in ("identity", "delivery", "in_time"):
+            calls = []
+            self.precise = 100.
+
+            def verify():
+                identity()
+                calls.append(True)
+                if len(calls) == 2:
+                    self.precise = 100.011 if phase == "identity" else 100.00999
+
+            def sample():
+                if len(calls) == 2 and phase == "delivery":
+                    self.precise = 100.011
+                return context()
+            with self.subTest(phase=phase), patch.object(self.w, "_dispatch_identity", side_effect=verify), \
+                    patch.object(self.w, "_interaction_context", side_effect=sample):
+                if phase == "in_time":
+                    result = self.w.capabilities([self.preview]*2, view=view, timeout_ms=10)
+                    self.assertEqual([r["code"] for r in result["items"]], ["preview_only"]*2)
+                else:
+                    self.expired(view=view)
+                self.assertEqual(len(calls), 2)
+
+    def test_original_integer_timeout_bounds(self):
+        for ms in (0, 60001, 1.5, True):
+            with self.subTest(ms=ms), self.assertRaises(d.TaskError):
+                self.w.capabilities([self.preview], timeout_ms=ms)
+        self.assertFalse(self.b.observations)
+        for ms in (1, 60000):
+            result = self.w.capabilities([self.preview], timeout_ms=ms)
+            self.assertEqual(result["items"][0]["code"], "preview_only")
 
 
 class BatchDeadline(unittest.TestCase):
@@ -334,8 +451,7 @@ class BatchDeadline(unittest.TestCase):
         self.b = Fake()
         self.t = self.enterContext(d.DesktopTask(backend=self.b))
         self.w = self.t.window("w-9", "demo.exe", 100)
-        self.clock = 10.
-        self.enterContext(patch.object(d.time, "monotonic", lambda: self.clock))
+        self.enterContext(patch.object(d.time, "monotonic", lambda: 10.))
         self.precise = 100.
         self.enterContext(patch.object(d.time, "perf_counter", lambda: self.precise))
         for method in ("activate", "send", "identity", "front", "input_tick", "snapshot"):
@@ -362,7 +478,7 @@ class BatchDeadline(unittest.TestCase):
         validate = d.View._validate
         def slow(*args, **kw):
             validate(*args, **kw)
-            self.clock += .025
+            self.precise += .025
         with patch.object(d.View, "_validate", staticmethod(slow)):
             for code in ("normal", *self.blocked):
                 with self.subTest(code=code):
@@ -384,7 +500,7 @@ class BatchDeadline(unittest.TestCase):
         probe = self.w.capability
         def slow(**kw):
             row = probe(**kw)
-            self.clock += .011
+            self.precise += .011
             return row
         for code in self.blocked:
             for count in (2, 256):
@@ -397,10 +513,10 @@ class BatchDeadline(unittest.TestCase):
         validate, probe = d.View._validate, self.w.capability
         def first(*args, **kw):
             validate(*args, **kw)
-            self.clock += .012
+            self.precise += .012
         def second(**kw):
             row = probe(**kw)
-            self.clock += .009
+            self.precise += .009
             return row
         with patch.object(d.View, "_validate", staticmethod(first)), \
                 patch.object(self.w, "capability", side_effect=second):
