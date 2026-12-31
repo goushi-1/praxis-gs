@@ -45,7 +45,8 @@ _WRITER = threading.Lock()
 @contextmanager
 def _exclusive():
     """Fail closed on re-entry or a competing task. No queued stale actions."""
-    check(_WRITER.acquire(blocking=False), "another task is writing", "input_conflict")
+    check(_WRITER.acquire(blocking=False), "another task is writing", "input_conflict",
+          conflict_reason="writer_busy", stage="entry")
     handle = None
     owned = False
     try:
@@ -60,7 +61,8 @@ def _exclusive():
             check(handle, "cannot open the desktop writer mutex", "permission")
             result = k.WaitForSingleObject(handle, 0)
             owned = result in (0, 0x80)
-            check(result == 0, "writer busy or abandoned, inspect current state", "input_conflict")
+            check(result == 0, "writer busy or abandoned, inspect current state", "input_conflict",
+                  conflict_reason="writer_abandoned" if owned else "writer_busy", stage="entry")
         yield
     finally:
         try:
@@ -464,6 +466,21 @@ KINDS = {"click": 0, "double_click": 1, "right_click": 2, "set_value": 4, "focus
 FOREGROUND = {"double_click", "focus", "key", "right_click", "scroll", "click", "select", "expand", "collapse", "set_value"}
 BLOCKED = {"disabled", "hidden", "offscreen", "password", "protected"}
 MODS = ("meta", "ctrl", "alt", "shift")
+
+
+def _conflict(reason, stage):
+    # The last-input tick is not an attribution mechanism. No event is exempt.
+    return TaskError("input_conflict", "foreground or input changed",
+                     conflict_reason=reason, stage=stage)
+
+
+POINTER_ACTIONS = frozenset(("click", "double_click", "right_click", "scroll"))
+
+
+def _require_hit(mode, verb):
+    if mode == "foreground" and verb in POINTER_ACTIONS:
+        # The reference backend cannot prove an unobstructed physical hit.
+        raise TaskError("unavailable","physical hit not verified", evidence="physical_hit_unverified")
 
 
 def _make_action(verb, value):
@@ -1087,34 +1104,109 @@ class Window:
               "text is unavailable", "unsupported")
         return node["value"] if node["value"] is not None else node["name"]
 
-    def activate(self):
-        """Explicit handoff only. No focus forcing, retry or automatic switch back."""
+    def activate(self, *, timeout_ms=3000):
+        """One authorized request at most. Success returns a View with a receipt."""
         try:
             with _exclusive():
-                return self._activate()
+                return self._activate(time.monotonic() + _timeout(timeout_ms)/1000)
         except TaskError as e:
             if e.code in {"input_conflict", "window_changed"}:
                 self.task.paused = True
             raise
 
-    def _activate(self):
+    def _activate(self, end):
+        task = self.task
         self.verify()
         self._approved("activate")
-        check(self.task.write and not self.task.paused, "task paused or read-only", "permission")
-        if self.title is not None:
-            self.inspect()
-        if self.backend.front()!=self.hwnd:
+        check(task.write and not task.paused and not task.counts["save_pending"],
+              "task paused, saving or read-only", "permission")
+        receipt = dict(requested=False, reported=None, observed=False, polls=0,
+                       status="unconfirmed", delivery="not_sent")
+        stage = "activation_preflight"
+
+        def remaining():
+            left = end - time.monotonic()
+            check(left > 0, "activation deadline", "timeout")
+            return left
+
+        def sample():
+            try:
+                tick = self.backend.input_tick()
+                front = self.backend.front()
+            except Exception as exc:
+                raise _conflict("monitor_failed",stage) from exc
+            return tick, front
+
+        def current():
+            now, front = sample()
+            if now != tick:
+                raise _conflict("input_changed",stage)
+            if front != self.hwnd and (receipt["observed"] or front not in (initial, None, 0)):
+                raise _conflict("foreground_changed",stage)
+            return front
+
+        try:
+            tick, initial = sample()
+            if not initial:
+                raise _conflict("foreground_unavailable",stage)
+            if self.title is not None:
+                self.inspect(timeout_ms=max(1, int(remaining()*1000)))
             self._dispatch_identity()
-            tick = self.backend.input_tick()
-            self.task._invalidate_observations()
-            check(self.backend.activate(self.hwnd) and self.backend.front()==self.hwnd,
-                  "activation not confirmed", "unavailable")
-            self.task.counts["focus_changes"] += 1
-            self.verify()
-            if tick!=self.backend.input_tick():
-                self.task.paused = self.task._unconfirmed_dispatch = True
-                raise TaskError("input_conflict", "input during activation", delivery="unknown")
-        return self.inspect()
+            if current() != initial:
+                raise _conflict("foreground_changed",stage)
+            remaining()
+            if initial != self.hwnd:
+                check(task.write and not task.paused, "task no longer writable", "permission")
+                self._approved("activate")
+                task._invalidate_observations()
+                stage = "activation_request"
+                receipt.update(requested=True, delivery="unknown")
+                receipt["reported"] = bool(self.backend.activate(self.hwnd))
+                stage = "activation_wait"
+                while True:
+                    # Only the original foreground, a transition through NULL,
+                    # or the exact target may be seen. Never issue a second request.
+                    self._dispatch_identity()
+                    receipt["polls"] += 1
+                    if current() == self.hwnd:
+                        receipt["observed"] = True
+                        task.counts["focus_changes"] += 1
+                        remaining()
+                        check(receipt["reported"], "activation result contradicted by foreground", "unavailable")
+                        break
+                    if time.monotonic() >= end and not receipt["reported"]:
+                        receipt["status"] = "rejected"
+                        raise TaskError("unavailable","activation rejected")
+                    time.sleep(min(.008, remaining()))
+            else:
+                receipt["observed"] = True
+
+            stage = "activation_verify"
+            # A synchronous final snapshot can outlast a brief foreground handoff.
+            with self._watch(True):
+                current()
+                view = self.inspect(timeout_ms=max(1, int(remaining()*1000)))
+                self._dispatch_identity()
+                current()
+            remaining()
+            check(view._current() and not task.paused, "activation observation expired", "window_changed")
+            if receipt["requested"]:
+                receipt.update(status="delayed" if receipt["polls"] > 1 else "confirmed", delivery="confirmed")
+            else:
+                receipt["status"] = "already_foreground"
+            view.activation = receipt
+            return view
+        except BaseException as exc:
+            if receipt["requested"]:
+                task.paused = task._unconfirmed_dispatch = True
+            if not isinstance(exc, Exception):
+                raise
+            error = exc if isinstance(exc, TaskError) else TaskError(_native_error(exc),"activation failed")
+            error.info.update(activation=receipt, stage=stage, delivery=receipt["delivery"],
+                              recheck_before_retry=receipt["requested"])
+            if error is exc:
+                raise
+            raise error from exc
 
     @contextmanager
     def _guard(self, headed):
@@ -1129,23 +1221,33 @@ class Window:
     @contextmanager
     def _watch(self, headed):
         self.verify()
-        start = self.backend.front()
-        check(start and (start==self.hwnd)==headed, "check current foreground window", "input_conflict")
-        tick = self.backend.input_tick() if headed else None
+        try:
+            tick = self.backend.input_tick() if headed else None
+            start = self.backend.front()
+        except Exception as exc:
+            raise _conflict("monitor_failed","entry") from exc
+        if not start or (start==self.hwnd)!=headed:
+            raise _conflict("foreground_mismatch","entry")
         conflict = threading.Event()
         done = threading.Event()
+        stage = "preflight"
+        first = {}
 
         def sample():
             try:
                 if self.backend.front()!=start:
-                    conflict.set()
-                    self.task.counts["focus_changes"] += 1
+                    reason = "foreground_changed"
                 elif hasattr(self.backend,"target_thread") and self.backend.target_thread(self.hwnd)!=self.scope[-1]:
-                    conflict.set()
+                    reason = "target_thread_changed"
                 elif headed and self.backend.input_tick()!=tick:
-                    conflict.set()
+                    reason = "input_changed"
+                else:
+                    return
             except Exception:
-                conflict.set()
+                reason = "monitor_failed"
+            # Both samplers can observe the same change. Keep the first evidence.
+            first.setdefault("signal", (reason,stage))
+            conflict.set()
 
         def watch():
             while not done.wait(.008):
@@ -1153,13 +1255,16 @@ class Window:
                 if conflict.is_set():
                     return
 
-        def check_now():
+        def check_now(next_stage=None):
+            nonlocal stage
             if not conflict.is_set():
                 sample()
             if conflict.is_set():
                 self.task.paused = True
-                raise TaskError("input_conflict", "foreground or input changed")
+                raise _conflict(*first["signal"])
             self.verify()
+            if next_stage:
+                stage = next_stage
 
         watcher = threading.Thread(target=watch, daemon=True)
         watcher.start()
@@ -1176,6 +1281,8 @@ class Window:
             watcher.join()
             if conflict.is_set():
                 self.task.paused = True
+                if first["signal"][0]=="foreground_changed":
+                    self.task.counts["focus_changes"] += 1
         check_now()
 
     def capability(self, where, verb, *, mode="background", value=None, expected=None,
@@ -1225,9 +1332,7 @@ class Window:
             if not front or (front == self.hwnd) != (mode == "foreground"):
                 self.task._invalidate_observations()
                 return result("policy_denied", "input_conflict")
-            if mode == "foreground" and verb in ("click", "double_click", "right_click", "scroll"):
-                # Bounds alone cannot attest to an unobstructed physical hit.
-                return result("insufficient_evidence", "physical_hit_unverified")
+            _require_hit(mode, verb)
             actions = {"click":"Click", "check":"Toggle", "uncheck":"Toggle", "select":"Select",
                        "set_value":"SetValue", "focus":"SetFocus", "expand":"Expand", "collapse":"Collapse",
                        "right_click":"RightClick", "scroll":"Scroll", "scroll_to":"ScrollTo"}
@@ -1332,7 +1437,7 @@ class Window:
                             field_panel._check_record(required=view._limited)
                         if value==expected:
                             return dict(status="already", delivery="not_sent")
-                    if headed and verb in ("click","double_click","right_click","scroll"):
+                    if headed and verb in POINTER_ACTIONS:
                         check(node["bounds"] is not None and _inside(node["bounds"],view._values(())["bounds"]),
                               "foreground pointer target outside the observed window", "unavailable")
                     if verb=="key":
@@ -1346,6 +1451,7 @@ class Window:
                     if (mode=="background" and verb=="select" and "collapsed" in node["states"]
                             and "haspopup" in node["states"]):
                         raise TaskError("unsupported","collapsed popup may require foreground interaction")
+                    _require_hit(mode, verb)
                     if _saving is not None:
                         check(_saving.win is self and node["id"] == _saving.probe["id"]
                               and node["role"]=="textfield" and "SetValue" in node["actions"],
@@ -1377,7 +1483,7 @@ class Window:
                     check(local_before["value"]==expected,"text changed before dispatch","window_changed")
                     if _saving is not None:
                         _saving.proof = local_before["proof"]
-                guard()
+                guard("before_send")
                 if before_send is not None:
                     before_send()
                     guard()
@@ -1388,7 +1494,7 @@ class Window:
                 if field_panel is not None:
                     field_panel._check_record(required=view._limited)
                 self._dispatch_identity()
-                guard()
+                guard("dispatch")
                 check(view._current() and not t.paused, "preflight changed", "window_changed")
                 with t.timed("action"):
                     t._observations.pop(self.hwnd, None)
@@ -1400,7 +1506,7 @@ class Window:
                     result = self.backend.send(self.scope,ref,a,headed)
                     check(isinstance(result,dict), "missing native receipt", "unknown")
                     ack = True
-                guard()
+                guard("verify")
                 with t.timed("verify"):
                     def verified(n):
                         if verify is not None and verify(n) is not True:
@@ -1438,8 +1544,10 @@ class Window:
                         else "verification_failed" if ack else "unknown")
                 details = dict(delivery="acknowledged" if ack else "unknown", recheck_before_retry=True,
                                cause=exc.code if isinstance(exc,TaskError) else _native_error(exc))
-                if isinstance(exc, TaskError) and "editor_state" in exc.info:
-                    details["editor_state"] = exc.info["editor_state"]
+                if isinstance(exc, TaskError):
+                    for key in ("editor_state", "conflict_reason", "stage"):
+                        if key in exc.info:
+                            details[key] = exc.info[key]
                 error = TaskError(code, "inspect state before any further write", **details)
             elif isinstance(exc, TaskError):
                 error = exc

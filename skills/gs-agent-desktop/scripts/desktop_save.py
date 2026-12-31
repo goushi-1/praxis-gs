@@ -283,7 +283,8 @@ class SavedEdit:
     def _remaining(self):
         self.win.verify()
         fg = self.win.backend.front()
-        check(fg and fg != self.win.hwnd, "background target activated", "input_conflict")
+        check(fg and fg != self.win.hwnd, "background target activated", "input_conflict",
+              conflict_reason="foreground_changed" if fg else "foreground_unavailable", stage="save_wait")
         ms = int((self.end-time.monotonic())*1000)
         check(ms > 0, "save confirmation deadline", "timeout")
         return ms
@@ -359,8 +360,11 @@ class SavedEdit:
             code = exc.code if isinstance(exc, TaskError) else "unavailable"
             self.done = True
             task.failures["save_unconfirmed"] += 1
-            details = ({"editor_state": exc.info["editor_state"]}
-                       if isinstance(exc, TaskError) and "editor_state" in exc.info else {})
+            details = {}
+            if isinstance(exc, TaskError):
+                for key in ("editor_state","conflict_reason","stage"):
+                    if key in exc.info:
+                        details[key] = exc.info[key]
             raise TaskError("save_unconfirmed", "inspect the document before any further write",
                             delivery="acknowledged", editor_verified=True, cause=code,
                             recheck_before_retry=True, **details) from exc

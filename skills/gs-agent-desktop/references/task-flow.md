@@ -233,7 +233,7 @@ with DesktopTask(write=True) as task:
 | --- | --- |
 | 原生选择 | `win.perform(q,"select",value="Review",mode="background")`。用已公开选项名和当前值或选中状态验证。后台不尝试打开已声明折叠弹出菜单的控件。 |
 | 受控操作 | `click`、`check`、`uncheck`、`expand`、`collapse`、`scroll_to`。能力和送达受上游及 Windows 提供方限制。 |
-| 右键、双击和滚动 | `right_click`、`double_click`、`scroll`。滚动示例为 `value=["down",2]`。双击要求前台授权。实际滚动方式由上游选择。 |
+| 右键、双击和滚动 | 后台 `right_click`、`scroll` 按控件能力及策略判断。滚动示例为 `value=["down",2]`。后台双击不支持。前台指针操作的限制见下文。 |
 | 焦点及组合键 | `focus`、`key` 仅限已授权前台。按键只针对已聚焦的唯一目标，例如 `value="ctrl+a"`。禁止借助系统切换快捷键绕过范围。 |
 | 拖拽 | 在同一任务中通过 `task.native` 调用 [单样本画布接口](../SKILL.md)。仅在已授权的写入任务、无暂停状态时获取底层适配器。不要把它当作前台授权。 |
 
@@ -243,11 +243,31 @@ with DesktopTask(write=True) as task:
 
 ```python
 task.allow_foreground(win, actions=["activate", "focus"], scope="window", authorized=True)
-win.activate()
+active = win.activate(timeout_ms=3000)
+receipt = active.activation  # 仅当调用成功才执行下一步
 win.perform(field, "focus", mode="foreground")
 ```
 
 `window` 限当前窗口和可选标题，`app` 限本次同一个应用进程，`task` 限当前任务。授权只覆盖列出的动作，退出任务后失效。未单独授权 `activate` 时不可主动切换窗口。前台动作可能移动指针、改变焦点。代码检查窗口、目标线程和前台，前台模式还观察最后输入时间，不记录键值。检测冲突后停止后续步骤。轮询可能漏掉瞬时变化，已进入系统的同步调用无法撤回。系统可能把程序自己的合成输入也计入最后输入时间，此时同样暂停。只在独立核对后调用 `task.resume(inspected=True)`。不尝试抢回焦点。禁止在未确认结果时换入口重发。
+
+### 激活回执与冲突
+
+`activate` 需单独授权。已在前台时不发送激活请求。其他情况最多请求一次，之后只读轮询，单次期限包括身份检查和最终整窗观察。超时范围为 1–60000 毫秒。同步系统调用可能晚返回，逾期结果不能放行。激活只确认目标窗口，键入前仍要核对控件焦点。
+
+成功返回的 `View` 附带 `activation`。请求开始后若失败，从 `TaskError.info["activation"]` 读取回执。查看 `requested` 是否进入激活调用、`reported` 系统返回值（无返回时为 None）、`observed` 是否观察到目标在前台、`polls` 请求后的采样次数及 `delivery`。
+
+| status | 含义 |
+| --- | --- |
+| `already_foreground` | 原来就在前台。无请求，送达为 `not_sent`。 |
+| `confirmed`、`delayed` | 系统报告成功，第一次或稍后才观测到目标，最终身份和窗口观察也通过。 |
+| `rejected` | 系统报告失败，期限内未确认目标获得前台。 |
+| `unconfirmed` | 未完成核验，例如结果矛盾、超时、接管或窗口变化。 |
+
+失败后检查送达和暂停状态。已经进入激活调用就不能以失败推断未发送，即使下一次恰好看到目标在前台也不要自动继续。先只读核对原窗口、文档、焦点和未决操作。不得重新抢回焦点或重放。用户接管、监测失效或冲突时，原有暂停和观察失效规则继续生效。
+
+遇到输入冲突可看 `conflict_reason`、`stage`。例如 `foreground_changed`、`target_thread_changed`、`input_changed`、`monitor_failed` 分别表示前台变化、目标线程变化、最后输入时间变化、无法可靠观测。它们描述监测信号，不能认定输入来自谁。回调前后、发送、验证和保存等待要结合实际送达判断。程序自身输入也可能导致保守暂停。
+
+目前前台引用动作 `click`、`double_click`、`right_click`、`scroll` 缺乏可验证的物理命中证据。对已通过其他前置检查的目标，能力查询返回 `insufficient_evidence / physical_hit_unverified`，直接执行也在回调及发送前拒绝，查看 `info["evidence"]`。即使已有前台授权也不例外。后台语义动作、受限图案操作和已授权的聚焦或按键仍走各自检查。检查同窗菜单出现时，先用 `observe` 指定可唯一核实的新对象，并用 `verify` 检查预期变化。
 
 ## 富文本、节点和素材
 
