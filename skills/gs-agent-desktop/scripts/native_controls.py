@@ -88,6 +88,22 @@ class NativeFailure(ValueError):
         super().__init__(f"{command} failed: {code} ({rc})")
 
 
+def _raster_failure(report, exc, entered):
+    """Keep the DLL's delivery evidence separate from the unverified canvas effect."""
+    report.update(error=str(exc) if isinstance(exc, ValueError) else type(exc).__name__,
+                  recheck_before_retry=entered)
+    if entered:
+        # ABI 7 AdDeliverySemantics, copied by _read before freeing the envelope.
+        # A policy error can occur on either side of the first window message.
+        # Never infer delivery from the error code or export retry permission.
+        disposition = exc.disposition if isinstance(exc, NativeFailure) else None
+        report["native_delivery"] = {
+            (1, 1): "not_delivered",
+            (2, 2): "delivery_uncertain",
+            (3, 2): "delivered_unverified",
+        }.get(disposition, "unknown")
+
+
 def _verified(path, digest, suffix):
     path = Path(path)
     require(path.is_absolute(), "expected a trusted absolute path")
@@ -577,7 +593,7 @@ class NativeControls:
                        drag_by=None, background_safe=False, apply=False):
         """Opt in only for known nonactivating handlers. Never fall back to physical input."""
         report = {"apply": apply is True, "results": []}
-        sent = False
+        entered = False
         try:
             require(type(apply) is bool and background_safe is True and type(target) is str and
                     re.fullmatch(r"[0-9a-f]{64}", target), "confirm a safe handler and inspected target")
@@ -590,15 +606,14 @@ class NativeControls:
             encoded = _ticket_bytes(item)
             hwnd = _check_owner(window, expected_pid)
             report["results"] = ["unknown"]
-            sent = True
+            entered = True
             data = self._read("gs_surface", self._surface, hwnd, expected_pid, child, app.encode(), op, 0, encoded)
             require((data["hwnd"], data["op"], data["line"], data["status"]) == (child, op, 0, status)
                     and data["point"] == item["point"] and data["end"] == item["end"],
                     "unconfirmed local gesture")
             report.update(results=[status], point=item["point"], end=item["end"])
         except (OSError, ValueError, TypeError, KeyError, AttributeError, C.ArgumentError) as exc:
-            report.update(error=str(exc) if isinstance(exc, ValueError) else type(exc).__name__,
-                          recheck_before_retry=sent)
+            _raster_failure(report, exc, entered)
         return report
 
     def raster_mark(self, window, app, child, region, *, expected_pid):
@@ -640,7 +655,7 @@ class NativeControls:
                       release_only=False, apply=False):
         """Only for verified release-driven selection handlers. No generic coordinate clicks."""
         report = {"apply": apply is True, "results": []}
-        sent = False
+        entered = False
         try:
             require(type(apply) is bool and release_only is True and type(target) is str and
                     re.fullmatch(r"[0-9a-f]{64}", target), "confirm release-only behavior and target")
@@ -652,20 +667,19 @@ class NativeControls:
             encoded = _ticket_bytes(item)
             hwnd = _check_owner(window, expected_pid)
             report["results"] = ["unknown"]
-            sent = True
+            entered = True
             data = self._read("gs_surface", self._surface, hwnd, expected_pid, child, app.encode(), 15, 0, encoded)
             require((data["hwnd"], data["op"], data["line"], data["status"]) == (child, 15, 0, "patch_verified")
                     and data["point"] == item["point"], "unconfirmed local selection")
             report.update(results=["patch_verified"], point=data["point"])
         except (OSError, ValueError, TypeError, KeyError, AttributeError, C.ArgumentError) as exc:
-            report.update(error=str(exc) if isinstance(exc, ValueError) else type(exc).__name__,
-                          recheck_before_retry=sent)
+            _raster_failure(report, exc, entered)
         return report
 
     def raster_scroll(self, window, app, child, direction, target, *, expected_pid, apply=False):
         """Request one line. A change alone cannot establish the intended displacement."""
         report = {"apply": apply is True, "results": []}
-        sent = False
+        entered = False
         try:
             require(type(apply) is bool and direction in ("up", "down") and isinstance(target, str)
                     and re.fullmatch(r"[0-9a-f]{64}", target), "expected direction and inspected raster target")
@@ -677,7 +691,7 @@ class NativeControls:
             encoded = _ticket_bytes(item)
             hwnd = _check_owner(window, expected_pid)
             report["results"] = ["unknown"]
-            sent = True
+            entered = True
             data = self._read("gs_surface", self._surface, hwnd, expected_pid, child, app.encode(), op, 0, encoded)
             delta = data["shift"]
             require((data["hwnd"], data["op"], data["line"], data["status"]) == (child, op, 0, "shift_verified")
@@ -685,8 +699,7 @@ class NativeControls:
                     and (delta < 0) == (direction == "up"), "unconfirmed canvas shift")
             report.update(results=["shift_verified"], shift_pixels=delta)
         except (OSError, ValueError, TypeError, KeyError, AttributeError, C.ArgumentError) as exc:
-            report.update(error=str(exc) if isinstance(exc, ValueError) else type(exc).__name__,
-                          recheck_before_retry=sent)
+            _raster_failure(report, exc, entered)
         return report
 
     def surface(self, window, app, command, target, *, expected_pid, name=None, line=None, apply=False,

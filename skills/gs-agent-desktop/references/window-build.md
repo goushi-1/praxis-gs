@@ -120,6 +120,12 @@ AdResult ad_gs_surface_v1(const struct AdAdapter *adapter, uint32_t root, uint32
 
 执行后要求两次读回画面一致，窗口与焦点身份不变。点击要求中心附近至少 6 个像素发生明显变化，返回 `local_change`。拖拽要求起点与终点均有足够变化，终点中心区域与原图逐像素比较。为容纳缩放后合成时的舍入误差，最多允许 2% 的像素有差异，每个颜色通道的差值最多为 1。通过后返回 `translation_verified`。两种结果都只证明外观，不能证明业务效果和持久化。由调用者独立验证应用状态。动作可能送达但读回不符时报告 `unknown`，禁止自动补发。
 
+**排查画布操作中断。** `raster_select`、`raster_gesture` 和 `raster_scroll` 进入原生操作后失败时，`results` 仍为 `["unknown"]`，`recheck_before_retry=True`。同一个 `POLICY_DENIED` 既可能发生在发送前，也可能发生在发送后的验收阶段。另看错误返回中的 `native_delivery`。
+
+- `not_delivered` 表示 DLL 明确报告未送达。`delivered_unverified` 表示已送达但未核实效果，不能证明完整手势或应用状态已改变。
+- `delivery_uncertain` 表示原生层报告送达不确定。`unknown` 表示缺少可靠或一致的错误证据。预检失败不会把读操作的证据当成写入回执。
+- 均须停止并独立核对，不重发或改用前台输入。`move_motif` 保留该诊断和同时检测到的焦点冲突，继续按未确认动作暂停。测试中一次操作前后输入时间、指针或前台有变化，仅说明采样值不同，不能判定输入来源。
+
 ### 原生局部读取与批处理
 
 在前两份补丁之后应用[第三份补丁](../scripts/task_batch.patch)，保留 ABI 7，增加以下独立入口。建议使用[任务接口](task-flow.md)提供的互斥、身份复核、检查点和结果验证。

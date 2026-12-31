@@ -110,6 +110,49 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code,code,ctx.exception.info)
         return ctx.exception.info
 
+    def check_raster_pause(self, *, conflict):
+        # Model the point conversion only. Keep the real task and writer guard.
+        from unittest.mock import Mock
+        win = self.window
+        user = Mock()
+        user.ClientToScreen.return_value = True
+        loader = getattr(C, "WinDLL", None)
+
+        def library(name, **kw):
+            return user if name=="user32" else loader(name, **kw)
+
+        def refused(*args, **kwargs):
+            if conflict:
+                self.backend.active = 77
+            return dict(results=["unknown"], error="POLICY_DENIED", native_delivery="delivered_unverified",
+                        recheck_before_retry=True)
+
+        self.backend.raster_find = Mock(return_value=dict(point=[24,14], target="token"))
+        self.backend.raster_gesture = Mock(side_effect=refused)
+        move = dict(id="field0", screen=[10,10,40,20], delta=[12,12])
+        with patch.object(C, "WinDLL", library, create=True):
+            info = self.error("unknown", f.move_motif, win, 55, "sample", move,
+                              target="token", background_safe=True, apply=True)
+        self.assertTrue(self.task.paused and self.task._unconfirmed_dispatch)
+        self.error("permission", win.perform, {"id":"field1"}, "set_value",
+                   mode="background", plain=True, expected="old-2", value="next")
+        self.backend.raster_gesture.assert_called_once()
+        self.assertFalse(self.backend.log)
+        self.assertEqual(info["delivery"], "unknown")
+        self.assertEqual(info.get("native_delivery"), "delivered_unverified")
+        self.assertTrue(info["recheck_before_retry"])
+        if conflict:
+            self.assertEqual((info["cause"], info["conflict_reason"], info["stage"]),
+                             ("input_conflict", "foreground_changed", "dispatch"))
+        else:
+            self.assertNotIn("conflict_reason", info)
+
+    def test_raster_error_preserves_evidence_and_pauses(self):
+        self.check_raster_pause(conflict=False)
+
+    def test_raster_error_and_concurrent_focus_change_keep_the_same_barrier(self):
+        self.check_raster_pause(conflict=True)
+
     def test_one_observation_combines_filters(self):
         t=self.task
         v=self.window.inspect()

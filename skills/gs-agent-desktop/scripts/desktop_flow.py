@@ -538,23 +538,36 @@ def move_motif(window, canvas, sample, move, *, target=None, background_safe=Fal
     if not apply:
         return hit
     check(target==hit["target"] and background_safe is True,"review the position and handler","permission")
+    result = None
+
+    def uncertain(cause=None):
+        window.task.paused = window.task._unconfirmed_dispatch = True
+        native = result.get("native_delivery") if isinstance(result, dict) else None
+        if native not in ("not_delivered", "delivery_uncertain", "delivered_unverified"):
+            native = "unknown"
+        details = {}
+        if isinstance(cause, TaskError):
+            details["cause"] = cause.code
+            for key in ("conflict_reason", "stage"):
+                if key in cause.info:
+                    details[key] = cause.info[key]
+        return TaskError("unknown", "inspect the object", delivery="unknown", native_delivery=native,
+                         recheck_before_retry=True, **details)
+
     sent = False
     try:
         with window._guard(False) as guard, window.task.timed("action"):
             window._dispatch_identity()
-            guard()
+            guard("dispatch")
             sent = True
             result = api.raster_gesture(*args,target,**opts,background_safe=True,apply=True)
     except Exception as exc:
         if sent:
-            window.task.paused = window.task._unconfirmed_dispatch = True
-            raise TaskError("unknown", "inspect the object", delivery="unknown",
-                            recheck_before_retry=True) from exc
+            raise uncertain(exc) from exc
         raise
     if "error" in result:
         if result.get("recheck_before_retry"):
-            window.task.paused = window.task._unconfirmed_dispatch = True
-            raise TaskError("unknown","inspect the object",delivery="unknown")
+            raise uncertain()
         raise TaskError("not_sent","new observation needed")
     try:
         dx,dy = move["delta"]

@@ -169,7 +169,7 @@ plan = desktop.raster_gesture(*args, hit["target"], **options,
 
 - `local_change` 表示点击处出现稳定的局部像素变化。仍须读回实际选项、颜色等结果。
 - `translation_verified` 表示起点和终点均改变，终点的中心图案匹配原图。仍须检查对象位置和应用状态。
-- 拒绝匹配时停止。`unknown` 或 `recheck_before_retry` 意味着动作可能已经生效，先查应用，不补发。此路径不适合要求前台、真实鼠标、系统拖放、跨窗口拖拽或持续动画的应用。[范围与验证](references/window-build.md)。
+- 拒绝匹配时停止。遇到 `unknown` 或 `recheck_before_retry`，先核对应用，不补发。查看 `native_delivery` 可区分原生拒绝与已送达但效果未确认。这个字段只用于诊断，不能据此重试。此路径不适合要求前台、真实鼠标、系统拖放、跨窗口拖拽或持续动画的应用。[范围与验证](references/window-build.md)。
 
 ### 按名称执行一组操作
 
