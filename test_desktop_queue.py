@@ -1,6 +1,8 @@
 """Queue head deadlines and batch delivery across failed final observations."""
 import json
+import os
 import time
+import unittest
 from unittest.mock import patch
 
 from test_desktop_review import Fixture, d, f, save
@@ -207,20 +209,32 @@ class FinalAcceptance(Fixture):
     def state(self):
         return json.loads(self.path.read_bytes())["steps"][d.digest("1")]
 
-    def fail_final(self, failure, *, state="done", skip=0):
-        original = self.backend.snapshot
-        def snapshot(*args):
-            nonlocal skip
-            if self.backend.log and self.state() == state:
-                if skip:
-                    skip -= 1
-                else:
-                    self.backend.snapshot = original
-                    if failure == "partial":
-                        return dict(original(*args), complete=False)
-                    raise failure
-            return original(*args)
-        self.backend.snapshot = snapshot
+    def fail_final(self, failure, *, state="done"):
+        # Arm only at final acceptance. Probing the journal from every snapshot
+        # can itself fail the action's readback or consume the wrong fault.
+        accept = f._accept_batch
+        seen = []
+        self.addCleanup(self.assertEqual, seen, [state])
+
+        def at_final(window, steps, completed):
+            if seen:  # A later explicit recovery uses the unmodified backend.
+                return accept(window, steps, completed)
+            self.assertIs(window, self.a)
+            self.assertEqual(self.backend.dispatches, ["w-9"])
+            seen.append(self.state())
+            snapshot = self.backend.snapshot
+
+            def failed_read(*args):
+                if failure == "partial":
+                    return dict(snapshot(*args), complete=False)
+                raise failure
+
+            with patch.object(self.backend, "snapshot", side_effect=failed_read) as read:
+                result = accept(window, steps, completed)
+            read.assert_called_once()
+            return result
+
+        self.enterContext(patch.object(f, "_accept_batch", at_final))
 
     def apply(self, win, **options):
         return f.batch(win, self.plan, self.path, apply=True, **options)
@@ -234,7 +248,7 @@ class FinalAcceptance(Fixture):
         info = caught.exception.info
         self.assertEqual(self.backend.dispatches, ["w-9"])
         self.assertEqual(self.backend.values[1], "old-2")
-        self.assertEqual(self.state(), state)
+        self.assertEqual(self.state(), state, info["batch"])
         self.assertEqual(info["delivery"], delivery)
         self.assertEqual((info["code"], info["step"], info["completed"]), ("batch_paused", "plan", []))
         self.assertTrue(self.task.paused and info["recheck_before_retry"])
@@ -244,6 +258,7 @@ class FinalAcceptance(Fixture):
         self.assertEqual(report["checkpoints"], {"1": state})
         self.assertEqual(report["items"], [{"id":"1", "status":"verified"}] if state == "done" else [])
         if code:
+            self.assertIn("final_error", report, report)
             self.assertEqual(report["final_error"]["code"], code)
         return report
 
@@ -252,6 +267,131 @@ class FinalAcceptance(Fixture):
         report = self.stopped("timeout")
         self.assertFalse(report["failures"])
         self.assertEqual(self.backend.values[0], "new-1")
+
+    def test_final_fault_never_probes_the_journal_during_write_verification(self):
+        wait = self.a.wait
+        probes = []
+
+        def verify(*args, **kwargs):
+            self.assertEqual(self.backend.dispatches, ["w-9"])
+            with patch.object(self, "state", wraps=self.state) as state:
+                result = wait(*args, **kwargs)
+                probes.append(state.call_count)
+                return result
+
+        self.fail_final(OSError("TIMEOUT"))
+        with patch.object(self.a, "wait", verify):
+            report = self.stopped("timeout")
+        self.assertEqual(probes, [0])
+        self.assertFalse(report["failures"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows byte-range locking")
+    def test_unreadable_reservation_during_readback_does_not_inject_a_step_failure(self):
+        import msvcrt
+        wait = self.a.wait
+        locked = []
+
+        def verify(*args, **kwargs):
+            # Exclude readers only during the simulated UI readback. Release
+            # before the real atomic replacement, without changing any bytes.
+            with self.path.open("r+b") as handle:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                try:
+                    with self.assertRaises(PermissionError):
+                        self.path.read_bytes()
+                    locked.append(True)
+                    return wait(*args, **kwargs)
+                finally:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+        self.fail_final(OSError("TIMEOUT"))
+        with patch.object(self.a, "wait", verify):
+            report = self.stopped("timeout")
+        self.assertEqual(locked, [True])
+        self.assertFalse(report["failures"])
+        self.assertEqual(self.backend.values[0], "new-1")
+
+    def test_step_timeout_and_final_unavailability_keep_their_own_evidence(self):
+        snapshot = self.backend.snapshot
+        post = []
+
+        def lose_readback(*args):
+            if self.backend.log:
+                post.append(True)
+                raise TimeoutError()
+            return snapshot(*args)
+
+        with patch.object(self.backend, "snapshot", lose_readback):
+            self.fail_final(OSError("unavailable"), state="pending")
+            report = self.stopped("unavailable", state="pending")
+        self.assertEqual(post, [True])
+        error = report["failures"]["1"]
+        self.assertEqual((error["code"], error["cause"], error["delivery"]),
+                         ("verification_failed", "timeout", "acknowledged"))
+        self.assertTrue(error["dispatch_started"])
+        self.confirm_without_replay()
+
+    def confirm_without_replay(self):
+        self.task.resume(inspected=True)
+        self.assertTrue(self.task.paused and self.task._unconfirmed_dispatch)
+        with self.assertRaises(d.TaskError) as blocked:
+            self.task.queue().call("escape", self.b, self.write_other).run()
+        self.assertEqual(blocked.exception.code, "permission")
+        self.assertEqual(self.a.read_text(self.q), "new-1")
+        result = self.apply(self.a)
+        self.assertEqual((result["status"], result["writes"]), ("complete", 0))
+        self.assertEqual(self.state(), "done")
+        self.assertFalse(self.task.paused or self.task._unconfirmed_dispatch)
+        self.assertEqual(self.backend.dispatches, ["w-9"])
+        self.assertEqual(self.backend.values, ["new-1", "old-2"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows replacement sharing rules")
+    def test_real_reader_blocks_done_and_recovery_without_replaying(self):
+        replace = os.replace
+        rejected = []
+
+        def hold_destination(src, dst):
+            if dst == self.path and self.backend.log:
+                with self.path.open("rb"):
+                    try:
+                        return replace(src, dst)
+                    except PermissionError as exc:
+                        rejected.append(exc.winerror)
+                        raise
+            return replace(src, dst)
+
+        with patch.object(f.os, "replace", hold_destination):
+            report = self.stopped(None, state="pending", on_failure="skip")
+            self.assertNotIn("final_error", report)
+            error = report["failures"]["1"]
+            self.assertEqual((error["code"], error["delivery"]), ("permission", "acknowledged"))
+            self.assertTrue(error["recheck_before_retry"])
+            again = self.apply(self.a)
+            self.assertEqual((again["status"], again["writes"], again["delivery"]),
+                             ("paused", 0, "unknown"))
+            self.assertEqual(again["failures"]["1"]["code"], "permission")
+            self.assertEqual(self.state(), "pending")
+        self.assertEqual(len(rejected), 2)
+        self.assertTrue(all(code in (5, 32) for code in rejected))
+        self.confirm_without_replay()
+
+    def test_failed_done_flush_and_failed_final_read_stay_separate(self):
+        flush = os.fsync
+        attempted = []
+
+        def fail_flush(fd):
+            if self.backend.log:
+                attempted.append(True)
+                raise OSError("unavailable")
+            return flush(fd)
+
+        self.fail_final(OSError("TIMEOUT"), state="pending")
+        with patch.object(f.os, "fsync", fail_flush):
+            report = self.stopped("timeout", state="pending")
+        self.assertEqual(attempted, [True])
+        self.assertEqual(report["failures"]["1"]["code"], "unavailable")
+        self.assertEqual(report["failures"]["1"]["delivery"], "acknowledged")
+        self.confirm_without_replay()
 
     def test_unavailable_after_verified_write(self):
         self.fail_final(OSError("unavailable"))
@@ -264,7 +404,7 @@ class FinalAcceptance(Fixture):
 
     def test_prior_failure_survives_final_timeout(self):
         self.plan.append(dict(self.plan[0], id="2", where={"id":"missing"}))
-        self.fail_final(OSError("TIMEOUT"), skip=1)
+        self.fail_final(OSError("TIMEOUT"))
         report = self.stopped("timeout", on_failure="pause")
         self.assertEqual(report["failures"]["2"]["code"], "missing")
 

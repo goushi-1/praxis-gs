@@ -23,6 +23,159 @@ with patch.dict(sys.modules, background_controls=controls):
 @unittest.skipUnless(sys.platform == "win32" and os.getenv("GS_DESKTOP_LIVE_TEST") == "1",
                      "opt-in interactive Windows test")
 class InactiveWindowTests(unittest.TestCase):
+    def canvas_call(self, side, action, *args, **kwargs):
+        # A whole-case input delta can include compilation and fixture startup.
+        # Compare only across this call. Never log input values or infer a source.
+        user = C.WinDLL("user32", winmode=0x800)
+        user.GetForegroundWindow.restype = C.c_void_p
+
+        def sample():
+            tick, point = (C.c_uint32*2)(8,0), (C.c_long*2)()
+            return (tick[1] if user.GetLastInputInfo(C.byref(tick)) else None,
+                    tuple(point) if user.GetCursorPos(C.byref(point)) else None,
+                    user.GetForegroundWindow())
+
+        before = sample()
+        result = action(*args, **kwargs)
+        after = sample()
+        changes = {key: None if a is None or b is None else a != b
+                   for key, a, b in zip(("tick","pointer","foreground"), before, after)}
+        print("GS canvas activity", json.dumps(dict(side=side, changes=changes,
+              results=result["results"], native_delivery=result.get("native_delivery"))))
+        return result
+
+    def test_raster_veto_and_ignored_press_have_distinct_delivery(self):
+        """Compare untouched DLL returns with the fixture's own WM_LBUTTON log."""
+        from test_desktop_readonly_review import ExactTitleWindows
+        # Use a fresh pair for each case. An uncertain gesture is never retried.
+        for veto in (True, False):
+            with self.subTest(veto=veto), ExactTitleWindows.pair(self, physical_pixels=True) as fixture:
+                task, root, proc, _, pair, a, b, wait_for, finish = fixture
+                api = task.native
+                side, wid, x = ("A", a, 20) if veto else ("B", b, 112)
+                child = int((root / (side+".canvas")).read_text())
+                canvas = (wid, pair[wid]["app"], child)
+                opts = dict(expected_pid=proc.pid)
+                sample = api.raster_sample(*canvas, (x,18,64,64), **opts)
+                hit = api.raster_find(*canvas, sample, **opts)
+                self.assertEqual(hit["point"], [x+32,50])
+                read, attempts = api._read, []
+
+                def at_entry(command, fn, *args):
+                    if command=="gs_surface" and args[4]:
+                        self.assertIsNone(proc.poll())
+                        self.assertEqual(args[:3], (int(wid[2:]), proc.pid, child))
+                        self.assertFalse(attempts)
+                        attempts.append(args[4])
+                        self.assertEqual(attempts, [16])
+                        if veto:
+                            # Change the fixture's own title after the Python preflight.
+                            (root / "rename").touch()
+                            wait_for("renamed")
+                    return read(command, fn, *args)
+
+                with patch.object(api, "_read", at_entry):
+                    result = api.raster_gesture(*canvas, sample, hit["target"],
+                                                apply=True, background_safe=True, **opts)
+                finish()  # Includes the zero activation check for both windows.
+                self.assertEqual(attempts, [16])
+                self.assertFalse(list(root.glob("*.events")))
+                self.assertFalse((root/"A.tile").exists())
+                events = (root/"B.tile").read_text().splitlines() if (root/"B.tile").exists() else []
+                self.assertEqual(events, [] if veto else ["513/144/50","514/144/50"], result)
+                self.assertEqual(result["results"], ["unknown"])
+                self.assertTrue(result["recheck_before_retry"])
+                self.assertEqual(result.get("native_delivery"),
+                                 "not_delivered" if veto else "delivered_unverified", result)
+
+    def test_stable_and_changed_document_canvas_previews(self):
+        """The same pixels can belong to a different document. No physical input."""
+        from test_desktop_readonly_review import ExactTitleWindows
+        with ExactTitleWindows.pair(self,physical_pixels=True) as fixture:
+            task,root,proc,_,pair,a,b,wait_for,finish = fixture
+            api = task.native
+            # Use the same PID, two equal titles and two different positions.
+            args = {}
+            marks = {}
+            options = dict(expected_pid=proc.pid,release_only=True)
+            for site,wid,x in (("A",a,20),("B",b,112)):
+                child = int((root/(site+".canvas")).read_text())
+                args[site] = wid,pair[wid]["app"],child
+                marks[site] = api.raster_mark(*args[site],(x,18,64,64),expected_pid=proc.pid)
+
+            requests = {}
+            for site,other,cx in (("A","B",52),("B","A",144)):
+                request = (*args[site],marks[site],marks[other])
+                match = api.raster_locate(*request,expected_pid=proc.pid)
+                self.assertEqual(match["point"],[cx,50])
+                requests[site] = (*request, match["target"])
+
+            def preview(site):
+                plan = api.raster_select(*requests[site],**options)
+                self.assertEqual(plan["results"],["planned"],(site,plan))
+                self.assertFalse(plan["apply"])
+                self.assertEqual(plan["point"],[52 if site=="A" else 144,50])
+
+            with patch.object(api,"_read",wraps=api._read) as native:
+                for _ in range(3):
+                    preview("A")
+                    preview("B")
+                # Change only the fixture's own A title. Never ask it for focus.
+                (root/"rename").touch()
+                wait_for("renamed")
+                for apply in (False,True):
+                    denied = api.raster_select(*requests["A"],apply=apply,**options)
+                    self.assertEqual(denied["results"],[],denied)
+                    self.assertIn("canvas, match or expected appearance changed",denied["error"])
+                    self.assertFalse(denied["recheck_before_retry"])
+                preview("B")
+                # Operation zero is a native inspection. Operation 15 sends a release.
+                operations = [c.args[6] for c in native.call_args_list if c.args[0]=="gs_surface"]
+                self.assertEqual(operations,[0]*9)
+            finish()
+            self.assertFalse(list(root.glob("*.events")))
+            self.assertFalse(list(root.glob("*.tile")))
+            print("GS canvas plans",json.dumps(dict(stable=7,stale=2,dispatches=0,activations=0,
+                                                       error=denied["error"])))
+
+    def test_manual_mixed_needs_all_names_even_when_snapshot_complete(self):
+        from test_desktop_readonly_review import ExactTitleWindows
+        with ExactTitleWindows.pair(self, nested_manual=True) as fixture:
+            task, root, proc, _, pair, a, b, _, finish = fixture
+            api = task.native
+
+            def states(wid):
+                view = task.backend.snapshot(int(wid[2:]), 32, None, 3000)
+                self.assertTrue(view["complete"] and view["window"]["id"] == wid)
+                return [bool({"mixed", "indeterminate"}.intersection(n.get("states", [])))
+                        for n in module.walk(view["tree"]) if n.get("name") == "Manual"]
+
+            def mixed(wid, apply):
+                return api.single(wid, pair[wid]["app"], "mixed", "Manual",
+                                  expected_pid=proc.pid, apply=apply)
+
+            self.assertEqual((states(a), states(b)), ([False], [False, False]))
+            compact = api._read("snapshot", api._observe_window, int(b[2:]))
+            self.assertTrue(compact["complete"] and compact["window"]["id"] == b)
+            nodes = list(module.walk(compact["tree"]))
+            self.assertEqual(sum(n.get("name") == "Manual" for n in nodes), 1)
+            self.assertTrue(any(n.get("children_count", 0) > len(n.get("children", [])) for n in nodes))
+            with patch.object(api, "_read", wraps=api._read) as calls:
+                ok = mixed(a, True)
+                preview = mixed(b, False)
+                refused = mixed(b, True)
+            after = states(a), states(b)
+            finish()
+            self.assertFalse(list(root.glob("*.events")))  # BM_SETCHECK can change state silently.
+            self.assertEqual(ok, dict(apply=True, results=["control_state_only"]))
+            self.assertEqual(after, ([True], [False, False]))
+            self.assertEqual([c.args[0] for c in calls.call_args_list],
+                             ["snapshot", "execute_by_ref", "snapshot", "snapshot"])
+            for row in (preview, refused):
+                self.assertEqual(row["results"], [])
+                self.assertIn("unexpanded", row["error"])
+                self.assertFalse(row["recheck_before_retry"])
+
     def test_bundled_win32_notifications(self):
         """A disposable process owns both windows and logs even transient WM_ACTIVATE."""
         import time
@@ -170,9 +323,10 @@ class InactiveWindowTests(unittest.TestCase):
                         self.assertEqual(match["point"], [cx, 50])
                         options = dict(release_only=True, expected_pid=proc.pid)
                         plan = api.raster_select(*request, match["target"], **options)
-                        self.assertEqual(plan["results"], ["planned"])
+                        self.assertEqual(plan["results"], ["planned"], (side, plan))
                         self.assertFalse((root / f"{side}.tile").exists())
-                        result = api.raster_select(*request, match["target"], apply=True, **options)
+                        result = self.canvas_call(side, api.raster_select, *request, match["target"],
+                                                  apply=True, **options)
                         if side == "A":
                             self.assertEqual(result["results"], ["patch_verified"], result)
                             old = api.raster_select(*request, match["target"], apply=True, **options)
@@ -180,7 +334,11 @@ class InactiveWindowTests(unittest.TestCase):
                         else:
                             self.assertEqual(result["results"], ["unknown"], result)
                             self.assertTrue(result["recheck_before_retry"])
-                        self.assertEqual((root / f"{side}.tile").read_text(), f"514/{cx}/50\n")
+                        path = root / f"{side}.tile"
+                        self.assertTrue(path.exists(), (side, result))
+                        self.assertEqual(path.read_text(), f"514/{cx}/50\n", (side, result))
+                        if side == "B":
+                            self.assertEqual(result.get("native_delivery"), "delivered_unverified", result)
                         verify()
                     # After A's release, both tiles share an appearance but not an HWND.
                     sample = api.raster_sample(*args["A"], (20, 18, 64, 64), expected_pid=proc.pid)
@@ -188,19 +346,23 @@ class InactiveWindowTests(unittest.TestCase):
                         request = (*args[side], sample)
                         spot = api.raster_find(*request, expected_pid=proc.pid)
                         self.assertEqual(spot["point"], [cx, 50])
-                        result = api.raster_gesture(*request, spot["target"], expected_pid=proc.pid,
-                                                    background_safe=True, apply=True)
+                        result = self.canvas_call(side, api.raster_gesture, *request, spot["target"],
+                                                  expected_pid=proc.pid, background_safe=True, apply=True)
                         if side == "A":
                             self.assertEqual(result["results"], ["local_change"], result)
                         else:
                             self.assertEqual(result["results"], ["unknown"], result)
                             self.assertTrue(result["recheck_before_retry"])
                         self.assertEqual((root / f"{side}.tile").read_text().splitlines(),
-                                         [f"514/{cx}/50", f"513/{cx}/50", f"514/{cx}/50"])
+                                         [f"514/{cx}/50", f"513/{cx}/50", f"514/{cx}/50"], (side,result))
+                        if side == "B":
+                            self.assertEqual(result.get("native_delivery"), "delivered_unverified", result)
                         verify()
                 finally:
                     (root / "done").touch()
                     proc.wait(timeout=8)
+                    for path in root.glob("*.activated"):
+                        print("GS fixture activation", path.stem, path.read_text().splitlines())
                 self.assertEqual(proc.returncode, 0)
                 self.assertFalse(list(root.glob("*.activated")))
 
@@ -434,6 +596,76 @@ class NativeControlTests(unittest.TestCase):
         self.assertEqual(writes, [(12, 0)] * 6)
         self.act.assert_not_called()
 
+    def raster_failure(self, operation, disposition, *, preflight=False, no_evidence=False):
+        """Use the real _read boundary. One DLL error code can mean two different outcomes."""
+        self.scoped(direct=True)
+        api = self.enterContext(module.NativeControls())
+        canvas = ("w-9", "Demo.exe", 55)
+        live = dict(window=9, pid=120, hwnd=55, app="Demo.exe", kind="raster",
+                    frame="a"*16, size=[320,240], point=[80,64], end=[80,64])
+        token = module._public_target(live)["target"]
+        # Supply just the read-side match. Keep the write, ABI copy and error handling intact.
+        match = "_selection" if operation==15 else "_raster" if operation==14 else "_find_sample"
+        if not preflight:
+            self.enterContext(patch.object(api, match, return_value=live))
+        trace = []
+
+        def read_error(out):
+            trace.append("copy")
+            state = C.cast(out, C.POINTER(module._Delivery)).contents
+            state.delivery, state.retry = disposition
+            return -1 if no_evidence else 0
+
+        def reply(*args):
+            trace.append(args[5])
+            return self.reply("gs_surface", {}, rc=-14)(*args)
+
+        self.lib.ad_last_error_delivery_semantics.side_effect = read_error
+        self.lib.ad_gs_surface_v1.side_effect = reply
+        self.lib.ad_free_string.side_effect = lambda _: trace.append("free")
+        opts = dict(expected_pid=120, apply=True)
+        if operation==15:
+            result = api.raster_select(*canvas, "b"*16, "c"*16, token, release_only=True, **opts)
+        elif operation==14:
+            result = api.raster_scroll(*canvas, "down", token, **opts)
+        else:
+            result = api.raster_gesture(*canvas, "b"*16, token, background_safe=True, **opts)
+        self.assertEqual(trace, [0 if preflight else operation, "copy", "free"])
+        self.assertEqual(result["results"], [] if preflight else ["unknown"])
+        self.assertEqual(result["recheck_before_retry"], not preflight)
+        self.assertIn("POLICY_DENIED", result["error"])
+        self.assertNotIn("retry_safe", result)
+        self.act.assert_not_called()
+        return result
+
+    def test_raster_refusal_preserves_native_veto_without_authorizing_retry(self):
+        result = self.raster_failure(16, (1,1))
+        self.assertEqual(result.get("native_delivery"), "not_delivered")
+
+    def test_raster_delivered_without_effect_retains_the_native_observation(self):
+        result = self.raster_failure(16, (3,2))
+        self.assertEqual(result.get("native_delivery"), "delivered_unverified")
+
+    def test_raster_release_keeps_delivery_evidence(self):
+        result = self.raster_failure(15, (3,2))
+        self.assertEqual(result.get("native_delivery"), "delivered_unverified")
+
+    def test_raster_scroll_keeps_uncertainty(self):
+        result = self.raster_failure(14, (2,2))
+        self.assertEqual(result.get("native_delivery"), "delivery_uncertain")
+
+    def test_raster_missing_disposition_cannot_report_non_delivery(self):
+        result = self.raster_failure(16, (1,1), no_evidence=True)
+        self.assertEqual(result.get("native_delivery"), "unknown")
+
+    def test_raster_contradictory_disposition_cannot_report_non_delivery(self):
+        result = self.raster_failure(16, (1,2))
+        self.assertEqual(result.get("native_delivery"), "unknown")
+
+    def test_raster_preflight_failure_is_not_an_action_receipt(self):
+        result = self.raster_failure(14, (3,2), preflight=True)
+        self.assertNotIn("native_delivery", result)
+
     def test_single_observation_and_scoped_gestures(self):
         self.scoped(direct=True)
         api = self.enterContext(module.NativeControls())
@@ -506,6 +738,7 @@ class NativeControlTests(unittest.TestCase):
         self.assertEqual(act(drag, move)["results"], ["translation_verified"])
         unknown = act(drag, move)
         self.assertEqual(unknown["results"], ["unknown"])
+        self.assertEqual(unknown["native_delivery"], "unknown")
         self.assertTrue(unknown["recheck_before_retry"])
         self.assertEqual(calls, [16, 17, 17])
         self.act.assert_not_called()
@@ -565,6 +798,7 @@ class NativeControlTests(unittest.TestCase):
         ack["point"] = [103, 28]
         mismatch = request()
         self.assertEqual(mismatch["results"], ["unknown"])
+        self.assertEqual(mismatch["native_delivery"], "unknown")
         self.assertTrue(mismatch["recheck_before_retry"])
         self.assertEqual(calls, [15, 15])
         self.act.assert_not_called()
@@ -882,6 +1116,60 @@ class NativeControlTests(unittest.TestCase):
         self.assertEqual(self.lib.ad_free_string.call_count, 6)
         self.observe.assert_not_called()
         self.cli.assert_not_called()
+
+    def test_snapshot_veto_distinguishes_coverage_and_owner_before_dispatch(self):
+        self.scoped(direct=True)
+        api = self.enterContext(module.NativeControls())
+        cases = [
+            (dict(complete=False), "incomplete snapshot"),
+            (dict(complete=False, truncated=True), "truncated"),
+            (dict(complete=False, identity_unproven=True), "unproven"),
+            (dict(identity_unproven=True), "unproven"),
+            (dict(truncated=True), "truncated"),
+            (dict(window={"id": "w-8"}), "window mismatch"),
+            (dict(app="confidential.exe"), "app mismatch"),
+        ]
+        for change, reason in cases:
+            with self.subTest(reason=reason, keys=list(change)):
+                self.direct.side_effect = self.reply("snapshot", dict(self.snap, **change))
+                out = api.single("w-9", "Demo.exe", "mixed", "Sound", expected_pid=120, apply=True)
+                self.assertEqual(out["results"], [])
+                self.assertIn(reason, out["error"])
+                self.assertNotIn("confidential", out["error"])
+                self.assertFalse(out["recheck_before_retry"])
+        self.lib.ad_gs_set_mixed_v1.assert_not_called()
+        self.assertEqual(self.direct.call_count, len(cases))
+
+    def test_late_omitted_children_stop_single_and_discovery(self):
+        self.scoped(direct=True)
+        api = self.enterContext(module.NativeControls())
+        for edge in (dict(subtree_truncated=True), dict(children_count=1),
+                     dict(children_count=2, children=[button("Child")]),
+                     dict(children_count=-1), dict(children_count=True), dict(children_count="1")):
+            with self.subTest(edge=edge):
+                snap = dict(self.snap, tree=dict(children=[self.snap["tree"], edge]))
+                self.direct.side_effect = self.reply("snapshot", snap)
+                out = api.single("w-9", "Demo.exe", "check", "Sound", expected_pid=120, apply=True)
+                self.assertEqual(out["results"], [])
+                self.assertFalse(out["recheck_before_retry"])
+                with self.assertRaisesRegex(ValueError, "incomplete snapshot"):
+                    api.controls("w-9", "Demo.exe", expected_pid=120)
+                with self.assertRaisesRegex(ValueError, "incomplete snapshot"):
+                    api.targets("w-9", "Demo.exe", expected_pid=120)
+        self.lib.ad_gs_execute_control_v1.assert_not_called()
+        self.lib.ad_gs_surface_v1.assert_not_called()
+
+    def test_matching_child_count_still_allows_scoped_actions(self):
+        self.scoped(direct=True)
+        api = self.enterContext(module.NativeControls())
+        self.snap["tree"]["children_count"] = 2
+        self.snap["tree"]["children"][0]["children_count"] = 0
+        self.direct.side_effect = self.reply("snapshot", self.snap)
+        self.lib.ad_gs_execute_control_v1.side_effect = self.reply("execute_by_ref", checked())
+        out = api.single("w-9", "Demo.exe", "check", "Sound", expected_pid=120, apply=True)
+        self.assertEqual(out, dict(apply=True, results=["state_verified"]))
+        self.direct.assert_called_once()
+        self.lib.ad_gs_execute_control_v1.assert_called_once()
 
     def test_direct_rejects_stale_targets_and_ownership_changes(self):
         api = self.scoped(direct=True)

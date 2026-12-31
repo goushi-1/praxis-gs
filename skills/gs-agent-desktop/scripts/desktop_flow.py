@@ -312,6 +312,12 @@ def batch(window, steps, checkpoint, *, apply=False, on_failure="pause", limit=N
                             raise
                         sent = receipt["delivery"] != "not_sent"
                         writes += int(sent)
+                        if not sent and window.task.paused:
+                            # The DLL skipped a racing state change. The goal was
+                            # read back, but no dependent step may assume a write.
+                            record(token, "done")
+                            raise TaskError("not_sent", "inspect the externally satisfied step",
+                                            receipt=window.task.last_receipt(), recheck_before_retry=True)
                     current = window.latest
                     record(token,"done")
                     status = "verified"
@@ -532,23 +538,36 @@ def move_motif(window, canvas, sample, move, *, target=None, background_safe=Fal
     if not apply:
         return hit
     check(target==hit["target"] and background_safe is True,"review the position and handler","permission")
+    result = None
+
+    def uncertain(cause=None):
+        window.task.paused = window.task._unconfirmed_dispatch = True
+        native = result.get("native_delivery") if isinstance(result, dict) else None
+        if native not in ("not_delivered", "delivery_uncertain", "delivered_unverified"):
+            native = "unknown"
+        details = {}
+        if isinstance(cause, TaskError):
+            details["cause"] = cause.code
+            for key in ("conflict_reason", "stage"):
+                if key in cause.info:
+                    details[key] = cause.info[key]
+        return TaskError("unknown", "inspect the object", delivery="unknown", native_delivery=native,
+                         recheck_before_retry=True, **details)
+
     sent = False
     try:
         with window._guard(False) as guard, window.task.timed("action"):
             window._dispatch_identity()
-            guard()
+            guard("dispatch")
             sent = True
             result = api.raster_gesture(*args,target,**opts,background_safe=True,apply=True)
     except Exception as exc:
         if sent:
-            window.task.paused = window.task._unconfirmed_dispatch = True
-            raise TaskError("unknown", "inspect the object", delivery="unknown",
-                            recheck_before_retry=True) from exc
+            raise uncertain(exc) from exc
         raise
     if "error" in result:
         if result.get("recheck_before_retry"):
-            window.task.paused = window.task._unconfirmed_dispatch = True
-            raise TaskError("unknown","inspect the object",delivery="unknown")
+            raise uncertain()
         raise TaskError("not_sent","new observation needed")
     try:
         dx,dy = move["delta"]
