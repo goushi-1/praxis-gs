@@ -63,7 +63,9 @@ def _write(win, mode, data, tokens, records, mark, coverage):
             guard()
             # Native plans acquire their coverage before the writer lock. The
             # user may already have returned focus by the first guard sample.
-            check(win._cached_coverage() is coverage, "input changed before native batch", "input_conflict")
+            check(win._cached_coverage() is coverage, "input changed before native batch", "input_conflict",
+                  conflict_reason="coverage_changed", stage="native_preflight")
+            guard("native_batch")
             task.counts["native_batches"] += 1
             with task.timed("native_batch"):
                 result = task.backend.series(win.scope, mode, data, event)
@@ -93,10 +95,13 @@ def _write(win, mode, data, tokens, records, mark, coverage):
             task.paused = task._unconfirmed_dispatch = True
         task.failures[state] += 1
         extra = {}
-        if isinstance(cause, TaskError) and "checkpoint_error" in cause.info:
-            extra["checkpoint_error"] = cause.info["checkpoint_error"]
+        if isinstance(cause, TaskError):
+            for key in ("checkpoint_error","conflict_reason","stage"):
+                if key in cause.info:
+                    extra[key] = cause.info[key]
         raise TaskError(state, "inspect the journal and application before continuing", cause=code,
-                        verified=len(completed), attempted=writes, recheck_before_retry=bool(writes or extra), **extra,
+                        verified=len(completed), attempted=writes,
+                        recheck_before_retry=bool(writes or "checkpoint_error" in extra), **extra,
                         delivery="unknown" if pending else "acknowledged" if writes else "not_sent") from cause
     finally:
         task.counts["background"] += writes
@@ -370,7 +375,7 @@ def _direct_edit(win, where, old, new, guard, timeout_ms, saving, delivery):
 
     payload = dict(rows=[dict(row, old=old, new=new, proof=before["proof"])])
     win._dispatch_identity()
-    guard()
+    guard("dispatch")
     check(coverage._current() and not task.paused, "field observation superseded", "window_changed")
     task._observations.pop(win.hwnd, None)
     win.latest = None
@@ -387,7 +392,7 @@ def _direct_edit(win, where, old, new, guard, timeout_ms, saving, delivery):
         check(fault is None and phases == [0,1] and result.get("writes") == 1
               and type(result.get("element_matches")) is bool, "invalid native edit receipt", "unknown")
         delivery["ack"] = True
-    guard()
+    guard("verify")
     with task.timed("verify"):
         _confirm(win,row,before,new,guard,timeout_ms,{}, native_match=result["element_matches"],
                  saving=saving)
