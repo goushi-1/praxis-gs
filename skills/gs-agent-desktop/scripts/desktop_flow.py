@@ -312,6 +312,12 @@ def batch(window, steps, checkpoint, *, apply=False, on_failure="pause", limit=N
                             raise
                         sent = receipt["delivery"] != "not_sent"
                         writes += int(sent)
+                        if not sent and window.task.paused:
+                            # The DLL skipped a racing state change. The goal was
+                            # read back, but no dependent step may assume a write.
+                            record(token, "done")
+                            raise TaskError("not_sent", "inspect the externally satisfied step",
+                                            receipt=window.task.last_receipt(), recheck_before_retry=True)
                     current = window.latest
                     record(token,"done")
                     status = "verified"

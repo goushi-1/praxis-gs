@@ -9,6 +9,38 @@ import time
 _STABLE_SECONDS = .130
 
 
+def _valid_post(post):
+    return (type(post) is dict and type(post.get("role")) is str and bool(post["role"])
+            and type(post.get("enabled")) is bool and type(post.get("offscreen")) is bool
+            and type(post.get("states", [])) is list
+            and all(type(s) is str for s in post.get("states", [])))
+
+
+def _post_matches(verb, value, post):
+    """Only positive, action-specific evidence can establish a native no-op."""
+    if not post or not post["enabled"] or post["offscreen"]:
+        return False
+    states = post.get("states", [])
+    if verb in ("check", "uncheck"):
+        return (post.get("role") in ("checkbox", "switch")
+                and not {"mixed", "indeterminate"}.intersection(states)
+                and ("checked" in states) == (verb == "check"))
+    if verb == "set_value":
+        return type(value) is str and post.get("value") == value
+    if verb in ("expand", "collapse"):
+        return ("expanded" in states) == (verb == "expand") and ("collapsed" in states) == (verb == "collapse")
+    if verb == "select":
+        return post.get("value") == value and "selected" in states
+    return verb == "focus" and "focused" in states
+
+
+def _step(step):
+    return (type(step) is dict and type(step.get("label")) is str and bool(step["label"].strip())
+            and step.get("outcome") in ("succeeded", "attempted", "skipped")
+            and ("verified" not in step or type(step["verified"]) is bool)
+            and ("mechanism" not in step or step["mechanism"] in ("semantic_api", "physical_synthetic")))
+
+
 class Receipt:
     """Keep selectors and comparison values private to the live task, never in reports."""
     def __init__(self, window, mode, verb):
@@ -54,6 +86,8 @@ class Receipt:
         elif task._pending_recovery or task.counts["save_pending"]:
             next_step = "inspect_checkpoint_or_save"
         elif self.started and self.delivery=="unknown":
+            next_step = "inspect_without_replay"
+        elif self.started and self.delivery=="not_sent":
             next_step = "inspect_without_replay"
         elif self.started and self.goal and task.paused:
             next_step = "inspect_and_confirm_handback"
@@ -102,20 +136,60 @@ class Receipt:
         self.order.append("plan")
         self.remaining()
 
-    @staticmethod
-    def acknowledged(result):
-        # The DLL adapter checks the outer envelope. A missing or negative
-        # inner receipt must not become an acknowledgement via UI evidence.
-        return bool(isinstance(result,dict) and result and result.get("ok",True) is True
-                    and not result.get("error") and result.get("success",True) is True
-                    and result.get("delivery","acknowledged") in ("acknowledged","confirmed")
-                    and result.get("status","returned") in ("returned","ok","success","verified","confirmed"))
+    def native_delivery(self, result, value):
+        """Validate the inner ActionResult independently of the outer FFI success."""
+        action = "press" if self.verb == "key" else self.verb.replace("_", "-")
+        if (type(result) is not dict or result.get("action") != action
+                or type(result.get("disposition")) is not dict
+                or type(result.get("steps")) is not list or not result["steps"]
+                or not all(map(_step, result["steps"]))):
+            return "unknown"
+        disposition = result["disposition"]
+        delivery = disposition.get("delivery")
+        steps = result["steps"]
+        post = result.get("post_state")
+        if (any(k in result and result[k] is not True for k in ("ok", "success"))
+                or result.get("error") is not None
+                or ("delivery" in result and result["delivery"] != delivery)
+                or ("status" in result and result["status"] not in ("returned","ok","success","verified","confirmed"))
+                or ("post_state" in result and not _valid_post(post))
+                or ("details" in result and type(result["details"]) is not dict)):
+            return "unknown"
+        scope = result.get("details", {}).get("verification_scope")
+        if delivery == "not_delivered":
+            if (disposition.get("retry") == "safe" and len(steps) == 1 and scope != "unavailable"
+                    and result.get("status") not in ("confirmed","verified")
+                    and steps[0]["label"] == "AlreadyInState" and steps[0]["outcome"] == "skipped"
+                    and steps[0].get("verified") is True and _post_matches(self.verb, value, post)):
+                return "not_sent"
+            return "unknown"
+        if (delivery not in ("delivered_verified", "delivered_unverified")
+                or disposition.get("retry") != "unsafe" or steps[-1]["outcome"] != "succeeded"
+                or any(s["label"] == "AlreadyInState" for s in steps)):
+            return "unknown"
+        # Delivery and verification are independent. The adapter can verify
+        # a previously unverified mechanism with a subsequent element read.
+        if delivery == "delivered_verified":
+            matches = _post_matches(self.verb, value, post)
+            if (scope == "unavailable"
+                    or (self.verb in ("check","uncheck","set_value") and not matches)
+                    or (post and self.verb in ("expand","collapse","focus") and not matches)
+                    or (steps[-1].get("verified") is not True and not (
+                        scope in ("element_state","element_value") and matches))):
+                return "unknown"
+        return "acknowledged"
 
     def remaining(self, *, for_dispatch=False):
         from desktop_task import check
         seconds = self.end - time.perf_counter()
         check(seconds > (_STABLE_SECONDS if for_dispatch else 0), "action observation deadline", "timeout")
         return min(self.ms, math.ceil(seconds*1000))
+
+    def _require_identity(self, same, message):
+        from desktop_task import TaskError
+        if not same:
+            self.retire()
+            raise TaskError("window_changed", message)
 
     def _matches(self, view):
         from desktop_task import check, digest
@@ -131,14 +205,14 @@ class Receipt:
         check(len(paths)==1, "ambiguous effect target", "ambiguous")
         path, = paths
         check(path not in view._redacted, "protected effect target", "permission")
-        check(view._match(path,target), "effect target changed", "window_changed")
+        self._require_identity(view._match(path,target), "effect target changed")
         node = view._values(path)
         check(node["id_kind"], "missing ID kind", "unavailable")
         identity = digest([(n["role"],n["id_kind"],n["id"],n["name"])
                            for n in (view._values(path[:i]) for i in range(len(path)+1))])
         if self.anchor is None:
             self.anchor = identity
-        check(identity == self.anchor, "effect ownership changed", "window_changed")
+        self._require_identity(identity == self.anchor, "effect ownership changed")
         if not node["visible"]:
             return False
         if "value" in expected:
@@ -179,8 +253,8 @@ class Receipt:
     def _current(self):
         from desktop_task import check
         w = self.window
-        check((w.scope,w.title,w.depth)==self.identity and not self.retired,
-              "original action window changed", "window_changed")
+        self._require_identity(not self.retired and (w.scope,w.title,w.depth) == self.identity,
+                               "original action window changed")
         w._dispatch_identity()
         check(not self.retired, "action window retired", "window_changed")
         if self.mode=="foreground":
@@ -212,7 +286,7 @@ class Receipt:
                 if first is None:
                     first = time.perf_counter()
                 elif began >= first+_STABLE_SECONDS:
-                    self.effect = "verified"
+                    self.effect = "already" if self.delivery == "not_sent" else "verified"
                     return
             else:
                 check(first is None, "effect rolled back", "verification_failed")
@@ -224,6 +298,10 @@ class Receipt:
                 wait = min(.065, max(0, first+_STABLE_SECONDS-now))
             time.sleep(min(wait, max(0, self.end-now)))
 
+    def retire(self):
+        self.retired = True
+        self.effect = "unverified"
+
     def note_conflict(self, signal, *, reviewing, thread_changed=False):
         """Keep the original dispatch evidence and the latest review independent."""
         if self.signal is None:
@@ -231,7 +309,7 @@ class Receipt:
         if reviewing:
             self.review_conflict = signal[0]
         if thread_changed or signal[0]=="target_thread_changed":
-            self.retired = True
+            self.retire()
 
     def review(self, *, automatic=False):
         """Never promote an observation to a native acknowledgement or clear a pause."""
@@ -250,8 +328,6 @@ class Receipt:
         except Exception as exc:
             self.effect = "unverified"
             self.review_error = _native_error(exc)
-            if self.review_error=="window_changed":
-                self.retired = True
             if isinstance(exc,TaskError) and exc.code=="input_conflict" and not self.review_conflict:
                 # Entry rejection can happen before the watcher starts.
                 self.note_conflict((exc.info.get("conflict_reason"),exc.info.get("stage")),reviewing=True)
@@ -270,7 +346,8 @@ class Receipt:
         self.effect = "unverified"
         if self.cause in ("timeout","verification_failed","unavailable","ambiguous","permission","window_changed"):
             self.review_error = self.cause
-        self.retired = self.retired or self.cause=="window_changed"
+        # The identity check retires the particular HWND that failed. A
+        # window_changed from another row must not retire this action.
         # A single passive review may consume only the original time left.
         if (not self.retired and not task.counts["save_pending"] and not task._pending_recovery
                 and not self.samples and self.cause in ("input_conflict","timeout","unknown","unavailable")

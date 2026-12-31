@@ -321,8 +321,10 @@ sys.exit(1)"""
 
     def test_exact_native_receipt_needs_an_independent_read(self):
         self.b.local_fields=True
-        receipt={"disposition":{"delivery":"delivered_verified"},
-                 "details":{"verification_scope":"element_value"},"post_state":{"value":"next"}}
+        receipt={"action":"set-value", "disposition":{"delivery":"delivered_verified","retry":"unsafe"},
+                 "steps":[{"outcome":"succeeded","verified":True,"label":"SetValue"}],
+                 "details":{"verification_scope":"element_value"},
+                 "post_state":{"role":"textfield","enabled":True,"offscreen":False,"value":"next"}}
         with patch.object(self.b,"send",return_value=receipt) as send:
             # The live editor stayed unchanged. The receipt cannot mask a rollback.
             self.error("verification_failed",self.w.replace_text,self.q,"old-1","next",

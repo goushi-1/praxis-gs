@@ -87,7 +87,11 @@ class Fake:
             self.assets[0]="different"
         if action.kind==4 and self.fault!="ignored":
             self.values[index]=action.text.decode()
-        return {"status":"returned"}
+        # Model the inner DLL ActionResult, including its wire action names.
+        verb = next(k for k, kind in d.KINDS.items() if kind == action.kind)
+        return dict(action="press" if verb=="key" else verb.replace("_","-"),
+                    disposition=dict(delivery="delivered_unverified", retry="unsafe"),
+                    steps=[dict(label="Simulated", outcome="succeeded", verified=False)])
 
 
 class TaskTests(unittest.TestCase):

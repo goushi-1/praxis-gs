@@ -636,6 +636,7 @@ class DesktopTask:
         self._action_number = 0
         self._last_receipt = None
         self._interruption = None
+        self._guarded = None
 
     def _invalidate_observations(self, hwnd=None):
         """Expire live views in place, including every depth/title alias."""
@@ -723,24 +724,64 @@ class DesktopTask:
     def windows(self, app):
         self.ready()
         with self.timed("lookup"):
-            rows = self.backend.native.windows(app)
-            for row in rows:
-                self._note_title(row)
-            return rows
+            return self._window_rows(app)
 
-    def _note_title(self, row):
-        hwnd = int(row["window_id"][2:])
-        if self._interruption and self._interruption.identity[1] != row.get("title"):
-            self._retire_action(hwnd)
+    def _window_rows(self, app, *, exact=False):
+        # Only a successful list is evidence of disappearance. Include direct
+        # bindings that have never been through exact_windows().
+        watched = set(self._listed.get(app.casefold(), ()))
+        for receipt in (self._interruption, self._guarded):
+            if receipt and receipt.identity[0][1].casefold() == app.casefold():
+                watched.add(receipt.identity[0][0])
+        try:
+            rows = self.backend.native.windows(app, exact=True) if exact else self.backend.native.windows(app)
+            listed = {r["window_id"] for r in rows}
+            check(len(listed) == len(rows), "duplicate exact window", "ambiguous")
+        except (ValueError, OSError):
+            for wid in watched:
+                self._invalidate_observations(int(wid[2:]))
+            raise
+        for wid in watched - listed:
+            self._retired.add(wid)
+            self._retire_action(int(wid[2:]))
+        for row in rows:
+            wid = row["window_id"]
+            hwnd = int(wid[2:])
+            self._note_title(hwnd, row.get("title"))
+            bound = self.instances.get(wid)
+            if bound and (row["pid"] != bound[2] or row["app"].casefold() != bound[1].casefold()):
+                self._retire_action(hwnd)
+        return rows
+
+    def _note_title(self, hwnd, observed):
+        for receipt in (self._interruption, self._guarded):
+            if (receipt and receipt.identity[0][0] == f"w-{hwnd}" and receipt.identity[1] is not None
+                    and observed is not None and receipt.identity[1] != observed):
+                self._retire_action(hwnd)
+                break
         title = self._observed_titles.get(hwnd)
-        if title is not None and row.get("title") != title:
+        if title is not None and observed != title:
             self._invalidate_observations(hwnd)
 
     def _retire_action(self, hwnd):
-        active = self._interruption
-        if active and active.window.hwnd == hwnd:
-            active.retired = True
-            active.effect = "unverified"
+        """Revoke every alias of this HWND, including a dispatch still unwinding."""
+        self._invalidate_observations(hwnd)
+        for receipt in (self._interruption, self._guarded):
+            if receipt and receipt.identity[0][0] == f"w-{hwnd}":
+                receipt.retire()
+
+    @contextmanager
+    def _identity_check(self, hwnd):
+        # Keep the failure scoped to the instance being checked. A different
+        # row in a multi-window list can fail during an otherwise valid review.
+        try:
+            yield
+        except (OSError, ValueError) as exc:
+            if _native_error(exc) == "window_changed":
+                self._retire_action(hwnd)
+            else:
+                self._invalidate_observations(hwnd)
+            raise
 
     def displays(self):
         """One fresh DLL list, no screenshot and no raw adapter access."""
@@ -756,32 +797,26 @@ class DesktopTask:
         self.ready()
         try:
             with self.timed("lookup"):
-                rows = self.backend.native.windows(app, exact=True)
+                rows = self._window_rows(app, exact=True)
                 seen = {}
                 for row in rows:
                     wid = row["window_id"]
-                    self._note_title(row)
-                    check(wid not in seen, "duplicate exact window", "ambiguous")
-                    check(wid not in self._retired, "window reappeared", "window_changed")
-                    scope = self.backend.identity(wid, row["app"], row["pid"])
-                    stamp = re.fullmatch(r"windows-proc-v1:([0-9]{1,13}):([0-9]{1,7})", row["process_instance"])
-                    check(stamp and int(stamp[1])*10000000 + int(stamp[2]) == scope[3]
-                          and scope[-1] and self.instances.get(wid, scope) == scope,
-                          "stale window or process", "window_changed")
+                    with self._identity_check(int(wid[2:])):
+                        check(wid not in self._retired, "window reappeared", "window_changed")
+                        scope = self.backend.identity(wid, row["app"], row["pid"])
+                        token = row.get("process_instance")
+                        stamp = type(token) is str and re.fullmatch(r"windows-proc-v1:([0-9]{1,13}):([0-9]{1,7})", token)
+                        check(scope[-1] and self.instances.get(wid, scope) == scope,
+                              "stale window or process", "window_changed")
+                        check(stamp, "incomplete process identity", "unavailable")
+                        check(int(stamp[1])*10000000 + int(stamp[2]) == scope[3],
+                              "stale window or process", "window_changed")
                     row["thread_id"] = scope[-1]
                     seen[wid] = scope
-                # A handle observed to disappear cannot regain trust even if
-                # the process, thread, title and numeric handle are reused.
-                for wid in self._listed.get(app.casefold(), set()) - seen.keys():
-                    self._retired.add(wid)
-                    self._retire_action(int(wid[2:]))
-                    self._invalidate_observations(int(wid[2:]))
                 self._listed[app.casefold()] = set(seen)
                 self.instances.update(seen)
                 return rows
         except (ValueError, OSError) as exc:
-            for wid in self._listed.get(app.casefold(), ()):
-                self._invalidate_observations(int(wid[2:]))
             if isinstance(exc, TaskError):
                 raise
             raise TaskError(_native_error(exc), "exact window enumeration failed") from exc
@@ -805,14 +840,10 @@ class DesktopTask:
               and type(pid) is int and pid>0 and type(app) is str and re.fullmatch(r"[^/\\\x00]+\.exe",app,re.I)
               and type(depth) is int and 1<=depth<=64, "need a window ID, EXE, PID and depth")
         check(title is None or type(title) is str, "invalid document title")
-        try:
+        with self._identity_check(int(window[2:])):
             scope = self.backend.identity(window, app, pid)
             check(window not in self._retired and self.instances.setdefault(window,scope)==scope,
                   "window identity changed","window_changed")
-        except (ValueError, OSError):
-            self._retire_action(int(window[2:]))
-            self._invalidate_observations(int(window[2:]))
-            raise
         key = (scope, depth, title)
         if key not in self._windows:
             self._windows[key] = Window(self,scope,depth,title)
@@ -919,13 +950,9 @@ class Window:
 
     def verify(self):
         self.task.ready()
-        try:
+        with self.task._identity_check(self.hwnd):
             check(self.scope[0] not in self.task._retired and self.backend.identity(*self.scope[:3])==self.scope,
                   "window or process changed", "window_changed")
-        except (OSError, ValueError):
-            self.task._retire_action(self.hwnd)
-            self.task._invalidate_observations(self.hwnd)
-            raise
 
     def _dispatch_identity(self):
         """Recheck the bound document outside the DLL's non-reentrant action lease."""
@@ -950,7 +977,8 @@ class Window:
         check(not self.task.paused and (view is None or view._current()),
               "preflight superseded", "window_changed")
         if self.title is not None:
-            check(self.backend.window_title(self.hwnd) == self.title, "document changed", "window_changed")
+            with self.task._identity_check(self.hwnd):
+                check(self.backend.window_title(self.hwnd) == self.title, "document changed", "window_changed")
 
     def process_surfaces(self):
         """Read PID-scoped candidates. This is not proof that a surface belongs to this window."""
@@ -1013,22 +1041,37 @@ class Window:
         # Anchor even read-only previews before the snapshot, so a handoff
         # during the read cannot be mistaken for a fresh observation.
         context = self._interaction_context() if root is None else None
-        with self.task.timed("snapshot"):
+        with self.task.timed("snapshot"), self.task._identity_check(self.hwnd):
             try:
                 data = self.backend.snapshot(self.hwnd, depth, root, _timeout(timeout_ms))
             except TaskError:
                 raise
             except (ValueError, OSError) as exc:
                 raise TaskError(_native_error(exc), "native observation failed") from exc
+        with self.task._identity_check(self.hwnd):
+            check(type(data) is dict and type(data.get("window")) is dict,
+                  "malformed observation", "unavailable")
+            owner = data["window"]
+            title = owner.get("title")
+            if type(title) is str:
+                self.task._note_title(self.hwnd, title)
+            # A positive mismatch is terminal even if the rest of the snapshot
+            # is incomplete. Missing evidence by itself only blocks this read.
+            complete = not data.get("identity_unproven")
+            for field, expected in ((data.get("app"), self.scope[1]), (owner.get("id"), self.scope[0]),
+                                    (owner.get("pid", self.scope[2]), self.scope[2]),
+                                    (owner.get("thread_id", self.scope[-1]), self.scope[-1])):
+                if type(field) is type(expected) and field:
+                    check(field == expected, "snapshot owner mismatch", "window_changed")
+                else:
+                    complete = False
+            check(complete and (self.title is None or type(title) is str),
+                  "incomplete snapshot identity", "unavailable")
+            check(self.title is None or title == self.title,
+                  "document title changed", "window_changed")
+            check(type(data.get("tree")) is dict and type(data.get("snapshot_id")) is str,
+                  "malformed observation", "unavailable")
         self.verify()
-        check(type(data) is dict and type(data.get("window")) is dict and type(data.get("tree")) is dict
-              and type(data.get("snapshot_id")) is str, "malformed observation", "unavailable")
-        if self.task._interruption and self.task._interruption.identity[1]!=data["window"].get("title"):
-            self.task._retire_action(self.hwnd)
-        check(data.get("app")==self.scope[1] and data["window"].get("id")==self.scope[0]
-              and not data.get("identity_unproven"), "snapshot owner mismatch", "window_changed")
-        check(self.title is None or data["window"].get("title")==self.title,
-              "document title changed", "window_changed")
         self.generation += 1
         hwnd = self.hwnd
         view = View(data, self.scope, depth, self.generation, key,
@@ -1275,8 +1318,13 @@ class Window:
     @contextmanager
     def _guard(self, headed, receipt=None, *, reviewing=False):
         try:
-            with _exclusive(), self._watch(headed, receipt, reviewing=reviewing) as check_now:
-                yield check_now
+            with _exclusive():
+                self.task._guarded = receipt
+                try:
+                    with self._watch(headed, receipt, reviewing=reviewing) as check_now:
+                        yield check_now
+                finally:
+                    self.task._guarded = None
         except TaskError as exc:
             if exc.code in {"input_conflict", "window_changed"}:
                 self.task.paused = True
@@ -1352,6 +1400,7 @@ class Window:
             if conflict.is_set():
                 pause()
                 raise _conflict(*first["signal"])
+            check(receipt is None or not receipt.retired, "action window retired", "window_changed")
             if next_stage:
                 stage = next_stage
 
@@ -1597,8 +1646,13 @@ class Window:
             raise
         if record is not None:
             record.delivery = result["delivery"]
-            record.started = record.delivery != "not_sent"
+            # A DLL that reports AlreadyInState was called, but sent no action.
+            record.started = record.started or record.delivery != "not_sent"
             record.effect = result["status"]
+            if record.started and record.delivery == "not_sent":
+                # A racing change satisfied the goal. Stop dependents even
+                # after a fresh readback. This is not an acknowledged write.
+                t.paused = True
             t._last_receipt = record.report(continued=_saving is None)
             if expect is not None:
                 result["receipt"] = t.last_receipt()
@@ -1606,7 +1660,7 @@ class Window:
 
     def _perform(self, where, verb, mode, value, expected, plain, verify, observe, timeout_ms,
                  before_send, local, field_panel, _saving, expect, record):
-        sent = ack = False
+        sent = ack = skipped = False
         delivery = {}
         t = self.task
         try:
@@ -1744,12 +1798,13 @@ class Window:
                         self._subroots.clear()
                     sent = record.started = True
                     record.order.append("dispatch")
-                    result = self.backend.send(self.scope,ref,a,headed)
-                    check(isinstance(result,dict) if expect is None else record.acknowledged(result),
-                          "missing native receipt", "unknown")
-                    ack = True
-                    record.delivery = "acknowledged"
-                    record.order.append("acknowledged")
+                    with t._identity_check(self.hwnd):
+                        result = self.backend.send(self.scope,ref,a,headed)
+                    record.delivery = record.native_delivery(result, value)
+                    check(record.delivery != "unknown", "unconfirmed native receipt", "unknown")
+                    ack = record.delivery == "acknowledged"
+                    skipped = not ack
+                    record.order.append("acknowledged" if ack else "skipped")
                 guard("verify")
                 with t.timed("verify"):
                     def verified(n):
@@ -1780,6 +1835,8 @@ class Window:
                     guard()
             if expect is not None:
                 record.remaining()
+            if skipped:
+                return dict(status="already", delivery="not_sent")
             t.counts[mode+"_verified"] += 1
             return dict(status="verified", delivery="confirmed", mode=mode)
         except BaseException as exc:
@@ -1787,19 +1844,20 @@ class Window:
             ack = ack or delivery.get("ack")
             if sent:
                 t.paused = True
-                t._unconfirmed_dispatch = not ack
+                t._unconfirmed_dispatch = not (ack or skipped)
             if not isinstance(exc, Exception):
                 if sent and record is not None:
                     record.started = True
-                    record.delivery = "acknowledged" if ack else "unknown"
+                    record.delivery = "not_sent" if skipped else "acknowledged" if ack else "unknown"
                     record.code = record.cause = "unknown"
                     t._interruption = record
                     t._last_receipt = record.report()
                 raise
             if sent:
                 code = ("input_conflict" if isinstance(exc,TaskError) and exc.code=="input_conflict"
-                        else "verification_failed" if ack else "unknown")
-                details = dict(delivery="acknowledged" if ack else "unknown", recheck_before_retry=True,
+                        else "verification_failed" if ack or skipped else "unknown")
+                details = dict(delivery="not_sent" if skipped else "acknowledged" if ack else "unknown",
+                               recheck_before_retry=True,
                                cause=exc.code if isinstance(exc,TaskError) else _native_error(exc))
                 if isinstance(exc, TaskError):
                     for key in ("editor_state", "conflict_reason", "stage"):

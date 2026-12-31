@@ -288,13 +288,19 @@ else:
 |---|---|
 | `action_id`、`sequence`、`instance`、窗口、进程、线程 | 同一任务内关联原动作。只用原任务返回的 ID。回执省略按键正文、文本值、标题和选择器。 |
 | `verb`、`order`、`stage`、`conflict_reason` | 对声明式动作记录适配器调用和监测发现的先后。不能据此推断物理输入来源或系统完整事件序列。 |
-| `dispatch_started`、`delivery`、`code`、`cause` | 区分未进入发送、进入但送达未知、收到原生回执、正常完成。界面复核不改写原送达结论。 |
+| `dispatch_started`、`delivery`、`code`、`cause` | 进入适配器调用后仍可能被原生层跳过。先看送达证据，再看独立回读。界面复核不改写原送达结论。 |
 | `effect`、`samples`、`review`、`review_error`、`review_conflict` | 核对界面条件、累计后置样本数、自动或显式复核与本次复核失败原因。界面已达成也可能是用户操作的结果。业务完成和持久化另查。 |
 | `requires_inspection`、`can_continue`、`next_step`、`retired` | 决定是否停止核对原实例。任何回执都不授权重放，`retry_safe` 始终为假。 |
 
+**如何看原生动作的送达证据。** `perform` 按原生动作名、`disposition` 和实际执行步骤核对回执。仅有调用成功、诊断信息、动作不符或证据矛盾时按 `unknown` 暂停。收到匹配送达证据后若发生中断，记为 `acknowledged`。正常送达且通过独立验收才记为 `confirmed`。界面已满足与本次动作是否送达分开记录，`business`、`persistence` 仍为 `not_checked`。
+
+预检就已满足时 `dispatch_started=False`。若进入 DLL 后才收到 `not_delivered`、已核实的 `AlreadyInState / skipped` 及匹配的目标状态，`dispatch_started=True`，`delivery="not_sent"`。回读满足后 `effect="already"`，`can_continue=False`。此时先停下核对外部变化，禁止补发。没有其他中断时，独立核实后可显式解除普通暂停。批处理保留已核实步骤的完成标记，写入次数不增加，后续步骤停止。若还发生了声明式动作中断，缺少送达确认，不能用 `resume_verified` 解锁。
+
 **中断后按以下顺序处理。**
 
-读取失败与交互冲突可以同时出现。例如复核快照超时，同时检测到新输入，回执会同时保留 `review_error="timeout"` 和 `review_conflict="input_changed"`。原动作已有的 `conflict_reason` 与 `stage` 保持不变。核对送达和效果时也要查看 `retired`。一旦检测到目标线程变化，即使稍后线程编号恢复，也禁止用原回执恢复。
+读取失败与交互冲突可以同时出现。例如复核快照超时，同时检测到新输入，回执会同时保留 `review_error="timeout"` 和 `review_conflict="input_changed"`。原动作已有的 `conflict_reason` 与 `stage` 保持不变。
+
+核对当前中断动作时查看 `retired`。枚举、重新附加、验证、读取快照或复核期间，一旦确认目标消失、进程实例、线程、绑定文档或快照归属改变，相关旧观察和引用失效，动作永久标记为 `retired=True`、`effect="unverified"`。编号或标题恢复、重新绑定窗口都无法恢复这个动作。其他窗口的变化、临时读取失败或证据缺失本身不会废止原目标，但复核未通过时仍须保持暂停。
 
 1. 停止所有窗口的后续写入。查看 `row = task.inspect_interruption()`。仍是该任务、该窗口和该目标时，可按需调用 `task.reconcile(row["action_id"], timeout_ms=3000)` 重新只读核对。显式请求有自己的时限，不续期原动作，不解锁任务。
 2. 只有声明了效果且已经进入发送、收到原生确认的可恢复动作，在独立核实原文档和实际效果、用户明确交还控制权后，才调用 `task.resume_verified(row["action_id"], inspected=True, control_returned=True)`。它会重新核对身份、权限、前台、输入和稳定效果。成功只解除暂停，原队列不会重启。按已完成步骤选择下一项。
