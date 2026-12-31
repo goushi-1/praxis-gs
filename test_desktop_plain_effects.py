@@ -79,6 +79,60 @@ class NativePlainEffects(unittest.TestCase):
     def test_local_clear(self):
         self.exercise("", local=True)
 
+    def test_same_id_different_editor_seen_by_alias_before_handback(self):
+        from test_desktop_readonly_review import ExactTitleWindows
+
+        with ExactTitleWindows.pair(self, plain_editor=True) as fixture:
+            task, root, _, _, pair, a, b, wait, finish = fixture
+            win = task.attach_exact(pair[a])
+            alias = task.attach_exact(pair[a], depth=23)
+            peer = task.attach_exact(pair[b])
+            field = dict(id="122", name="", role="textfield")
+            panel = desktop_series.FieldPanel(alias, [field])
+            backend = task.backend
+            tick, send = backend.input_tick, backend.send
+            sent = []
+
+            def dispatch(scope, ref, action, headed):
+                self.assertFalse(sent or headed)
+                self.assertEqual((scope, action.kind), (win.scope, d.KINDS["set_value"]))
+                sent.append(send(scope, ref, action, headed))
+                return sent[0]
+
+            # Add a handoff *after* the real return. Keep all native input changes.
+            with patch.object(backend, "send", side_effect=dispatch) as calls, \
+                    patch.object(backend, "input_tick", lambda: tick() + (bool(sent) << 32)):
+                with self.assertRaises(d.TaskError) as stopped:
+                    win.perform(field, "set_value", **{**CLEAR, "expected":"baseline"})
+                self.assertEqual(stopped.exception.code, "input_conflict")
+                self.assertEqual(sent[0]["disposition"]["delivery"], "delivered_verified")
+                row = task.inspect_interruption()
+                self.assertEqual((row["retired"], row["delivery"]), (False, "acknowledged"))
+                self.assertEqual(panel.read(), {"122":""})
+                (root/"exchange").touch()
+                wait("exchanged")
+                self.assertEqual(alias.read_plain(field), "")
+                interim = task.inspect_interruption()
+                with self.assertRaises(d.TaskError) as changed:
+                    panel.read()
+                self.assertEqual(changed.exception.code, "window_changed")
+                (root/"revert").touch()
+                wait("reverted")
+                self.assertEqual(panel.read(), {"122":""})  # Original proof is back.
+                self.assertEqual(peer.read_plain(field), "baseline")
+                task.resume(inspected=True)
+                with self.assertRaises(d.TaskError) as denied:
+                    task.resume_verified(row["action_id"], inspected=True, control_returned=True)
+                self.assertEqual(denied.exception.code, "permission")
+                self.assertEqual((interim["retired"], interim["effect"], interim["can_continue"]),
+                                 (True, "unverified", False))
+                self.assertTrue(task.paused)
+                self.assertEqual(calls.call_count, 1)
+                finish()
+            self.assertEqual((root/"A.edits").read_text().splitlines(), ["0"])
+            self.assertFalse((root/"B.edits").exists() or (root/"alternate.edits").exists())
+            self.assertFalse(list(root.glob("*.events")))
+
 
 class Clock:
     """Control the receipt's clock only, never the task's locks or sampler."""
@@ -359,6 +413,173 @@ class PlainEffects(unittest.TestCase):
         self.stable(resumed,start)
         self.assertTrue(resumed["can_continue"])
         self.assertFalse(self.t.paused)
+
+    def handoff(self):
+        self.b.fault = "input"
+        row = self.stopped(code="input_conflict")
+        self.stable(row)
+        self.assertEqual(row["delivery"], "acknowledged")
+        return row
+
+    def assert_retired(self, row):
+        current = self.t.inspect_interruption()
+        self.assertEqual((current["action_id"], current["delivery"]), (row["action_id"], row["delivery"]))
+        self.assertEqual((current["retired"], current["effect"], current["can_continue"]),
+                         (True, "unverified", False))
+        for secret in ("field0", "Name", "runtime and parents", "replacement"):
+            self.assertNotIn(secret, str(current))
+        self.t.resume(inspected=True)
+        for attempt in (lambda: self.t.reconcile(row["action_id"]), lambda: self.resume(row),
+                        lambda: self.w.perform(FIELD, "set_value", **CLEAR)):
+            with self.assertRaises(d.TaskError) as caught:
+                attempt()
+            self.assertEqual(caught.exception.code, "permission")
+            self.assertTrue(self.t.paused)
+        self.assertEqual(self.t.inspect_interruption(), current)
+        self.assertEqual((len(self.b.log), self.b.values[0]), (1, ""))
+
+    def swapped(self, *, panel=False, alias=False):
+        row = self.handoff()
+        win = self.t.window(*self.w.scope[:3], depth=27) if alias else self.w
+        probe = dict(FIELD, name="Name")
+        reader = desktop_series.FieldPanel(win, [probe]) if panel else None
+        peer = self.t.window("w-10", "demo.exe", 100, title="bound").inspect()
+        view = self.w.inspect()
+        cursor = view.page({}, limit=1)["next_cursor"]
+        self.assertTrue(cursor and view.one(FIELD)["ref_id"])
+        self.b.proof = "replacement"
+        if reader:
+            with self.assertRaises(d.TaskError) as error:
+                reader.read()
+            self.assertEqual(error.exception.code, "window_changed")
+        else:
+            self.assertEqual(win.read_plain(probe), "")
+        self.assertTrue(self.t.inspect_interruption()["retired"])
+        self.assertFalse(view._current())
+        self.assertIsNone(view.one(FIELD)["ref_id"])
+        self.assertIsNone(self.w.latest)
+        with self.assertRaises(d.TaskError) as stale:
+            view.page({}, limit=1, cursor=cursor)
+        self.assertEqual(stale.exception.code, "window_changed")
+        self.assertTrue(peer._current())
+        self.b.proof = "runtime and parents"
+        self.assertEqual(self.w.read_plain(probe), "")
+        self.assert_retired(row)
+
+    def test_plain_read_retires_reused_id(self):
+        self.swapped()
+
+    def test_panel_error_also_retires_reused_id(self):
+        self.swapped(panel=True)
+
+    def test_plain_read_from_unbound_depth_alias(self):
+        self.swapped(alias=True)
+
+    def test_panel_from_unbound_depth_alias(self):
+        self.swapped(panel=True, alias=True)
+
+    def test_field_replacement_revokes_subtree_and_warm_editor_across_aliases(self):
+        row = self.handoff()
+        alias = self.t.window(*self.w.scope[:3], title="bound", depth=24)
+        alias.inspect()
+        # The subtree starts at g0, one level below the whole-window fixture.
+        with patch.object(self.b, "on_read", lambda snap: snap["tree"]["children"][1].pop("value")):
+            subtree = alias.inspect(subtree={"id":"g0"})
+        self.assertTrue(subtree._current() and alias._subroots)
+        probe = dict(FIELD, name="Name")
+        desktop_series._remember_editor(alias, desktop_series._field_probe(probe), self.b.proof, "")
+        self.b.proof = "replacement"
+        self.assertEqual(self.w.read_plain(probe), "")
+        self.assertFalse(subtree._current() or alias._subroots)
+        self.assertIsNone(alias._editor_sample)
+        self.assertIsNone(alias._coverage_context)
+        self.assert_retired(row)
+
+    def test_panel_creation_checks_each_field_even_without_its_own_baseline(self):
+        row = self.handoff()
+        fields = [dict(id="field1", proof="sibling", value="old-2"),
+                  dict(id="field0", proof="replacement", value="")]
+        with patch.object(self.b, "series", return_value=dict(fields=fields)):
+            panel = desktop_series.FieldPanel(self.w, [dict(id="field1", name="Name"),
+                dict(FIELD, name="Name", within={"name":"G0"})])
+            self.assertEqual(panel.initial, {"field1":"old-2", "field0":""})
+        self.assert_retired(row)
+
+    def test_explicit_review_retires_same_target_once(self):
+        row = self.handoff()
+        self.b.proof = "replacement"
+        review = self.t.reconcile(row["action_id"])
+        self.assertEqual(review["review_error"], "window_changed")
+        self.b.proof = "runtime and parents"
+        self.assert_retired(row)
+
+    def test_other_field_or_window_does_not_retire_original(self):
+        row = self.handoff()
+        peer = self.t.window("w-10", "demo.exe", 100, title="bound")
+        view = self.w.inspect()
+        for win, key in ((peer, "field0"), (self.w, "field1"), (self.w, None)):
+            probe = dict(role="textfield", name="Name")
+            if key:
+                probe["id"] = key
+            item = dict(id=key, proof="different control", value="")
+            with patch.object(self.b, "series", return_value=dict(fields=[item])):
+                self.assertEqual(win.read_plain(probe), "")
+        with patch.object(self.b, "series", return_value=dict(fields=[
+                dict(id="field0", proof=self.b.proof, value=""),
+                dict(id="field1", proof="sibling", value="old-2")])):
+            panel = desktop_series.FieldPanel(self.w, [dict(FIELD, name="Name"), dict(id="field1", name="Name")])
+            self.b.series.return_value["fields"][1]["proof"] = "changed sibling"
+            with self.assertRaises(d.TaskError) as changed:
+                panel.read()
+            self.assertEqual(changed.exception.code, "window_changed")
+        self.assertTrue(view._current())
+        self.assertFalse(self.t.inspect_interruption()["retired"])
+        self.assertTrue(self.resume(row)["can_continue"])
+
+    def test_failed_or_unattributed_read_does_not_retire_original(self):
+        row = self.handoff()
+        for change, code in ((dict(side_effect=TimeoutError()), "timeout"),
+                             (dict(side_effect=ValueError("POLICY_DENIED")), "policy_denied"),
+                             (dict(return_value={"fields":[dict(id="field0", value="")]}), "unavailable"),
+                             (dict(return_value={"fields":[dict(id="field1", proof="other", value="")]}),
+                              "window_changed")):
+            with patch.object(self.b, "series", **change):
+                with self.assertRaises(d.TaskError) as error:
+                    self.w.read_plain(dict(FIELD, name="Name"))
+                self.assertEqual(error.exception.code, code)
+                with self.assertRaises(d.TaskError):
+                    self.resume(row)
+                current = self.t.inspect_interruption()
+                self.assertEqual((current["retired"], current["effect"], current["review_error"]),
+                                 (False, "unverified", code))
+                self.assertTrue(self.t.paused)
+        start = len(self.b.reads)
+        resumed = self.resume(row)
+        self.stable(resumed, start)
+        self.assertTrue(resumed["can_continue"])
+
+    def test_stale_panel_baseline_cannot_retire_a_later_action_on_the_same_id(self):
+        self.b.proof = "former control"
+        panel = desktop_series.FieldPanel(self.w, [dict(FIELD, name="Name")])
+        self.b.proof = "runtime and parents"
+        row = self.handoff()
+        with self.assertRaises(d.TaskError) as changed:
+            panel.read()
+        self.assertEqual(changed.exception.code, "window_changed")
+        self.assertFalse(self.t.inspect_interruption()["retired"])
+        self.assertTrue(self.resume(row)["can_continue"])
+
+    def test_lost_delivery_stays_unknown_after_editor_replacement(self):
+        def lose_reply():
+            raise TimeoutError()
+        self.b.on_send = lose_reply
+        row = self.stopped(code="unknown")
+        self.assertEqual(row["delivery"], "unknown")
+        self.b.proof = "replacement"
+        self.assertEqual(self.w.read_plain(dict(FIELD, name="Name")), "")
+        self.b.proof = "runtime and parents"
+        self.assert_retired(row)
+        self.assertTrue(self.t._unconfirmed_dispatch)
 
     def test_permission_error_allows_read_only_review_but_not_resume(self):
         def fail(item):

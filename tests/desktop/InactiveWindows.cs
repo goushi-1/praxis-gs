@@ -29,6 +29,8 @@ class InactiveWindows {
   [DllImport(U)] static extern bool ShowWindow(IntPtr h,int how);
   [DllImport(U)] static extern bool DestroyWindow(IntPtr h);
   [DllImport(U)] static extern int GetWindowTextLengthW(IntPtr h);
+  [DllImport(U, EntryPoint="SetWindowLongPtrW")]
+  static extern IntPtr SetEditorId(IntPtr h, int index, IntPtr value);
   [DllImport(U,CharSet=CharSet.Unicode)] static extern bool SetWindowText(IntPtr h, string title);
   [DllImport(U)] static extern void PostQuitMessage(int code);
   [DllImport(U)] static extern IntPtr SetTimer(IntPtr h,IntPtr id,uint period,IntPtr fn);
@@ -57,6 +59,7 @@ class InactiveWindows {
   static readonly Dictionary<IntPtr,uint> model = new Dictionary<IntPtr,uint>();
   static readonly Dictionary<IntPtr,string> sites = new Dictionary<IntPtr,string>();
   static readonly Dictionary<IntPtr,IntPtr> editors = new Dictionary<IntPtr,IntPtr>();
+  static IntPtr alternate;
   static readonly Handler handler = ProcessMsg;
   static readonly Stopwatch elapsed = Stopwatch.StartNew();
   static Process parent;
@@ -118,6 +121,24 @@ class InactiveWindows {
           editors.TryGetValue(h, out editor) && editor == l) {
         // EN_CHANGE from our own EDIT. Do not copy the text to a log.
         File.AppendAllText(site + ".edits", GetWindowTextLengthW(editor) + "\n");
+      }
+      if (msg == WM_COMMAND && (w.ToInt64() >> 16) == 0x300 && l != IntPtr.Zero && l == alternate)
+        File.AppendAllText("alternate.edits", "1\n");
+      if (msg == WM_TIMER && site == "A" && editors.TryGetValue(h, out editor)) {
+        // Keep the original EDIT alive. Only this fixture changes its own child IDs.
+        const int GWLP_ID = -12;
+        if (alternate == IntPtr.Zero && File.Exists("exchange")) {
+          alternate = CreateWindowEx(0, "EDIT", "", 0x50810080u, 10, 306, 190, 22,
+                                     h, new IntPtr(124), GetModuleHandle(null), IntPtr.Zero);
+          if (alternate != IntPtr.Zero && SetEditorId(editor, GWLP_ID, new IntPtr(124)).ToInt64() == 122 &&
+              SetEditorId(alternate, GWLP_ID, new IntPtr(122)).ToInt64() == 124)
+            File.WriteAllText("exchanged", "1");
+        }
+        if (alternate != IntPtr.Zero && File.Exists("revert") && !File.Exists("reverted")) {
+          if (SetEditorId(alternate, GWLP_ID, new IntPtr(124)).ToInt64() == 122 &&
+              SetEditorId(editor, GWLP_ID, new IntPtr(122)).ToInt64() == 124)
+            File.WriteAllText("reverted", "1");
+        }
       }
       if (msg == WM_ACTIVATE && (w.ToInt64() & 65535) != 0)
         // Preserve each WA_ACTIVE / WA_CLICKACTIVE, including transient activation.

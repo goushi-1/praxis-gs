@@ -763,6 +763,15 @@ class DesktopTask:
         if title is not None and observed != title:
             self._invalidate_observations(hwnd)
 
+    def _note_fields(self, scope, fields):
+        # A panel can observe the replacement and raise before the receipt
+        # ever gets another sample. Revoke only the affected action, keeping
+        # the window itself available for independent inspection.
+        for receipt in (self._interruption, self._guarded):
+            if receipt and receipt.field_replaced(scope, fields):
+                receipt.retire()
+                self._invalidate_observations(receipt.window.hwnd)
+
     def _retire_action(self, hwnd):
         """Revoke every alias of this HWND, including a dispatch still unwinding."""
         self._invalidate_observations(hwnd)

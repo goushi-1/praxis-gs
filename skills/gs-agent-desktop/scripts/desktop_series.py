@@ -241,6 +241,9 @@ def _fields(win, rows, *, before_read=None):
         "incomplete field evidence", "unavailable")
     check(all(t["id"] == row["id"] and not any(c in t["value"] for c in ("\0","\ufffc"))
               for t,row in zip(items,rows)), "field mismatch", "window_changed")
+    # Publish only after the owner and the entire response have been checked,
+    # before a caller drops the proofs or compares them with its own baseline.
+    win.task._note_fields(win.scope, items)
     win.task.counts["field_reads"] += 1
     return items
 

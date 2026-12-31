@@ -196,6 +196,15 @@ class Receipt:
     def clearing(self):
         return self.verb == "set_value" and self.goal is not None and self.goal[1].get("value") == ""
 
+    def field_replaced(self, scope, fields):
+        """Compare a validated local read only against the proof bound before dispatch."""
+        if self.retired or self._field_proof is None or scope != self.identity[0]:
+            return False
+        # The native reader requires a unique AutomationId in the entire
+        # window. Depth and extra ancestor filters do not change that key.
+        target = self.goal[0]["id"]
+        return any(item["id"] == target and item["proof"] != self._field_proof for item in fields)
+
     def _plain_value(self, view, node, guard):
         """Join an exact, read-only UIA sample to this observation, never to the cached tree."""
         from desktop_task import TaskError, check
