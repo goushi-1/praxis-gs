@@ -59,6 +59,7 @@ class Receipt:
         self.front = None
         self.goal = None
         self.anchor = None
+        self._field_proof = None
         self.samples = 0
         self._snapshots = set()
         self.effect = "unverified"
@@ -191,8 +192,59 @@ class Receipt:
             self.retire()
             raise TaskError("window_changed", message)
 
-    def _matches(self, view):
-        from desktop_task import check, digest
+    @property
+    def clearing(self):
+        return self.verb == "set_value" and self.goal is not None and self.goal[1].get("value") == ""
+
+    def _plain_value(self, view, node, guard):
+        """Join an exact, read-only UIA sample to this observation, never to the cached tree."""
+        from desktop_task import TaskError, check
+        whole = node["value"]
+        check(whole is None or type(whole) is str and "\ufffc" not in whole and "\0" not in whole,
+              "invalid text evidence", "unavailable")
+        # Empty strings are omitted by the snapshot projection. Only the preflight
+        # may bind a second reader. A new reader cannot identify an old edit.
+        local = getattr(self.window.backend, "local_fields", False)
+        bind = (not self.started and self.clearing and self.mode == "background" and local
+                and node["role"] == "textfield" and node["id_kind"] == "automation_id")
+        if not bind and self._field_proof is None:
+            check(type(whole) is str, "missing value evidence", "unavailable")
+            return whole
+
+        from desktop_series import _field_probe, _fields
+        check(local and (self.started or type(whole) is str), "missing editor evidence", "unavailable")
+        self._require_identity(node["automation_id"] == node["id"], "inconsistent editor ID")
+        row = _field_probe(dict(id=node["id"], role=node["role"], name=node["name"]))
+
+        def checkpoint():
+            guard()
+            check(view._current(), "superseded editor observation", "unavailable")
+            self.remaining()
+
+        checkpoint()
+        try:
+            item = _fields(self.window, [row], before_read=checkpoint)[0]
+        except TaskError as exc:
+            if exc.code == "input_conflict":
+                raise
+            # The provider's exception can contain private text.
+            raise TaskError(exc.code, "could not confirm the original plain editor") from None
+        except (OSError, RuntimeError, TypeError, ValueError, KeyError, AttributeError):
+            raise TaskError("unavailable", "could not read the original plain editor") from None
+        if self.started:
+            self._require_identity(self._field_proof == item["proof"], "editor replaced")
+        checkpoint()
+        # An omitted value never proves a match. The independent sample must
+        # supply the exact value, and any explicit whole-view text must agree.
+        expected = self.goal[1]["value"] if whole is None else whole
+        check(item["value"] == expected, "conflicting text readings",
+              "verification_failed" if self.started else "window_changed")
+        if not self.started:
+            self._field_proof = item["proof"]
+        return item["value"]
+
+    def _matches(self, view, guard):
+        from desktop_task import BLOCKED, check, digest
         target, expected = self.goal
         check(view._current() and not view.partial and view.root is None,
               "need a complete live observation", "unavailable")
@@ -215,23 +267,27 @@ class Receipt:
         self._require_identity(identity == self.anchor, "effect ownership changed")
         if not node["visible"]:
             return False
-        if "value" in expected:
-            check(type(node["value"]) is str, "missing value evidence", "unavailable")
         if self.verb == "set_value":
             check(not view._nodes[path].get("children") and node["editable"]
-                  and "SetValue" in node["actions"] and type(node["value"]) is str
-                  and "\ufffc" not in node["value"], "unreadable text leaf", "unavailable")
+                  and "SetValue" in node["actions"] and not any(
+                      BLOCKED.intersection(view._nodes[path[:i]].get("states", ()))
+                      for i in range(len(path)+1)), "unreadable text leaf", "unavailable")
+            text = self._plain_value(view, node, guard)
+            return text == expected["value"] and view._match(
+                path, {k:v for k,v in expected.items() if k != "value"})
+        if "value" in expected:
+            check(type(node["value"]) is str, "missing value evidence", "unavailable")
         if self.verb == "check":
             check(node["role"] in ("checkbox","switch") and "Toggle" in node["actions"]
                   and not {"mixed","indeterminate"}.intersection(node["states"]),
                   "unconfirmed checkbox state", "unavailable")
         return view._match(path,expected)
 
-    def before(self, view, where, *, unchanged=False):
+    def before(self, view, where, guard, *, unchanged=False):
         from desktop_task import check
         source = view._one({"id":where["id"]}, full=True)
         check(view._values(source)["id_kind"], "missing action ID kind", "unavailable")
-        present = self._matches(view)
+        present = self._matches(view, guard)
         if unchanged:
             check(present, "unchanged text cannot satisfy the remaining conditions", "unavailable")
             self._current()
@@ -278,7 +334,7 @@ class Receipt:
             self.samples += 1
             self.remaining()
             guard()
-            match = self._matches(view)
+            match = self._matches(view, guard)
             self._current()
             guard()
             self.remaining()

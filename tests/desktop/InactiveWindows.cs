@@ -28,6 +28,7 @@ class InactiveWindows {
   [DllImport(U,CharSet=CharSet.Unicode)] static extern IntPtr DispatchMessage(ref Msg m);
   [DllImport(U)] static extern bool ShowWindow(IntPtr h,int how);
   [DllImport(U)] static extern bool DestroyWindow(IntPtr h);
+  [DllImport(U)] static extern int GetWindowTextLengthW(IntPtr h);
   [DllImport(U,CharSet=CharSet.Unicode)] static extern bool SetWindowText(IntPtr h, string title);
   [DllImport(U)] static extern void PostQuitMessage(int code);
   [DllImport(U)] static extern IntPtr SetTimer(IntPtr h,IntPtr id,uint period,IntPtr fn);
@@ -55,6 +56,7 @@ class InactiveWindows {
   const int SW_SHOWNOACTIVATE = 4;
   static readonly Dictionary<IntPtr,uint> model = new Dictionary<IntPtr,uint>();
   static readonly Dictionary<IntPtr,string> sites = new Dictionary<IntPtr,string>();
+  static readonly Dictionary<IntPtr,IntPtr> editors = new Dictionary<IntPtr,IntPtr>();
   static readonly Handler handler = ProcessMsg;
   static readonly Stopwatch elapsed = Stopwatch.StartNew();
   static Process parent;
@@ -111,6 +113,12 @@ class InactiveWindows {
       }
     }
     if (sites.TryGetValue(h, out site)) {
+      IntPtr editor;
+      if (msg == WM_COMMAND && (w.ToInt64() >> 16) == 0x300 &&
+          editors.TryGetValue(h, out editor) && editor == l) {
+        // EN_CHANGE from our own EDIT. Do not copy the text to a log.
+        File.AppendAllText(site + ".edits", GetWindowTextLengthW(editor) + "\n");
+      }
       if (msg == WM_ACTIVATE && (w.ToInt64() & 65535) != 0)
         File.WriteAllText(site + ".activated", "1");
       if (msg == WM_DRAWITEM && w.ToInt64() == 105) {
@@ -180,6 +188,12 @@ class InactiveWindows {
                                  190, 29, h, new IntPtr(ids[j]), module, IntPtr.Zero);
         if (ctl == IntPtr.Zero) return 4;
         buttons.Add(ctl, site + "-" + names[j] + (ids[j] == 107 ? "-" + j : ""));
+      }
+      if (Array.IndexOf(args, "--plain-editor") >= 0) {
+        IntPtr field = CreateWindowEx(0, "EDIT", "baseline", 0x50810080u, 10, 524, 190, 22,
+                                      h, new IntPtr(122), module, IntPtr.Zero);
+        if (field == IntPtr.Zero) return 15;
+        editors.Add(h, field);
       }
       IntPtr view = CreateWindowEx(0, "GsScrollSurface", "", 0x50200000, 10, 344, 205, 53,
                                    h, new IntPtr(108), module, IntPtr.Zero);

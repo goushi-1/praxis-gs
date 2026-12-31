@@ -1333,7 +1333,7 @@ class Window:
     @contextmanager
     def _watch(self, headed, receipt=None, *, reviewing=False):
         self.verify()
-        monitor_input = headed or reviewing
+        monitor_input = headed or reviewing or (receipt is not None and receipt.clearing)
         try:
             tick = self.backend.input_tick() if monitor_input else None
             if monitor_input and type(tick) is not int:
@@ -1725,7 +1725,7 @@ class Window:
                             field_panel._check_record(required=view._limited)
                         if value==expected:
                             if expect is not None:
-                                record.before(view, where, unchanged=True)
+                                record.before(view, where, guard, unchanged=True)
                                 guard()
                                 record.remaining()
                             return dict(status="already", delivery="not_sent")
@@ -1746,7 +1746,7 @@ class Window:
                     if mode=="read":
                         return dict(status="planned", delivery="not_sent", node={k:node[k] for k in DEFAULT_FIELDS})
                     if expect is not None:
-                        record.before(view, where)
+                        record.before(view, where, guard)
                     elif verify is None:
                         check(verb in {"set_value","select","check","uncheck","expand","collapse","focus"},
                               "supply an independent result check")

@@ -215,11 +215,13 @@ def _title(win):
     check(titles == [win.title], "document changed", "window_changed")
 
 
-def _local(win, mode, rows):
+def _local(win, mode, rows, *, before_read=None):
     win.verify()
     if win.title is not None:
         _title(win)
     with win.task.timed("local_fields" if mode == 3 else "checkbox_discovery"):
+        if before_read is not None:
+            before_read()
         try:
             reply = win.backend.series(win.scope,mode,dict(rows=rows))
         except (ValueError,OSError) as e:
@@ -230,12 +232,15 @@ def _local(win, mode, rows):
     return reply
 
 
-def _fields(win, rows):
-    items = _local(win,3,rows)["fields"]
-    check([t["id"] for t in items] == [r["id"] for r in rows] and all(
-        type(t["value"]) is str and not any(c in t["value"] for c in ("\0","\ufffc"))
-        and type(t.get("proof")) is str and t["proof"] for t in items),
-        "field mismatch", "window_changed")
+def _fields(win, rows, *, before_read=None):
+    reply = _local(win,3,rows,before_read=before_read)
+    items = reply.get("fields") if type(reply) is dict else None
+    check(type(items) is list and len(items)==len(rows) and all(
+        type(t) is dict and "id" in t and type(t.get("value")) is str
+        and type(t.get("proof")) is str and t["proof"].strip() for t in items),
+        "incomplete field evidence", "unavailable")
+    check(all(t["id"] == row["id"] and not any(c in t["value"] for c in ("\0","\ufffc"))
+              for t,row in zip(items,rows)), "field mismatch", "window_changed")
     win.task.counts["field_reads"] += 1
     return items
 
