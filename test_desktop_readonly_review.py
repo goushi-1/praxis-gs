@@ -111,6 +111,90 @@ class ExactTitleWindows(unittest.TestCase):
                 with self.assertRaises(d.TaskError):
                     state["view"].page({}, limit=1, cursor=state["cursor"])
 
+    def test_journal_veto_and_explicit_resubmission(self):
+        with self.pair() as (task, root, _, records, pair, a, b, wait_for, finish):
+            path = root / "progress.json"
+            q = dict(role="checkbox", name="Preview")
+            plan = [dict(id="preview",verb="check",where=q,observe=dict(q,states=["checked"]),
+                         expect={"name":"Preview"})]
+
+            def events(side):
+                file = root / (side + ".events")
+                return file.read_text().splitlines() if file.exists() else []
+
+            def disk():
+                return list(json.loads(path.read_bytes())["steps"].values())
+
+            replace = os.replace
+            def after_replace(src, dst):
+                replace(src, dst)
+                if Path(dst) == path and disk() == ["pending"]:
+                    (root/"rename").touch()
+                    wait_for("renamed")
+
+            first = task.attach_exact(pair[a])
+            with patch.object(f.os,"replace",after_replace), patch.object(
+                    task.backend,"send",wraps=task.backend.send) as send:
+                refused = f.batch(first,plan,path,apply=True)
+            before = disk()
+            self.assertEqual((refused["failures"]["preview"]["code"],refused["delivery"],refused["writes"]),
+                             ("window_changed","not_sent",0))
+            self.assertEqual((send.call_count,events("A"),events("B")),(0,[],[]))
+            self.assertFalse(list(root.glob("*.activated")))
+            self.assertEqual(records()[a]["title"],SECOND)
+            (root/"restore").touch()
+            wait_for("restored")
+            with d.DesktopTask(write=True) as fresh:
+                win = fresh.attach_exact(pair[a])
+                self.assertNotIn("checked",win.inspect().one(q)["states"])
+                with patch.object(fresh.backend,"send",wraps=fresh.backend.send) as retry:
+                    done = f.batch(win,plan,path,apply=True)
+                    if done["status"] == "complete":
+                        self.assertEqual(f.batch(win,plan,path,apply=True)["writes"],0)
+                        self.assertIn("checked",win.inspect().one(q)["states"])
+            finish()
+            print("GS journal",json.dumps(dict(first=[refused["delivery"],send.call_count,before],
+                  resubmitted=[done["status"],done["delivery"],retry.call_count,disk()],
+                  events=[events("A"),events("B")],activations=len(list(root.glob("*.activated"))))))
+            self.assertEqual((before,refused["checkpoints"]),([],{}))
+            self.assertEqual((done["status"],done["writes"],retry.call_count,disk()),("complete",1,1,["done"]))
+            self.assertEqual((events("A"),events("B")),(["102/A-Preview/1/2/2"],[]))
+
+    def test_native_checkpoint_veto_inside_final_gate(self):
+        with self.pair() as (task, root, _, records, pair, a, b, wait_for, finish):
+            path = root / "panel.json"
+            win = task.attach_exact(pair[a])
+            panel = series.CheckboxPanel.locate(win,[dict(role="checkbox",id="102",name="Preview")])
+            self.assertEqual(panel.values,(False,))
+            replace = os.replace
+            def rename(src,dst):
+                replace(src,dst)
+                if Path(dst) == path and "pending" in json.loads(path.read_bytes())["steps"].values():
+                    (root/"rename").touch()
+                    wait_for("renamed")
+
+            with patch.object(f.os,"replace",rename), self.assertRaises(d.TaskError) as refused:
+                panel.set([True],path,apply=True)
+            info = refused.exception.info
+            self.assertEqual((info["code"],info["delivery"],info["attempted"]),("window_changed","not_sent",0))
+            self.assertEqual(json.loads(path.read_bytes())["steps"],{})
+            self.assertFalse(list(root.glob("*.events")))
+            self.assertEqual(records()[a]["title"],SECOND)
+            (root/"restore").touch()
+            wait_for("restored")
+            self.assertEqual(panel.read(),(False,))
+            task.resume(inspected=True)
+            result = panel.set([True],path,apply=True)
+            self.assertEqual(panel.set([True],path,apply=True)["writes"],0)
+            self.assertEqual((panel.read(),result["writes"]),((True,),1))
+            finish()
+            events = (root/"A.events").read_text().splitlines()
+            self.assertEqual(events,["102/A-Preview/1/2/2"])
+            self.assertFalse((root/"B.events").exists())
+            self.assertEqual(list(json.loads(path.read_bytes())["steps"].values()),["done"])
+            print("GS native gate",json.dumps(dict(attempted=info["attempted"],resubmitted=result["writes"],
+                  events=[events,[]],activations=len(list(root.glob("*.activated"))))))
+
     def test_unsafe_pixel_routes_reject_before_dispatch(self):
         with self.pair() as (task, root, proc, _, pair, a, b, _, finish):
             api = task.native
@@ -445,7 +529,7 @@ class ScopedFields(unittest.TestCase):
 
     def test_independently_pinned_stable_field_only(self):
         self.b.have_id = True
-        panel = series.FieldPanel(self.w,[self.exact])
+        panel = series.FieldPanel(self.w,[self.exact],record_identity=lambda:("project",str(self.b.visible)))
         r = self.w.capability(self.exact,"set_value",field_panel=panel,**EDIT)
         self.assertEqual(r["status"],"available")
         self.assertFalse(self.b.log or self.b.sent)
@@ -463,7 +547,7 @@ class ScopedFields(unittest.TestCase):
 
     def test_replacement_during_callback(self):
         self.b.have_id = True
-        panel = series.FieldPanel(self.w,[self.exact])
+        panel = series.FieldPanel(self.w,[self.exact],record_identity=lambda:("project",str(self.b.visible)))
         self.refuse(self.exact,field_panel=panel,before_send=lambda:setattr(self.b,"group","changed"))
 
     def test_panel_cannot_certify_another_window_or_idless_field(self):

@@ -138,6 +138,9 @@ class InactiveWindows {
       if (msg == WM_TIMER && site == "A" && File.Exists("rename") && !File.Exists("renamed")) {
         if (SetWindowText(h, "GS second document")) File.WriteAllText("renamed", "1");
       }
+      if (msg == WM_TIMER && site == "A" && File.Exists("restore") && !File.Exists("restored")) {
+        if (SetWindowText(h, "GS test")) File.WriteAllText("restored", "1");
+      }
       if (msg == WM_TIMER && (parent.HasExited || elapsed.Elapsed.TotalSeconds > 90 || File.Exists("done"))) {
         DestroyWindow(h);
         return IntPtr.Zero;

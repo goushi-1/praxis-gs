@@ -48,7 +48,7 @@ def probe(win, field, old, new):
 
 对普通文本框，缺少可读旧值时返回 `insufficient_evidence / value_unavailable`，缺少 `SetValue` 证据时返回 `insufficient_evidence / action_not_advertised`。单独的可编辑状态不能代替操作能力证据。后台双击仍为 `unsupported`。
 
-`probe_delivery="not_sent"` 只描述本次查询。发生未知送达时 `delivery="unknown"` 并要求 `recheck_before_retry`。原生策略拒绝与技术不支持分别映射，不能通过权限或策略错误推导自动降级。此阶段不提供自动前台回退。
+`probe_delivery="not_sent"` 只描述本次查询。发生未知送达时 `delivery="unknown"` 并要求 `recheck_before_retry`。恢复检查点遇到身份不符时，请分别查看本次请求的 `request_delivery` 与历史操作的 `previous_delivery`。原生策略拒绝与技术不支持分别映射，不能通过权限或策略错误推导自动降级。此阶段不提供自动前台回退。
 
 ## 按观察分页和比较
 
@@ -71,7 +71,8 @@ def exposed(view, root):
 - 同一个 `View` 可直接用 `view.iter_query(q, fields=fields)` 遍历。每次分页 1–200 项。首屏 `differences` 比较全部匹配项，后续页省去重复比较。旧 `query` 默认返回最多 12 项，保留紧凑字段和原有响应结构。列表字段按包含全部给定项匹配。缺失的新字段为 `None`，不从名称或坐标补造。
 - `partial` 标记原始观察不完整或子树被截断。分页的 `clipped` 说明这一页后还有结果。`virtualized` 依据来源标记返回 `True`、`False` 或未知的 `None`。可见树遍历完毕仍可能缺少未加载或屏幕外对象。换页不会要求应用滚动。
 - 已知虚拟化或仅暴露可见行时，`capability` 返回 `insufficient_evidence / virtualized`。直接执行也会在发送前停止。后续观察省略标记无法解除已知限制，须有完整整窗明确排除虚拟化。普通窗口从未出现该标记时仍可按原规则定位。只读投影和分页始终可用。
-- 只有能独立核实稳定身份的后台纯文本框，才可用[已固定身份的 FieldPanel](task-flow.md)补充证据。仅凭可见行中唯一的名称、角色、旧值或 ID，均不能授权写入。
+- 快速编辑、带文件保存的编辑、原生改名和复选框批处理在首次写入前自行检查整窗范围。当前窗口没有完整且深度足够的有效整窗观察时会重新获取。仅有局部读数、旧观察、子树或其他窗口别名的缓存都不能替代这一步。观察内没有虚拟化标记只能说明提供方未声明该限制，无法证明未加载的数据不存在。
+- 编辑槽的控件 ID、名称、旧值、运行时身份甚至父链完全相同，也可能已经切换业务记录。明确为虚拟列表时，只有能从应用独立读取文档与业务记录标识的后台纯文本框，才可用[提供记录身份的 FieldPanel](task-flow.md)补充证据。单独传入没有这项证据的面板会返回 `insufficient_evidence / record_identity`。
 - `id`、`id_kind` 和 `actions` 保留原意。`native_id` 形如 `{"kind":"automation_id","value":"field0"}`。仅在来源明确时提供 `automation_id`。受保护控件及后代隐藏名称、值、描述、引用等内容。可按 `window_id`、`pid`、`app`、`parent_role`、`parent_id`、`group_id`、`node_id` 和已有的 `parent/within/has/path/group` 限定范围。组和节点归属来自显式角色和祖先。
 - `ref_id` 仅在同一观察中配对 `observation` 过滤，例如 `view.one({"observation": view.observation, "ref_id": ref})`。不得交给写操作或等待步骤。局部刷新只采用上一次有效观察给出的根引用，失效时重新核对整窗。刷新同一窗口、关闭任务、改变投影或选择器后不得续用游标。失效时丢弃未完成的整轮结果，从新观察开始。长期恢复使用文档身份和可重新核实的选择器。
 - `a.diff(b,q)` 默认包含描述变化，限相同范围和深度。`basis="tree_position"` 仅标记树中该处出现差异，重排时无法据此认定对象。局部唯一 ID 也需独立核实。

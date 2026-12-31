@@ -507,6 +507,7 @@ class Windows:
             self.user = C.WinDLL("user32", winmode=0x800)
             self.user.GetForegroundWindow.restype = p
             self.user.SetForegroundWindow.argtypes = [p]
+            self.user.GetWindowTextW.argtypes = [p, C.c_wchar_p, C.c_int]
             self.user.GetLastInputInfo.argtypes = [C.POINTER(_LastInput)]
             self.kernel = k = C.WinDLL("kernel32", winmode=0x800)
             k.OpenProcess.argtypes = [u, C.c_int, u]
@@ -548,6 +549,13 @@ class Windows:
 
     def target_thread(self, hwnd):
         return nc._owner_query()(hwnd, None)
+
+    def window_title(self, hwnd):
+        # Phase callbacks cannot re-enter the borrowed adapter.
+        buf = C.create_unicode_buffer(32768)
+        n = self.user.GetWindowTextW(hwnd, buf, len(buf))
+        check(0 < n < len(buf)-1, "cannot confirm bound document title", "unavailable")
+        return buf.value
 
     def input_tick(self):
         tick = _LastInput(C.sizeof(_LastInput), 0)
@@ -602,6 +610,7 @@ class DesktopTask:
         self._observed_titles = {}
         self._virtualized = set()
         self._pending_recovery = None
+        self._pending_steps = None
         self.grants = set()
         self.paused = False
         self._unconfirmed_dispatch = False
@@ -766,6 +775,11 @@ class DesktopTask:
         for a in actions:
             self.grants.add((scope, window.grant_key(scope), a))
 
+    def _pending_info(self):
+        if self._pending_recovery is None:
+            return {}
+        return dict(previous_delivery="unknown", request_delivery="not_sent", recheck_before_retry=True)
+
     def resume(self, *, inspected=False):
         self.ready()
         check(inspected is True, "confirm independent inspection", "permission")
@@ -828,6 +842,13 @@ class Window:
         except Exception:
             self.task._observations.pop(self.hwnd, None)
             raise
+
+    def _native_gate(self, view=None):
+        """Final veto inside an adapter callback. No adapter calls here."""
+        check(not self.task.paused and (view is None or view._current()),
+              "preflight superseded", "window_changed")
+        if self.title is not None:
+            check(self.backend.window_title(self.hwnd) == self.title, "document changed", "window_changed")
 
     def process_surfaces(self):
         """Read PID-scoped candidates. This is not proof that a surface belongs to this window."""
@@ -908,6 +929,19 @@ class Window:
                 raise TaskError("window_changed", "subtree identity changed")
             if n["ref_id"] and not view.partial:
                 self._subroots[key] = (view.observation, n["ref_id"], fingerprint)
+        return view
+
+    def _write_view(self, timeout_ms, *, refresh=False):
+        """Coverage for native writes without a reference. Never cache a negative by HWND."""
+        self.verify()
+        view = self.latest
+        if (refresh or view is None or not view._current() or view.root is not None
+                or view.scope != self.scope or view.depth < self.depth or view.partial):
+            view = self.inspect(timeout_ms=timeout_ms)
+        else:
+            self.task.counts["coverage_reused"] += 1
+        check(not view.partial, "incomplete window coverage", "unavailable")
+        view._require_global()
         return view
 
     def refresh(self, root, *, depth=4, timeout_ms=3000):
@@ -1227,6 +1261,7 @@ class Window:
                                   and view._one({"id":probe["id"]}, full=True) == path,
                                   "require an unambiguous automation ID", "unavailable")
                             local_before = field_panel._confirm_field(probe, expected)
+                            field_panel._check_record(required=view._limited)
                         if value==expected:
                             return dict(status="already", delivery="not_sent")
                     if headed and verb in ("click","double_click","right_click","scroll"):
@@ -1282,16 +1317,18 @@ class Window:
                         check(_fields(self,[probe])[0] == local_before, "field changed in callback",
                               "window_changed")
                         guard()
+                if field_panel is not None:
+                    field_panel._check_record(required=view._limited)
                 self._dispatch_identity()
                 guard()
                 check(view._current() and not t.paused, "preflight changed", "window_changed")
                 with t.timed("action"):
                     t._observations.pop(self.hwnd, None)
                     t.counts[mode] += 1
-                    sent = True
                     if probe is not None:
                         self.latest = None
                         self._subroots.clear()
+                    sent = True
                     result = self.backend.send(self.scope,ref,a,headed)
                     check(isinstance(result,dict), "missing native receipt", "unknown")
                     ack = True
@@ -1316,13 +1353,15 @@ class Window:
                         return True
                     if probe is not None:
                         _confirm(self,probe,local_before,value,guard,timeout_ms,result)
+                        if field_panel is not None:
+                            field_panel._check_record(required=view._limited)
                     else:
                         self.wait(observe or where, verified, timeout_ms=timeout_ms, _global=True)
                     guard()
             t.counts[mode+"_verified"] += 1
             return dict(status="verified", delivery="confirmed", mode=mode)
         except Exception as exc:
-            sent = sent or delivery.get("sent")
+            sent = sent or delivery.get("sent") is True
             ack = ack or delivery.get("ack")
             if sent:
                 t.paused = True
@@ -1338,6 +1377,9 @@ class Window:
                 error = exc
             else:
                 error = TaskError(_native_error(exc), "native preflight failed")
+            # A timeout or even a "not_sent" exception from inside send is
+            # already past the point at which a reservation may be canceled.
+            error.info["dispatch_started"] = sent
             t.failures[error.code] += 1
             if error.code in {"input_conflict","window_changed"}:
                 t.paused = True

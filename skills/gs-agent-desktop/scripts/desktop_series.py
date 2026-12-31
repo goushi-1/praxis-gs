@@ -9,10 +9,10 @@ import time
 _SETTLE = .130
 
 from desktop_task import TaskError, View, check, digest, nc, _native_error, _timeout
-from desktop_flow import _plan_journal
+from desktop_flow import _plan_journal, _cancel_reservation
 
 
-def _write(win, mode, data, tokens, records, mark):
+def _write(win, mode, data, tokens, records, mark, coverage):
     task = win.task
     task.ready()
     check(task.write and not task.paused, "task paused or read-only", "permission")
@@ -34,9 +34,17 @@ def _write(win, mode, data, tokens, records, mark):
             if phase == 1:
                 check(pending is None and not records.get(token), "step already attempted")
                 mark(token, "pending")
+                try:
+                    guard()
+                    win._native_gate(coverage)
+                except Exception as exc:
+                    # Returning 0 here vetoes phase 1. After returning 1 the
+                    # adapter may send, even if the call later reports failure.
+                    fault = exc if isinstance(exc, TaskError) else TaskError(_native_error(exc), "gate failed")
+                    _cancel_reservation(mark, token, task, fault)
+                    return 0
                 pending = token
                 writes += 1
-                guard()
             elif phase == 2:
                 check(pending == token or (mode == 1 and pending is None), "unexpected verification")
                 mark(token, "done")
@@ -81,8 +89,11 @@ def _write(win, mode, data, tokens, records, mark):
         if pending is not None:
             task.paused = task._unconfirmed_dispatch = True
         task.failures[state] += 1
+        extra = {}
+        if isinstance(cause, TaskError) and "checkpoint_error" in cause.info:
+            extra["checkpoint_error"] = cause.info["checkpoint_error"]
         raise TaskError(state, "inspect the journal and application before continuing", cause=code,
-                        verified=len(completed), attempted=writes, recheck_before_retry=bool(writes),
+                        verified=len(completed), attempted=writes, recheck_before_retry=bool(writes or extra), **extra,
                         delivery="unknown" if pending else "acknowledged" if writes else "not_sent") from cause
     finally:
         task.counts["background"] += writes
@@ -140,9 +151,9 @@ def native_renames(win, entries, checkpoint, *, apply=False, timeout_ms=5000):
         return dict(status="planned", matches=[_text_value(view,r) == r["old"] for r in rows], writes=0)
     plan = digest(["text-v1", win.scope, win.title, win.depth, rows])
     with _plan_journal(win, checkpoint, plan) as (records, mark, pending, confirm):
-        win.verify()
-        check(win.hwnd not in win.task._virtualized, "visible rows cannot identify batch targets", "unavailable")
-        current = win.inspect(timeout_ms=timeout_ms) if records else None
+        resuming = bool(records)
+        initial_reads = win.task.counts["full_snapshots"]
+        current = win._write_view(timeout_ms, refresh=resuming)
         todo, tokens, observed = [], [], set()
         for row in rows:
             token = digest(row["id"])
@@ -151,14 +162,15 @@ def native_renames(win, entries, checkpoint, *, apply=False, timeout_ms=5000):
                       delivery="unknown", recheck_before_retry=True)
                 observed.add(token)
             else:
+                check(_text_value(current,row) == row["old"], "text changed before update", "window_changed")
                 todo.append(row)
                 tokens.append(token)
         confirm(observed)
         receipt = dict(observations=0,field_reads=0)
         if todo:
             data = dict(rows=todo, depth=win.depth, title=win.title, timeout=timeout_ms)
-            receipt = _write(win, 2, data, tokens, records, mark)
-        if current is not None and todo:
+            receipt = _write(win, 2, data, tokens, records, mark, current)
+        if resuming and todo:
             try:
                 final = win.inspect(timeout_ms=timeout_ms)
                 check(all(_text_value(final,r) == r["new"] for r in rows), "resumed plan changed")
@@ -167,7 +179,7 @@ def native_renames(win, entries, checkpoint, *, apply=False, timeout_ms=5000):
                 raise TaskError("verification_failed", "check resumed plan", delivery="acknowledged",
                                 recheck_before_retry=True) from e
         return dict(status="complete", writes=len(todo), verified=len(rows),
-                    observations=receipt["observations"]+int(current is not None)*(1+int(bool(todo))),
+                    observations=receipt["observations"] + win.task.counts["full_snapshots"] - initial_reads,
                     field_reads=receipt["field_reads"])
 
 
@@ -320,6 +332,10 @@ def _direct_edit(win, where, old, new, guard, timeout_ms, saving, delivery):
             warm = time.monotonic()-sample[2] <= 5
         if before.get("direct") is not True:
             return None
+        left = int(timeout_ms - (time.monotonic()-start)*1000)
+        check(left > 0, "field preflight deadline", "timeout")
+        coverage = win._write_view(left)
+        check(_text_value(coverage,row) == old, "window and field disagree", "window_changed")
         if old == new:
             return dict(status="already", delivery="not_sent")
         _first_edit(win, row, before, old, warm, guard, start+timeout_ms/1000)
@@ -338,6 +354,7 @@ def _direct_edit(win, where, old, new, guard, timeout_ms, saving, delivery):
                   "invalid native edit phase")
             guard()
             check((time.monotonic()-start)*1000 < timeout_ms, "field preflight deadline", "timeout")
+            win._native_gate()
             phases.append(phase)
             if phase == 1:
                 task.spans.setdefault("to_edit_gate", []).append(round((time.monotonic()-start)*1000,3))
@@ -351,6 +368,7 @@ def _direct_edit(win, where, old, new, guard, timeout_ms, saving, delivery):
     payload = dict(rows=[dict(row, old=old, new=new, proof=before["proof"])])
     win._dispatch_identity()
     guard()
+    check(coverage._current() and not task.paused, "field observation superseded", "window_changed")
     task._observations.pop(win.hwnd, None)
     win.latest = None
     win._subroots.clear()
@@ -427,9 +445,12 @@ def _confirm(win, row, before, wanted, guard, timeout_ms, receipt, *, native_mat
 
 class FieldPanel:
     """Narrow read-only UIA values for repeatedly sampled fields. No write references."""
-    def __init__(self, win, selectors):
+    def __init__(self, win, selectors, *, record_identity=None):
         check(type(selectors) in (list,tuple) and 1 <= len(selectors) <= 16, "provide 1..16 fields")
         self.win = win
+        check(record_identity is None or callable(record_identity), "expected a read-only record lookup")
+        self._identity_reader = record_identity
+        self._record = self._read_record() if record_identity is not None else None
         self._rows = []
         self._proof = None
         seen = set()
@@ -443,8 +464,24 @@ class FieldPanel:
         items = _fields(self.win,self._rows)
         proof = tuple(t["proof"] for t in items)
         check(self._proof is None or proof == self._proof, "field was replaced","window_changed")
+        self._check_record()
         self._proof = proof
         return {t["id"]:t["value"] for t in items}
+
+    def _read_record(self):
+        # The caller supplies independent application evidence. A UIA runtime
+        # ID identifies an editor slot, which may outlive the record it shows.
+        identity = self._identity_reader()
+        check(type(identity) is tuple and len(identity) == 2
+              and all(type(part) is str and part.strip() for part in identity),
+              "need document and record IDs", "unavailable", evidence="record_identity")
+        return identity
+
+    def _check_record(self, *, required=False):
+        if self._record is not None:
+            check(self._read_record() == self._record, "business record changed", "window_changed")
+        elif required:
+            raise TaskError("unavailable", "no independent business identity", evidence="record_identity")
 
     def _confirm_field(self, row, expected):
         """Bind an explicit ID to the independently sampled control and ancestor runtime IDs."""
@@ -550,6 +587,7 @@ class CheckboxPanel:
             return dict(status="planned", before=self.read(), desired=wants, writes=0)
         plan = digest(["checks-v1",w.scope,w.title,self._identity,wants])
         with _plan_journal(w, checkpoint, plan) as (records, mark, pending, confirm):
+            coverage = w._write_view(3000, refresh=bool(pending))
             before = self.values
             # Refresh transient thread focus before a new command. The DLL compares the
             # full fresh ticket (including focus) under lease and after each write.
@@ -572,7 +610,7 @@ class CheckboxPanel:
                         mark(token, "done")
                 return dict(status="complete",writes=0,verified=len(tokens))
             old = self.values
-            receipt = _write(w,1,dict(rows=rows),tokens,records,mark)
+            receipt = _write(w,1,dict(rows=rows),tokens,records,mark,coverage)
             try:
                 # A second, independent local read comes after the foreground settle.
                 check(_fingerprint(receipt["targets"]) == self._identity and self.read() == wants
