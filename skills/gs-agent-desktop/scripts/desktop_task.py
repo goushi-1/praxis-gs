@@ -905,8 +905,10 @@ class Window:
         try:
             front = self.backend.front()
             if front:
-                return front, self.backend.input_tick()
-        except (AttributeError, OSError, ValueError):
+                tick = self.backend.input_tick()
+                if type(tick) is int:
+                    return front, tick
+        except (AttributeError, OSError, ValueError, C.ArgumentError):
             # The inspection itself remains useful for read-only queries.
             pass
         return None
@@ -938,7 +940,9 @@ class Window:
                 fingerprint = (n["id_kind"], n["id"], n["role"], n["name"])
         self._subroots.clear()
         observations.pop(self.hwnd, None)
-        context = self._interaction_context() if root is None and self.task.write else None
+        # Anchor even read-only previews before the snapshot, so a handoff
+        # during the read cannot be mistaken for a fresh observation.
+        context = self._interaction_context() if root is None else None
         with self.task.timed("snapshot"):
             try:
                 data = self.backend.snapshot(self.hwnd, depth, root, _timeout(timeout_ms))
@@ -968,7 +972,7 @@ class Window:
         if root is None:
             self.latest = view
             view._context = context
-            self._coverage_context = context if context and context[0] != hwnd else None
+            self._coverage_context = context if self.task.write and context and context[0] != hwnd else None
             self.task.counts["full_snapshots"] += 1
         else:
             n = view._values(())
@@ -1187,7 +1191,22 @@ class Window:
         """Read-only, one complete observation or no results. Never accepts callbacks."""
         task = self.task
         task.ready()
-        end = time.monotonic() + _timeout(timeout_ms)/1000
+        budget = _timeout(timeout_ms)/1000
+        end = time.monotonic() + budget
+        precise_end = time.perf_counter() + budget
+
+        def remaining():
+            # On Windows Python 3.12 a whole short batch can fit between monotonic
+            # ticks. Enforce the same budget on high-resolution elapsed time too.
+            left = min(end-time.monotonic(), precise_end-time.perf_counter())
+            check(left > 0, "capability batch deadline", "timeout")
+            return left
+
+        def deliver(observation, items):
+            report = dict(observation=observation, items=items)
+            remaining()
+            return report
+
         check(type(requests) in (list,tuple) and 1 <= len(requests) <= 256,
               "supply 1..256 capability requests")
         for req in requests:
@@ -1195,14 +1214,14 @@ class Window:
                   {"where","verb","mode","value","expected","plain"},
                   "provide selectors and action parameters only")
             View._validate(req["where"])
+            remaining()
         if task.paused or task._unconfirmed_dispatch or task.counts["save_pending"]:
             # The shared gate returns before attempting a lookup, even for read previews.
-            return dict(observation=None, items=[self.capability(**req) for req in requests])
-
-        def remaining():
-            left = end-time.monotonic()
-            check(left > 0, "capability batch deadline", "timeout")
-            return max(1,int(left*1000))
+            items = []
+            for req in requests:
+                remaining()
+                items.append(self.capability(**req))
+            return deliver(None, items)
 
         def whole(v):
             return (v is not None and v is self.latest and v._current() and v.root is None
@@ -1215,8 +1234,7 @@ class Window:
             check(not task.paused and not task._unconfirmed_dispatch and not task.counts["save_pending"]
                   and grants == (task.write, task.grants), "task state changed", "permission")
             check(whole(view), "capability observation changed", "window_changed")
-            if (context is None or context != self._interaction_context()
-                    or (task.write and context != view._context)):
+            if context is None or context != view._context or context != self._interaction_context():
                 task._invalidate_observations()
                 raise TaskError("input_conflict","input context changed during capability batch")
 
@@ -1227,16 +1245,18 @@ class Window:
             context = self._interaction_context()
             self._dispatch_identity()
             if view is None:
-                view = self.latest if whole(self.latest) else self.inspect(timeout_ms=remaining())
+                view = (self.latest if whole(self.latest) else
+                        self.inspect(timeout_ms=max(1, int(remaining()*1000))))
             check(whole(view), "incomplete capability observation", "unavailable")
             items = []
             for req in requests:
                 guard()
-                items.append(self._capability(**req, batch=view, timeout_ms=remaining()))
+                remaining()
+                items.append(self._capability(**req, batch=view))
+            remaining()
             self._dispatch_identity()
             guard()
-            remaining()
-            return dict(observation=view.observation, items=items)
+            return deliver(view.observation, items)
         except TaskError:
             raise
         except (ValueError, OSError, C.ArgumentError) as exc:
@@ -1276,26 +1296,31 @@ class Window:
                 self._approved(verb)
                 if field_panel is not None:
                     return result("insufficient_evidence", "background_field_required")
-            end = time.monotonic() + _timeout(timeout_ms)/1000
             if batch is None:
+                end = time.monotonic() + _timeout(timeout_ms)/1000
                 self.perform(where, verb, mode="read", value=value, expected=expected, plain=plain,
                              timeout_ms=timeout_ms, field_panel=field_panel)
                 view = self.latest
                 node = view.one(where)
                 self.verify()
+                check(time.monotonic() <= end, "preflight deadline", "timeout")
             else:
+                # The enclosing batch checks its original deadline around each
+                # in-memory row. Do not start a rounded per-item timer here.
                 view = batch
                 _make_action(verb, value)
                 _, node, _ = self._resolve(view, where, verb, value, expected, plain)
-            check(time.monotonic() <= end, "preflight deadline", "timeout")
             if mode == "read":
                 return result("planned", "preview_only")
             if mode == "background" and verb in ("focus", "double_click", "key"):
                 return result("unsupported", "foreground_only")
             if mode == "background" and verb == "select" and {"collapsed", "haspopup"} <= set(node["states"]):
                 return result("unsupported", "popup")
-            front = self.backend.front() if batch is None else view._context[0]
-            check(time.monotonic() <= end, "preflight deadline", "timeout")
+            if batch is None:
+                front = self.backend.front()
+                check(time.monotonic() <= end, "preflight deadline", "timeout")
+            else:
+                front = view._context[0]
             if not front or (front == self.hwnd) != (mode == "foreground"):
                 if batch is None:
                     self.task._invalidate_observations()

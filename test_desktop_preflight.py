@@ -221,6 +221,210 @@ class Bulk(unittest.TestCase):
         self.assertEqual(len(self.b.observations),2)
 
 
+class ReadOnlyBatch(unittest.TestCase):
+    preview = dict(EDIT, mode="read")
+
+    def setUp(self):
+        self.b = Fake()
+        self.t = self.enterContext(d.DesktopTask(backend=self.b))
+        self.w = self.t.window("w-9", "demo.exe", 100)
+        for method in ("activate", "send"):
+            self.enterContext(patch.object(self.b, method, side_effect=AssertionError))
+
+    def rejected(self, code, fn, *args, **kwargs):
+        with self.assertRaises(d.TaskError) as error:
+            fn(*args, **kwargs)
+        self.assertEqual((error.exception.code, error.exception.info["delivery"]), (code, "not_sent"))
+        self.assertNotIn("items", error.exception.info)
+
+    def test_reuse_rechecks_input_and_revokes_references_across_windows(self):
+        other = self.t.window("w-10", "demo.exe", 100)
+        fields = {"role":"textfield"}
+        for signal in ("tick", "front", "both"):
+            for explicit in (True, False):
+                with self.subTest(signal=signal, explicit=explicit):
+                    self.b.values[0] = "old-1"
+                    peer = other.inspect()
+                    view = self.w.inspect()
+                    cursor = view.page(fields, limit=1)["next_cursor"]
+                    iterator = view.iter_query(fields)
+                    next(iterator)
+                    ref = view.query(Q, fields=("observation","ref_id"))["items"][0]
+                    self.assertEqual(view.one(ref)["value"], "old-1")
+                    self.b.values[0] = "different"
+                    if signal in ("tick", "both"):
+                        self.b.tick += 1
+                    if signal in ("front", "both"):
+                        self.b.active += 1
+                    with patch.object(self.b, "snapshot", side_effect=AssertionError):
+                        self.rejected("input_conflict", self.w.capabilities, [self.preview]*2,
+                                      **({"view":view} if explicit else {}))
+                    self.assertFalse(view._current() or peer._current())
+                    self.assertIsNone(self.w.latest)
+                    self.rejected("window_changed", view.page, fields, limit=1, cursor=cursor)
+                    self.rejected("window_changed", next, iterator)
+                    self.rejected("window_changed", view.one, ref)
+                    self.assertEqual(self.w.inspect().one(Q)["value"], "different")
+
+    def test_read_only_reuses_one_snapshot_from_one_to_256(self):
+        result = self.w.capabilities([self.preview])
+        view = self.w.latest
+        self.assertEqual(result["observation"], view.observation)
+        fields = {"role":"textfield"}
+        cursor = view.page(fields, limit=1)["next_cursor"]
+        iterator = view.iter_query(fields)
+        next(iterator)
+        for count in (1, 20, 256):
+            for options in ({}, {"view":view}):
+                report = self.w.capabilities([self.preview]*count, **options)
+                self.assertEqual(report["observation"], view.observation)
+                self.assertEqual([r["code"] for r in report["items"]], ["preview_only"]*count)
+        self.assertEqual(len(self.b.observations), 1)
+        self.assertEqual(next(iterator), view.page(fields, limit=1, cursor=cursor)["items"][0])
+        self.assertFalse(self.t.write)
+
+    def test_input_during_initial_inspection_prevents_later_reuse(self):
+        def snapshot(*args):
+            data = Fake.snapshot(self.b, *args)
+            self.b.tick += 1
+            return data
+        with patch.object(self.b, "snapshot", side_effect=snapshot):
+            view = self.w.inspect()
+        self.rejected("input_conflict", self.w.capabilities, [self.preview])
+        self.assertFalse(view._current())
+        self.assertEqual(len(self.b.observations), 1)
+
+    def test_missing_observation_context_allows_browsing_only(self):
+        with patch.object(self.b, "input_tick", side_effect=OSError("unavailable")):
+            view = self.w.inspect()
+            self.assertEqual(view.one(Q)["value"], "old-1")
+        self.rejected("input_conflict", self.w.capabilities, [self.preview], view=view)
+        self.assertFalse(view._current())
+        self.assertEqual(len(self.b.observations), 1)
+        with patch.object(self.b, "input_tick", return_value=None):
+            self.rejected("input_conflict", self.w.capabilities, [self.preview])
+        self.assertEqual(len(self.b.observations), 2)
+        self.assertIsNone(self.w.latest)
+
+    def test_fractional_time_left_is_not_rounded_into_an_earlier_row_deadline(self):
+        view = self.w.inspect()
+        clock = [10.]
+        validate = d.View._validate
+        def prepare(*args, **kw):
+            validate(*args, **kw)
+            if not kw.get("snapshot"):
+                clock[0] += .0006
+        def resolve(*args, **kw):
+            clock[0] += .0192
+            return d.View._one(view, *args, **kw)
+        # Use 0.6 ms before the row and 19.2 ms inside it. The final identity
+        # check uses no further budget. Only the original 20 ms deadline applies.
+        with patch.object(d.time, "monotonic", lambda: clock[0]), \
+                patch.object(d.View, "_validate", staticmethod(prepare)), \
+                patch.object(view, "_one", side_effect=resolve):
+            report = self.w.capabilities([self.preview], view=view, timeout_ms=20)
+        self.assertEqual(report["items"][0]["code"], "preview_only")
+
+
+class BatchDeadline(unittest.TestCase):
+    blocked = ("paused", "save_pending", "unknown")
+    preview = dict(EDIT, mode="read")
+
+    def setUp(self):
+        self.b = Fake()
+        self.t = self.enterContext(d.DesktopTask(backend=self.b))
+        self.w = self.t.window("w-9", "demo.exe", 100)
+        self.clock = 10.
+        self.enterContext(patch.object(d.time, "monotonic", lambda: self.clock))
+        self.precise = 100.
+        self.enterContext(patch.object(d.time, "perf_counter", lambda: self.precise))
+        for method in ("activate", "send", "identity", "front", "input_tick", "snapshot"):
+            self.enterContext(patch.object(self.b, method, side_effect=AssertionError))
+
+    def state(self):
+        return self.t.paused, self.t._unconfirmed_dispatch, self.t.counts["save_pending"]
+
+    def block(self, code):
+        self.t.paused = code in ("paused", "unknown")
+        self.t._unconfirmed_dispatch = code == "unknown"
+        self.t.counts["save_pending"] = int(code == "save_pending")
+        return self.state()
+
+    def expires(self, count, timeout_ms=20):
+        before = self.state()
+        with self.assertRaises(d.TaskError) as error:
+            self.w.capabilities([self.preview]*count, timeout_ms=timeout_ms)
+        self.assertEqual(error.exception.code, "timeout")
+        self.assertNotIn("items", error.exception.info)
+        self.assertEqual(before, self.state())
+
+    def test_validation_consumes_budget_before_any_window_access(self):
+        validate = d.View._validate
+        def slow(*args, **kw):
+            validate(*args, **kw)
+            self.clock += .025
+        with patch.object(d.View, "_validate", staticmethod(slow)):
+            for code in ("normal", *self.blocked):
+                with self.subTest(code=code):
+                    self.block(code)
+                    self.expires(1)
+
+    def test_short_deadline_expires_between_coarse_clock_ticks(self):
+        validate = d.View._validate
+        def slow(*args, **kw):
+            validate(*args, **kw)
+            self.precise += .002
+        with patch.object(d.View, "_validate", staticmethod(slow)):
+            for code in ("normal", *self.blocked):
+                with self.subTest(code=code):
+                    self.block(code)
+                    self.expires(1, timeout_ms=1)
+
+    def test_blocked_row_construction_shares_deadline_even_on_last_row(self):
+        probe = self.w.capability
+        def slow(**kw):
+            row = probe(**kw)
+            self.clock += .011
+            return row
+        for code in self.blocked:
+            for count in (2, 256):
+                with self.subTest(code=code, count=count), patch.object(self.w, "capability", side_effect=slow) as call:
+                    self.block(code)
+                    self.expires(count)
+                    self.assertEqual(call.call_count, 2)
+
+    def test_validation_and_blocked_result_do_not_get_separate_budgets(self):
+        validate, probe = d.View._validate, self.w.capability
+        def first(*args, **kw):
+            validate(*args, **kw)
+            self.clock += .012
+        def second(**kw):
+            row = probe(**kw)
+            self.clock += .009
+            return row
+        with patch.object(d.View, "_validate", staticmethod(first)), \
+                patch.object(self.w, "capability", side_effect=second):
+            for code in self.blocked:
+                with self.subTest(code=code):
+                    self.block(code)
+                    self.expires(1)
+
+    def test_blocked_results_preserve_delivery_and_recovery_with_time_left(self):
+        for code in self.blocked:
+            with self.subTest(code=code):
+                before = self.block(code)
+                report = self.w.capabilities([self.preview]*256, timeout_ms=20)
+                self.assertIsNone(report["observation"])
+                self.assertEqual(len(report["items"]), 256)
+                for row in report["items"]:
+                    self.assertEqual(row["code"], code)
+                    self.assertEqual(row["status"], "unknown" if code=="unknown" else "insufficient_evidence")
+                    self.assertEqual(row["delivery"], "unknown" if code=="unknown" else "not_sent")
+                    self.assertEqual(row["probe_delivery"], "not_sent")
+                    self.assertTrue(row["recheck_before_retry"])
+                self.assertEqual(before, self.state())
+
+
 @unittest.skipUnless(sys.platform=="win32" and os.getenv("GS_DESKTOP_LIVE_TEST")=="1", "opt-in pair")
 class NativeBatch(unittest.TestCase):
     def test_disjoint_windows_and_20_queries(self):
