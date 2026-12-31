@@ -35,6 +35,8 @@ def _check_batch(task, result):
     limited = result["pause_reason"] == "limit"
     if not limited:
         task.paused = True
+        if result["delivery"] == "unknown":
+            task._unconfirmed_dispatch = True
     raise TaskError("batch_limit" if limited else "batch_paused",
                     "batch reached its write limit" if limited else "batch did not complete",
                     batch=result, delivery=result["delivery"], recheck_before_retry=result["recheck_before_retry"])
@@ -98,6 +100,14 @@ class Queue:
         """Run once. A failed or uncertain step cancels the remaining queue."""
         task = self.task
         task.ready()
+        if task._pending_recovery is not None:
+            # Report the blocking journal, without invoking any queued callback.
+            details = task._pending_info()
+            if task._pending_steps is not None:
+                details["batch"] = dict(status="paused", delivery="unknown", writes=0,
+                                        checkpoints=dict(task._pending_steps), source="blocking_checkpoint")
+            raise TaskError("permission", "reconcile the original checkpoint outside the queue",
+                            delivery="unknown", **details)
         check(not self.started and not task.paused and not getattr(task,"_running",False),
               "queue already used, nested or paused", "permission")
         self.started = task._running = True

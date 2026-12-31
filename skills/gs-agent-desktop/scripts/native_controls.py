@@ -3,10 +3,10 @@ import ctypes as C
 from functools import cache
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import sysconfig
 import threading
@@ -15,14 +15,13 @@ if __name__ == "__main__":
     # Also work under python -I and when CC Switch links the whole skill.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from background_controls import CONTROLS, check_background_window, outcome, plan, require, resolve_targets, walk
+from background_controls import CONTROLS, check_background_window, outcome, require, resolve_targets, walk
 
 
 # Only the bundled path gets the GS pin. Explicit DLL paths retain the upstream pin.
 BUNDLED_DLL = Path(__file__).resolve().parents[1] / "bin/windows-x64/gs_agent_window.dll"
 BUNDLED_SHA256 = "149ba0953dece30d7c8d98e3ecd8c36919841d14dca3184aff6557981069fab2"
 DLL_SHA256 = "ffcea7ea9a9a4a4d85802b78ca08af0d437ba09b59d4bd5d3e299927eccba798"
-EXE_SHA256 = "48a53a92809ea506985ae67d3961327474670964899307e0657ca65ae811192c"
 KINDS = {"click": 0, "check": 10, "uncheck": 11}
 HEADLESS = 0
 
@@ -42,6 +41,51 @@ class _ExactWindow(C.Structure):
     # agent_desktop.h v1.4.1, AdExactWindowInfo v2. Fields belong to the list.
     _fields_ = [("version", C.c_uint32), ("size", C.c_uint32), ("window", _Window),
                 ("instance", C.c_char_p), ("accessible", C.c_bool)]
+
+
+class _Display(C.Structure):
+    _fields_ = [("version", C.c_uint32), ("size", C.c_uint32), ("id", C.c_char_p),
+                ("bounds", C.c_double * 4), ("primary", C.c_bool), ("scale", C.c_double)]
+
+
+class _Surface(C.Structure):
+    _fields_ = [("kind", C.c_char_p), ("title", C.c_char_p), ("item_count", C.c_int64)]
+
+
+class _ExactSurface(C.Structure):
+    _fields_ = [("version", C.c_uint32), ("size", C.c_uint32), ("id", C.c_char_p),
+                ("surface", _Surface), ("unclassified", C.c_char_p)]
+
+
+class _Delivery(C.Structure):
+    _fields_ = [("delivery", C.c_int32), ("retry", C.c_int32)]
+
+
+def _layout():
+    # agent_desktop.h at e00ed7a, Windows x64. Validate every accessed field.
+    for cls, size, offsets in (
+            (_Window, 72, (0, 8, 16, 24, 32, 64, 65)),
+            (_ExactWindow, 96, (0, 4, 8, 80, 88)),
+            (_Display, 64, (0, 4, 8, 16, 48, 56)),
+            (_Surface, 24, (0, 8, 16)),
+            (_ExactSurface, 48, (0, 4, 8, 16, 40)),
+            (_Delivery, 8, (0, 4))):
+        require(C.sizeof(cls) == size and C.alignment(cls) == (4 if cls is _Delivery else 8)
+                and tuple(getattr(cls, k).offset for k,_ in cls._fields_) == offsets,
+                "incompatible ABI layout")
+
+
+class NativeFailure(ValueError):
+    """Copy the calling thread's error disposition before any cleanup call."""
+    def __init__(self, command, rc, lib):
+        self.rc = rc
+        state = _Delivery()
+        read = _bind(lib, "last_error_delivery_semantics", C.c_int32, C.POINTER(_Delivery))
+        self.disposition = (state.delivery, state.retry) if read(C.byref(state)) == 0 else (0, 0)
+        code = {-1:"PERM_DENIED", -2:"ELEMENT_NOT_FOUND", -5:"ACTION_NOT_SUPPORTED", -6:"STALE_REF",
+                -7:"WINDOW_NOT_FOUND", -8:"PLATFORM_NOT_SUPPORTED", -9:"TIMEOUT",
+                -14:"POLICY_DENIED", -15:"AMBIGUOUS_TARGET"}.get(rc, "UNAVAILABLE")
+        super().__init__(f"{command} failed: {code} ({rc})")
 
 
 def _verified(path, digest, suffix):
@@ -84,6 +128,32 @@ def _check_owner(window, expected_pid):
     return hwnd
 
 
+@cache
+def _dpi_queries():
+    user = C.WinDLL("user32", winmode=0x800)
+    monitor = user.MonitorFromWindow
+    monitor.argtypes = (C.c_void_p, C.c_uint32)
+    monitor.restype = C.c_void_p
+    dpi = user.GetDpiForWindow
+    dpi.argtypes = (C.c_void_p,)
+    dpi.restype = C.c_uint32
+    scale = C.WinDLL("shcore", winmode=0x800).GetScaleFactorForMonitor
+    scale.argtypes = (C.c_void_p, C.POINTER(C.c_int32))
+    scale.restype = C.c_int32
+    return monitor, dpi, scale
+
+
+def _check_pixel_dpi(child):
+    # PrintWindow samples and WM_LBUTTON coordinates can be virtualized
+    # differently. Do not rescale a guessed point or send a trial message.
+    monitor, dpi, scale = _dpi_queries()
+    h = monitor(child, 0)
+    percent = C.c_int32()
+    require(h and scale(h, C.byref(percent)) == 0 and percent.value > 0
+            and dpi(child) * 100 == percent.value * 96 and monitor(child, 0) == h,
+            "POLICY_DENIED: unverified canvas DPI, no pixel input")
+
+
 def _bind(lib, name, restype, *args):
     fn = getattr(lib, "ad_" + name)
     fn.argtypes = args
@@ -93,7 +163,7 @@ def _bind(lib, name, restype, *args):
 
 def _check_scope():
     require(not any(os.getenv("AGENT_DESKTOP_" + key) for key in ("SESSION", "AGENT_ID", "TRACE")),
-            "use the CLI for scoped sessions and traces")
+            "POLICY_DENIED: scoped sessions and external traces are unavailable")
 
 
 _SURFACE_OP = {"click": 1, "check": 2, "uncheck": 3, "mixed": 4, "fold": 5,
@@ -179,9 +249,8 @@ class NativeControls:
     """Use as a context manager on one thread. No automatic fallback or action replay."""
 
     def __init__(self, dll=None, *, window_exe=None):
-        require(dll is not None or window_exe is None, "window_exe requires the official DLL")
+        require(window_exe is None, "window_exe retired, use the bundled window adapter")
         self.path = BUNDLED_DLL if dll is None else dll
-        self._window_exe = window_exe
         self._window_digest = BUNDLED_SHA256 if dll is None else None
         self.handle = None
 
@@ -198,6 +267,7 @@ class NativeControls:
     def __enter__(self):
         _check_scope()
         require(not self.handle, "already open")
+        _layout()
         self._home = os.getenv("AGENT_DESKTOP_HOME")
         lib = _load(self.path, self._window_digest or DLL_SHA256)
         p, s, i = C.c_void_p, C.c_char_p, C.c_int32
@@ -234,13 +304,27 @@ class NativeControls:
             self.handle = None
 
     def _read(self, command, fn, *args):
+        self._ready()
         result = C.c_void_p()
         try:
             rc = fn(self.handle, *args, C.byref(result))
+            failure = NativeFailure(command, rc, self._lib) if rc else None
+            if failure and not result.value:
+                raise failure
             require(result.value, f"no native result ({rc})")
-            obj = json.loads(C.string_at(result))
+            try:
+                obj = json.loads(C.string_at(result))
+                require(isinstance(obj, dict), "invalid native response")
+            except ValueError as exc:
+                if failure:
+                    raise failure from exc
+                raise
             if rc or obj.get("ok") is not True:
-                code = (obj.get("error") or {}).get("code", rc)
+                error = obj.get("error")
+                code = error.get("code", rc) if isinstance(error, dict) else rc
+                if failure:
+                    failure.args = (f"{failure}: {code}",)
+                    raise failure
                 raise ValueError(f"{command} failed: {code}")
             require(obj["command"] == command, "unexpected response command")
             return obj["data"]
@@ -253,8 +337,70 @@ class NativeControls:
         require(self.handle and self.owner is threading.current_thread(), "use an open adapter on its thread")
         require(self._home == os.getenv("AGENT_DESKTOP_HOME"), "snapshot namespace changed")
 
-    def windows(self, app):
-        """List only this executable's windows. Do not guess a target from a title."""
+    def _list(self, command, fetch, arguments, count, get, free, decode):
+        """Convert borrowed list entries while their owning allocation is alive."""
+        self._ready()
+        result = C.c_void_p()
+        try:
+            rc = fetch(self.handle, *arguments, C.byref(result))
+            if rc:
+                raise NativeFailure(command, rc, self._lib)
+            require(result.value, "missing native list")
+            n = count(result)
+            require(0 <= n <= 65536, "invalid list length")
+            items = []
+            for index in range(n):
+                ptr = get(result, index)
+                require(ptr, "missing native item")
+                row = decode(ptr.contents)
+                if row is not None:
+                    items.append(row)
+            return items
+        finally:
+            if result.value:
+                free(result)
+
+    def displays(self):
+        self._ready()
+        p, n = C.c_void_p, C.c_uint32
+
+        def decode(item):
+            require(item.version == 1 and item.size == C.sizeof(_Display), "incompatible display record")
+            bounds = list(item.bounds)
+            require(item.id and all(math.isfinite(x) for x in bounds) and min(bounds[2:]) > 0
+                    and math.isfinite(item.scale) and item.scale > 0, "incomplete display information")
+            return dict(id=item.id.decode(), bounds=bounds, scale=item.scale, primary=item.primary)
+
+        rows = self._list("displays",
+                          _bind(self._lib, "list_displays", C.c_int32, p, C.POINTER(p)), (),
+                          _bind(self._lib, "display_list_count", n, p),
+                          _bind(self._lib, "display_list_get", C.POINTER(_Display), p, n),
+                          _bind(self._lib, "display_list_free", None, p), decode)
+        require(len({r["id"] for r in rows}) == len(rows), "ambiguous display ID")
+        return rows
+
+    def _surfaces(self, pid):
+        self._ready()
+        require(type(pid) is int and 0 < pid <= 0xffffffff, "invalid process")
+        p, n = C.c_void_p, C.c_uint32
+
+        def decode(item):
+            require(item.version == 2 and item.size == C.sizeof(_ExactSurface), "incompatible surface record")
+            s = item.surface
+            require(item.id and s.kind, "incomplete surface")
+            return dict(surface_id=item.id.decode(), kind=s.kind.decode(), pid=pid,
+                        title=s.title.decode() if s.title is not None else None,
+                        item_count=s.item_count if s.item_count >= 0 else None,
+                        unclassified=item.unclassified.decode().split(",") if item.unclassified else [])
+
+        return self._list("surfaces",
+                          _bind(self._lib, "list_surfaces_exact", C.c_int32, p, n, C.POINTER(p)), (pid,),
+                          _bind(self._lib, "exact_surface_list_count", n, p),
+                          _bind(self._lib, "exact_surface_list_get", C.POINTER(_ExactSurface), p, n),
+                          _bind(self._lib, "exact_surface_list_free", None, p), decode)
+
+    def windows(self, app, *, exact=False):
+        """Copy identity fields, never a pointer into the exact-window list."""
         self._ready()
         require(re.fullmatch(r"[^/\\\x00]+\.exe", app, re.IGNORECASE), "expected EXE name")
         p, n = C.c_void_p, C.c_uint32
@@ -262,23 +408,23 @@ class NativeControls:
         count = _bind(self._lib, "exact_window_list_count", n, p)
         get = _bind(self._lib, "exact_window_list_get", C.POINTER(_ExactWindow), p, n)
         free = _bind(self._lib, "exact_window_list_free", None, p)
-        result, items = p(), []
-        try:
-            require(fetch(self.handle, app.encode(), False, C.byref(result)) == 0 and result.value,
-                    "window enumeration failed")
-            for i in range(count(result)):
-                ptr = get(result, i)
-                require(ptr and ptr.contents.version == 2 and ptr.contents.size == C.sizeof(_ExactWindow),
-                        "incompatible window record")
-                w = ptr.contents.window
-                name = (w.app or b"").decode()
-                if name.casefold() == app.casefold():
-                    items.append(dict(app=name, window_id=(w.id or b"").decode(), pid=w.pid,
-                                      title=(w.title or b"").decode()))
-            return items
-        finally:
-            if result.value:
-                free(result)
+
+        def decode(item):
+            require(item.version == 2 and item.size == C.sizeof(_ExactWindow), "incompatible window record")
+            w = item.window
+            name = (w.app or b"").decode()
+            if name.casefold() != app.casefold():
+                return None
+            row = dict(app=name, window_id=(w.id or b"").decode(), pid=w.pid, title=(w.title or b"").decode())
+            if exact:
+                require(item.instance and w.pid and re.fullmatch(r"w-[1-9][0-9]*", row["window_id"]),
+                        "incomplete process instance")
+                row.update(process_instance=item.instance.decode(), accessible=item.accessible,
+                           focused=w.focused, bounds=list(w.bounds) if w.has_bounds else None)
+                require(not w.has_bounds or all(math.isfinite(v) for v in w.bounds), "invalid window bounds")
+            return row
+
+        return self._list("windows", fetch, (app.encode(), False), count, get, free, decode)
 
     def controls(self, window, app, *, expected_pid):
         """Return button and checkbox labels from a fresh scoped snapshot, never reusable refs."""
@@ -329,7 +475,8 @@ class NativeControls:
             try:
                 item = self._read("gs_surface", self._surface, hwnd, pid, child, app.encode(), 0, 0, None)
             except ValueError as error:
-                if str(error) == "gs_surface failed: POLICY_DENIED":
+                if ((isinstance(error, NativeFailure) and error.rc == -14)
+                        or str(error) == "gs_surface failed: POLICY_DENIED"):
                     continue  # Unsupported/invisible panes are not targets.
                 raise
             require((item["window"], item["pid"], item["hwnd"], item["app"]) == (hwnd, pid, child, app),
@@ -436,6 +583,7 @@ class NativeControls:
                     re.fullmatch(r"[0-9a-f]{64}", target), "confirm a safe handler and inspected target")
             item = self._find_sample(window, app, child, sample, drag_by, expected_pid)
             require(_public_target(item)["target"] == target, "match, displacement or canvas changed")
+            _check_pixel_dpi(child)
             if not apply:
                 return dict(apply=False, results=["planned"], point=item["point"], end=item["end"])
             op, status = (16, "local_change") if drag_by is None else (17, "translation_verified")
@@ -498,6 +646,7 @@ class NativeControls:
                     re.fullmatch(r"[0-9a-f]{64}", target), "confirm release-only behavior and target")
             item = self._selection(window, app, child, before, after, expected_pid)
             require(_public_target(item)["target"] == target, "canvas, match or expected appearance changed")
+            _check_pixel_dpi(child)
             if not apply:
                 return dict(apply=False, results=["planned"], point=item["point"])
             encoded = _ticket_bytes(item)
@@ -623,8 +772,15 @@ class NativeControls:
                           recheck_before_retry=dispatch)
         return report
 
+    def _send_control(self, verb, ref, hwnd, pid):
+        """Same pinned, guarded dispatch for single and preflighted group actions."""
+        require(self._control is not None and verb in CONTROLS, "bundled control action required")
+        action = _Action(kind=KINDS[verb])
+        return self._read("execute_by_ref", self._control, ref.encode("ascii"),
+                          C.byref(action), hwnd, pid)
+
     def single(self, window, app, command, name, *, apply=False, expected_pid=None):
-        """Both explicit window modes require the intended process ID on every call."""
+        """Explicit window operations require the intended process ID on every call."""
         report = {"apply": apply is True, "results": []}
         dispatch = False
         try:
@@ -636,20 +792,15 @@ class NativeControls:
             require(re.fullmatch(r"w-[1-9][0-9]*", window)
                     and re.fullmatch(r"[^/\\\x00]+\.exe", app, re.IGNORECASE), "expected window ID and EXE name")
             actions = [(command, name)]
-            if self._window_exe is None and self._window_digest is None:
-                require(expected_pid is None, "use window_exe or from_window_build for explicit windows")
+            if self._window_digest is None:
+                require(expected_pid is None, "window_exe retired, use the bundled adapter for explicit windows")
                 snap = self._read("snapshot", self._observe, app.encode("utf-8"), 0, 10, True, True)
                 jobs, results = resolve_targets(snap, window, app, actions)
             else:
                 hwnd = _check_owner(window, expected_pid)
-                if self._window_digest:
-                    snap = self._read("snapshot", self._observe_window, hwnd)
-                    jobs, results = resolve_targets(snap, window, app, actions,
-                                                    native_tristate=self._control is not None)
-                else:
-                    # The upstream DLL needs one scoped CLI observation to obtain qualified refs.
-                    exe = _verified(self._window_exe, EXE_SHA256, ".exe")
-                    jobs, results = plan(exe, window, app, actions, independent=False)
+                snap = self._read("snapshot", self._observe_window, hwnd)
+                jobs, results = resolve_targets(snap, window, app, actions,
+                                                native_tristate=self._control is not None)
                 _check_owner(window, expected_pid)
             report["results"] = results
             if apply and jobs:
@@ -663,14 +814,12 @@ class NativeControls:
                 if verb == "mixed":
                     data = self._read("execute_by_ref", self._mixed, ref.encode("ascii"), hwnd, expected_pid)
                 elif self._control is not None:
-                    action = _Action(kind=KINDS[verb])
-                    data = self._read("execute_by_ref", self._control, ref.encode("ascii"),
-                                      C.byref(action), hwnd, expected_pid)
+                    data = self._send_control(verb, ref, hwnd, expected_pid)
                 else:
                     action = _Action(kind=KINDS[verb])
                     data = self._read("execute_by_ref", self._act, ref.encode("ascii"), C.byref(action), HEADLESS)
                 results[0] = outcome(verb, data)
-        except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError, AttributeError,
+        except (OSError, ValueError, TypeError, KeyError, AttributeError,
                 C.ArgumentError) as exc:
             report["error"] = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
             report["recheck_before_retry"] = dispatch

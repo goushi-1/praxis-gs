@@ -29,25 +29,119 @@ def _journal(path, plan_id):
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         data = (json.loads(path.read_text("utf8")) if path.exists()
                 else {"version": 1, "plan": plan_id, "steps": {}})
-        check(data.get("version")==1 and data.get("plan")==plan_id and isinstance(data.get("steps"),dict)
+        check(isinstance(data,dict) and data.get("version")==1 and type(data.get("plan")) is str
+              and data["plan"] and isinstance(data.get("steps"),dict)
               and all(s in ("pending","done") for s in data["steps"].values()),
-              "checkpoint does not match the exact plan, process and window", "window_changed")
+              "invalid checkpoint", "window_changed")
+        prepared = set()
 
         def mark(key, state):
-            # Publish the state to the live report only after the atomic replace.
-            updated = dict(data, steps={**data["steps"], key: state})
+            # Never retract an inherited pending token or an earlier completed step.
+            steps = data["steps"].copy()
+            if state is None:
+                check(key in prepared and steps.get(key) == "pending", "not this attempt's reservation")
+                del steps[key]
+            else:
+                check(state == "done" or (state == "pending" and key not in steps), "already attempted")
+                steps[key] = state
+            updated = dict(data, steps=steps)
             fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".gs-checkpoint-")
             try:
                 with os.fdopen(fd, "w", encoding="utf8") as f:
                     json.dump(updated, f, sort_keys=True)
                     f.flush()
                     os.fsync(f.fileno())
-                os.replace(tmp, path)
-                data["steps"][key] = state
+                try:
+                    os.replace(tmp, path)
+                except BaseException:
+                    # An interrupted replace may already have consumed the temp
+                    # file. Never treat that as a successfully armed callback.
+                    if state == "pending" and not os.path.exists(tmp):
+                        data["steps"][key] = "pending"
+                    raise
+                if state is None:
+                    del data["steps"][key]
+                else:
+                    data["steps"][key] = state
+                if state == "pending":
+                    prepared.add(key)
+                else:
+                    prepared.discard(key)
             finally:
                 if os.path.exists(tmp):
                     os.unlink(tmp)
-        yield data["steps"], mark
+        yield data["plan"], data["steps"], mark
+
+
+@contextmanager
+def _plan_journal(window, path, plan, *, steps=None):
+    """A restored pending dispatch blocks the whole task, including unrelated plans."""
+    task = window.task
+    task.ready()
+    location = Path(path).resolve()
+    blocked = task._pending_recovery
+    check(task.write and (not task.paused or blocked and blocked[0] == (location, plan)),
+          "read-only or paused task", "permission", **task._pending_info())
+    with _journal(path, plan) as (stored, records, mark):
+        def hold(tokens):
+            task._pending_recovery = ((location, stored), frozenset(tokens))
+            task.paused = task._unconfirmed_dispatch = True
+            if steps and stored == plan:
+                task._pending_steps = {key:records[t] for key,t in steps.items() if t in records}
+
+        pending = {token for token, state in records.items() if state == "pending"}
+        # Bind uncertainty to the plan actually read, before validating the
+        # requested plan. Never let another file or changed plan replace it.
+        if pending and not blocked and stored != plan:
+            hold(pending)
+        check(stored == plan, "checkpoint does not match the exact plan, process and window",
+              "window_changed", **task._pending_info())
+        if blocked:
+            # A deleted or externally edited checkpoint is not result evidence.
+            check(blocked[1] <= records.keys(), "pending checkpoint disappeared", "unknown",
+                  delivery="unknown", recheck_before_retry=True)
+            pending.update(blocked[1])
+        if pending:
+            hold(pending)
+
+        def confirm(observed):
+            # All three callers compare fresh application state before allowing
+            # even an earlier, unattempted step to run. Persist before unlocking.
+            if pending:
+                check(pending <= observed and pending <= records.keys(),
+                      "inspect unresolved dispatches", "unknown", delivery="unknown",
+                      recheck_before_retry=True)
+                for token in pending:
+                    if records[token] != "done":
+                        mark(token, "done")
+                task._pending_recovery = None
+                task._pending_steps = None
+                task.paused = task._unconfirmed_dispatch = False
+
+        try:
+            yield records, mark, pending, confirm
+        except Exception as exc:
+            if not task._pending_recovery:
+                raise
+            raise TaskError("unknown", "could not verify prior dispatch", delivery="unknown",
+                            cause=_issue(exc, "checkpoint inspection failed")["code"],
+                            recheck_before_retry=True) from exc
+        finally:
+            # Also latch new timeouts, interrupted attempts and failed journal
+            # updates. A plain resume must not bypass a still-durable reservation.
+            remaining = {t for t,state in records.items() if state == "pending"}
+            if remaining:
+                hold(remaining | (pending if task._pending_recovery else set()))
+
+
+def _cancel_reservation(mark, token, task, error):
+    """Only called on a definite pre-dispatch veto, while the journal lock is held."""
+    try:
+        mark(token, None)
+    except Exception as exc:
+        task.paused = task._unconfirmed_dispatch = True
+        error.info.update(checkpoint_error=_issue(exc, "could not cancel reservation")["code"],
+                          recheck_before_retry=True)
 
 
 def renames(entries):
@@ -68,6 +162,7 @@ def _matches(node, fields):
 
 def _satisfied(view, step):
     check(not view.partial, "cannot validate a partial snapshot", "unavailable")
+    view._require_global()
     where, fields = _goal(step)
     try:
         return _matches(view.one(where), fields)
@@ -110,7 +205,7 @@ def _accept_batch(window, steps, completed):
 
 def batch(window, steps, checkpoint, *, apply=False, on_failure="pause", limit=None):
     """No replay. A pending step may transition to done only by observing its postcondition."""
-    from desktop_task import KINDS, FIELDS
+    from desktop_task import KINDS, EXPECT_FIELDS
     check(type(apply) is bool and on_failure in ("pause","skip") and type(steps) is list and steps
           and (limit is None or type(limit) is int and limit>0), "invalid plan")
     seen = set()
@@ -134,10 +229,8 @@ def batch(window, steps, checkpoint, *, apply=False, on_failure="pause", limit=N
                   "expected a plain field and explicit old and new values")
         else:
             check(step.get("observe") and type(step.get("expect")) is dict and step["expect"]
-                  and set(step["expect"])<=set(FIELDS), "explicit observable outcome required")
+                  and set(step["expect"])<=EXPECT_FIELDS, "stable observable outcome required")
             View._validate(step["observe"])
-    window.verify()
-    check(not apply or (window.task.write and not window.task.paused), "read-only or paused task", "permission")
     if not apply:
         view = window.inspect()
         return dict(status="planned", items=[dict(id=s["id"], matches=view.query(s["where"],limit=2))
@@ -145,7 +238,8 @@ def batch(window, steps, checkpoint, *, apply=False, on_failure="pause", limit=N
     tokens = {s["id"]: digest(s["id"]) for s in steps}
     report, errors, completed = [], {}, set()
     writes = 0
-    with _journal(checkpoint, digest([window.scope,window.title,steps])) as (records, mark):
+    plan = digest([window.scope,window.title,steps])
+    with _plan_journal(window, checkpoint, plan, steps=tokens) as (records, mark, unresolved_tokens, confirm):
         def record(token, state):
             try:
                 mark(token, state)
@@ -157,9 +251,10 @@ def batch(window, steps, checkpoint, *, apply=False, on_failure="pause", limit=N
         # One initial read covers every already-completed row. A successful
         # action leaves its own verified observation for the next precondition.
         # perform() still obtains a fresh qualified ref before every write.
-        pending = [key for key, token in tokens.items() if records.get(token) == "pending"]
+        pending = [key for key, token in tokens.items() if token in unresolved_tokens]
         try:
             current = window.inspect()
+            confirm({tokens[s["id"]] for s in steps if s["id"] in pending and _satisfied(current,s)})
         except Exception as exc:
             if not pending:
                 raise
@@ -192,16 +287,25 @@ def batch(window, steps, checkpoint, *, apply=False, on_failure="pause", limit=N
                     where, goal = _goal(step)
                     timeout = step.get("timeout_ms",3000)
                     if step["verb"]=="wait":
-                        window.wait(where,lambda node: _matches(node,goal),timeout_ms=timeout)
+                        window.wait(where,lambda node: _matches(node,goal),timeout_ms=timeout,_global=True)
                     else:
+                        armed = False
+
+                        def prepare():
+                            nonlocal armed
+                            record(token, "pending")
+                            armed = True
+
                         try:
                             receipt = window.perform(
                                 step["where"], step["verb"], value=step.get("value"),
                                 expected=step.get("old"), plain=step.get("plain", False),
                                 mode=step.get("mode", "background"), timeout_ms=timeout,
                                 observe=where, verify=lambda node: _matches(node, goal),
-                                before_send=lambda: record(token, "pending"))
+                                before_send=prepare)
                         except TaskError as exc:
+                            if armed and exc.info.get("dispatch_started") is False:
+                                _cancel_reservation(mark, token, window.task, exc)
                             # Only this call can add an uncertain dispatch. Reading a
                             # pending checkpoint from an earlier run must not count again.
                             writes += int(exc.info["delivery"] != "not_sent")
@@ -221,7 +325,7 @@ def batch(window, steps, checkpoint, *, apply=False, on_failure="pause", limit=N
                 elif not isinstance(exc, TaskError):
                     window.task.paused = True
                 if (on_failure=="pause" or window.task.paused or records.get(token) or
-                        issue["code"] in {"permission","input_conflict","window_changed","unknown","verification_failed"}):
+                        issue["code"] in {"permission","policy_denied","input_conflict","window_changed","unknown","verification_failed"}):
                     break
         invalid, final_error = ([], None) if initial_failed else _accept_batch(window, steps, completed)
         failed_final = bool(invalid or final_error)
@@ -229,10 +333,12 @@ def batch(window, steps, checkpoint, *, apply=False, on_failure="pause", limit=N
             window.task.paused = True
         complete = not failed_final and len(completed) == len(steps)
         deliveries = {item["delivery"] for item in errors.values()}
-        unresolved = any(records[tokens[key]] == "pending" for key in pending)
+        unresolved = window.task._pending_recovery is not None
         delivery = ("unknown" if unresolved or "unknown" in deliveries else
                     "acknowledged" if "acknowledged" in deliveries or (failed_final and writes) else
                     "confirmed" if writes else "not_sent")
+        if window.task.paused and delivery == "unknown":
+            window.task._unconfirmed_dispatch = True
         checkpoints = {key: records[token] for key, token in tokens.items() if token in records}
         result = _BatchResult(status="complete" if complete else "paused",
                               items=report, failures=errors, invalid=invalid, writes=writes,
@@ -366,12 +472,13 @@ def canvas_index(view, nodes, *, transform=None, groups=None, markers=None, link
     edges = []
     observed = list(links)
     if edge_labels is not None:
-        # Accept only explicit directed labels, never proximity or drawing order.
+        # Labels can corroborate a binding supplied by the application, never create one.
         for p in view._find(edge_labels):
+            check(view._project(p)["role"] != "switch", "switch labels are unverified hints", "unsupported")
             label = view._values(p)["name"]
             ends = [v.strip() for v in label.split("→")]
             check(len(ends)==2 and all(ends), "need an explicit source → destination", "unsupported")
-            observed.append(ends)
+            check(tuple(ends) in map(tuple, observed), "edge label lacks document evidence", "unavailable")
     for left,right in observed:
         check(left in entries and right in entries, "unresolved edge", "missing")
         edges.append([left,right])
@@ -428,18 +535,19 @@ def move_motif(window, canvas, sample, move, *, target=None, background_safe=Fal
     sent = False
     try:
         with window._guard(False) as guard, window.task.timed("action"):
+            window._dispatch_identity()
             guard()
             sent = True
             result = api.raster_gesture(*args,target,**opts,background_safe=True,apply=True)
     except Exception as exc:
         if sent:
-            window.task.paused = True
+            window.task.paused = window.task._unconfirmed_dispatch = True
             raise TaskError("unknown", "inspect the object", delivery="unknown",
                             recheck_before_retry=True) from exc
         raise
     if "error" in result:
         if result.get("recheck_before_retry"):
-            window.task.paused = True
+            window.task.paused = window.task._unconfirmed_dispatch = True
             raise TaskError("unknown","inspect the object",delivery="unknown")
         raise TaskError("not_sent","new observation needed")
     try:

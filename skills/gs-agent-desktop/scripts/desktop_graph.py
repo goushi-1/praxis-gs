@@ -227,6 +227,27 @@ class Graph:
                     model=digest([[vars(p) for p in self.parts], links]))
 
 
+def _unresolved(items):
+    """Diagnose literal endpoint hints without producing an edge or a direction."""
+    groups = Counter(row["name"] for row in items if row["kind"] == "group" and row["name"])
+    unresolved = []
+    for index, row in enumerate(items):
+        if row["kind"] != "switch":
+            continue
+        hints = {tuple(s.strip() for s in text.split("→"))
+                 for text in (row["description"], row["name"]) if text and text.count("→")==1}
+        item = dict(item=index, reason="unknown", endpoint_counts=None)
+        if len(hints) > 1:
+            item["reason"] = "conflicting_hints"
+        elif hints:
+            counts = [groups[name] for name in hints.pop()]
+            item["endpoint_counts"] = counts
+            item["reason"] = ("ambiguous" if max(counts)>1 else "missing" if min(counts)==0
+                              else "unverified")
+        unresolved.append(item)
+    return unresolved
+
+
 def semantic_index(view, root=None, *, source=None, labels=None, pins=None):
     """Read-only. Without a document report exactly the visible roles and ownership."""
     if source is not None:
@@ -241,7 +262,7 @@ def semantic_index(view, root=None, *, source=None, labels=None, pins=None):
     check(region["visible"] and region["bounds"], "canvas unavailable", "unavailable")
     roles = {"image":"asset", "graphic":"asset", "textfield":"editor", "textbox":"editor",
              "statictext":"label", "text":"label", "label":"label",
-             "group":"group", "region":"group", "grouping":"group"}
+             "group":"group", "region":"group", "grouping":"group", "switch":"switch"}
     items, owners, counts = [], {}, Counter()
     for path in view._paths[view._start[anchor]+1:view._end[anchor]]:
         raw = view._nodes[path]
@@ -267,6 +288,9 @@ def semantic_index(view, root=None, *, source=None, labels=None, pins=None):
         counts[kind] += 1
         items.append(dict(kind=kind, role=row["role"], name=row["name"], id=row["id"],
                           parent=parent, bounds=row["bounds"] if inside else None, selected=row["selected"]))
+        if kind == "switch":
+            items[-1]["description"] = row["description"]
     check(items, "no accessible canvas content", "missing")
     return dict(topology="unavailable", positions="screen", items=items, counts=dict(counts),
+                unresolved=_unresolved(items), virtualized=view.virtualized,
                 observation=digest([view.scope,view.sid,view.generation,anchor]))

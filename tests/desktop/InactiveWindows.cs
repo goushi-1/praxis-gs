@@ -28,6 +28,7 @@ class InactiveWindows {
   [DllImport(U,CharSet=CharSet.Unicode)] static extern IntPtr DispatchMessage(ref Msg m);
   [DllImport(U)] static extern bool ShowWindow(IntPtr h,int how);
   [DllImport(U)] static extern bool DestroyWindow(IntPtr h);
+  [DllImport(U,CharSet=CharSet.Unicode)] static extern bool SetWindowText(IntPtr h, string title);
   [DllImport(U)] static extern void PostQuitMessage(int code);
   [DllImport(U)] static extern IntPtr SetTimer(IntPtr h,IntPtr id,uint period,IntPtr fn);
   [DllImport(U)] static extern uint IsDlgButtonChecked(IntPtr h,int id);
@@ -134,6 +135,12 @@ class InactiveWindows {
                      + IsDlgButtonChecked(h, 103) + "/" + IsDlgButtonChecked(h, 106);
         File.AppendAllText(site + ".events", row + "\n");
       }
+      if (msg == WM_TIMER && site == "A" && File.Exists("rename") && !File.Exists("renamed")) {
+        if (SetWindowText(h, "GS second document")) File.WriteAllText("renamed", "1");
+      }
+      if (msg == WM_TIMER && site == "A" && File.Exists("restore") && !File.Exists("restored")) {
+        if (SetWindowText(h, "GS test")) File.WriteAllText("restored", "1");
+      }
       if (msg == WM_TIMER && (parent.HasExited || elapsed.Elapsed.TotalSeconds > 90 || File.Exists("done"))) {
         DestroyWindow(h);
         return IntPtr.Zero;
@@ -146,7 +153,11 @@ class InactiveWindows {
     return DefWindowProc(h, msg, w, l);
   }
 
+  [DllImport(U)] static extern bool SetProcessDpiAwarenessContext(IntPtr context);
   [STAThread] public static int Main(string[] args) {
+    // Fixed-pixel motif test. Keep the default process unaware for the refusal test.
+    if (args.Length == 2 && args[1] == "--physical-pixels" &&
+        !SetProcessDpiAwarenessContext(new IntPtr(-4))) return 9;
     parent = Process.GetProcessById(Int32.Parse(args[0]));
     IntPtr module = GetModuleHandle(null);
     var c = new ClassInfo { fn = handler, module = module, name = "GsControls", brush = new IntPtr(6) };

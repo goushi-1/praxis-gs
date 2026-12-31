@@ -11,8 +11,14 @@ from unittest.mock import Mock, patch
 
 SCRIPT = Path(__file__).parent / "skills/gs-agent-desktop/scripts/background_controls.py"
 SPEC = importlib.util.spec_from_file_location("background_controls", SCRIPT)
-controls = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(controls)
+shared = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(shared)
+# Keep the old command/JSON transport tests outside the installed skill.
+OLD = Path(__file__).parent / "tests/desktop/upstream_background.py"
+LEGACY = importlib.util.spec_from_file_location("legacy_background", OLD)
+controls = importlib.util.module_from_spec(LEGACY)
+with patch.dict(sys.modules, background_controls=shared):
+    LEGACY.loader.exec_module(controls)
 
 
 def button(name="Run", ref="@s1:e1"):
@@ -35,15 +41,15 @@ class WindowActivity(unittest.TestCase):
         self.thread = Mock(return_value=54)
         self.child = Mock(return_value=19)
         self.info = Mock()
-        self.enterContext(patch.object(controls, "_window_queries",
+        self.enterContext(patch.object(shared, "_window_queries",
                                        return_value=(self.thread, self.child, self.info)))
 
     def test_native_child_rechecks_active_window_on_every_request(self):
         active = iter([7, None, 8])
 
         def read(tid, out):
-            state = C.cast(out, C.POINTER(controls._GuiThreadInfo)).contents
-            self.assertEqual(state.size, C.sizeof(controls._GuiThreadInfo))
+            state = C.cast(out, C.POINTER(shared._GuiThreadInfo)).contents
+            self.assertEqual(state.size, C.sizeof(shared._GuiThreadInfo))
             self.assertEqual(tid, 54)
             state.active = next(active)
             return 1

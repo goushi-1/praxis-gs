@@ -1,0 +1,111 @@
+# 独立只读查询
+
+使用 Windows x64、Python 3.11+ x64 和完整的 gs-agent-desktop 技能目录。示例从可信的 `scripts` 目录导入。在授权范围内观察，避免把应用标题、控件文本、引用及文档内容抄到共享日志中。诊断入口和分组脚本见 [SKILL.md](../SKILL.md)。
+
+## 从显示器到窗口
+
+```python
+from desktop_task import DesktopTask, TaskError
+
+def inspect_canvas(app, pid, window_id):
+    with DesktopTask() as task:
+        screens = task.displays()
+        windows = task.exact_windows(app)
+        matches = [r for r in windows if r["pid"] == pid and r["window_id"] == window_id]
+        if len(matches) != 1:
+            raise ValueError("请核对应用、进程和窗口")
+        win = task.attach_exact(matches[0])
+        surfaces = win.process_surfaces()
+        view = win.inspect()
+        groups = view.page({"role": "group"}, fields=("name", "id", "bounds"), limit=50)
+        return screens, surfaces["scope"], groups["count"], groups["partial"], groups["virtualized"]
+```
+
+- `task.displays()` 每次重新枚举。返回显示器 ID、边界、主屏标志和缩放。边界按左、上、宽、高排列，允许负原点。此接口不采集图像，也不承诺跨屏坐标转换。
+- `task.windows(app)` 保留原来的四字段输出。精确记录另有进程实例、线程、边界、焦点及可访问标志。用 Win32 进程创建时间与 DLL 实例交叉验证。附加时重新枚举，复核窗口、标题、进程和线程，观察时再检查身份和标题。遇到窗口关闭、标题变化、进程重启或身份不明，停止并重新核实。精确枚举中已消失的窗口在本任务内失效。同进程同线程在两次观察之间重用同一数值的句柄且标题一致时仍需应用侧文档身份。
+- 精确附加后，`before_send` 回调结束到实际派发之间会再核对精确窗口、进程实例、线程和所绑定的标题。观察到标题或实例不符时，该窗口的观察令牌、游标和引用立即失效。即使标题随后恢复，旧引用也不能派发。此时检查 `window_changed / not_sent` 并重新核实目标。核验和系统派发之间仍存在时间间隔。
+- `process_surfaces()` 只读该进程暴露的界面，会包括其他同进程窗口。返回 `surface_id`、`kind`、可选标题、项目数和未分类种类。顶层 `owner_window=None`。未分类或未返回不能证明弹窗不存在。严禁凭 PID、出现顺序或标题接管弹窗。
+
+## 能力查询
+
+```python
+def probe(win, field, old, new):
+    return win.capability(field, "set_value", mode="background",
+                          expected=old, value=new, plain=True, timeout_ms=2500)
+```
+
+`win.capability` 不发送动作，不激活，不创建授权，也不切换模式。默认检查后台路径。默认 `DesktopTask()` 允许观察和 `mode="read"` 预览，检查写入路径时会报告缺少写权限。在用户已授权的 `DesktopTask(write=True)` 中可核对该任务的实际前置条件。查询前台还要求匹配的现有授权。动作执行仍须按[任务流程](task-flow.md)重新核验身份、状态、交互条件和结果。
+
+| status | 证据与处理 |
+| --- | --- |
+| `planned` | 只读预览匹配。不能据此判定后台支持。 |
+| `available` | 此次检查的条件满足。检查 `requires_verifier`，执行时仍可能被原生策略或变化的状态拒绝。 |
+| `unsupported` | 指定路径缺少技术能力。例如后台双击。不会自动改成前台。 |
+| `policy_denied` | 策略拒绝、冲突或独立按下与抬起请求。停止，不绕过。 |
+| `permission` | 任务写权限、前台授权或系统权限不足，或控件受保护。 |
+| `insufficient_evidence` | 对象缺失、歧义、快照不完整、动作证据不足、物理命中未验证、只读超时或保存待核实。查看 `code`，只读核实。 |
+| `unknown` | 存在未决派发或返回送达未知。读取实际结果和检查点，禁止重放。 |
+
+对普通文本框，缺少可读旧值时返回 `insufficient_evidence / value_unavailable`，缺少 `SetValue` 证据时返回 `insufficient_evidence / action_not_advertised`。单独的可编辑状态不能代替操作能力证据。后台双击仍为 `unsupported`。
+
+`probe_delivery="not_sent"` 只描述本次查询。发生未知送达时 `delivery="unknown"` 并要求 `recheck_before_retry`。恢复检查点遇到身份不符时，请分别查看本次请求的 `request_delivery` 与历史操作的 `previous_delivery`。原生策略拒绝与技术不支持分别映射，不能通过权限或策略错误推导自动降级。此阶段不提供自动前台回退。
+
+## 按观察分页和比较
+
+```python
+def exposed(view, root):
+    q = {"parent": root}
+    fields = ("role", "name", "description", "role_description", "subrole",
+              "native_id", "automation_id", "available_actions", "bounds")
+    cursor = None
+    while True:
+        page = view.page(q, fields=fields, limit=100, cursor=cursor)
+        if page["partial"]:
+            raise ValueError("先核实不完整观察")
+        yield from page["items"]
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+```
+
+- 同一个 `View` 可直接用 `view.iter_query(q, fields=fields)` 遍历。每次分页 1–200 项。首屏 `differences` 比较全部匹配项，后续页省去重复比较。旧 `query` 默认返回最多 12 项，保留紧凑字段和原有响应结构。列表字段按包含全部给定项匹配。缺失的新字段为 `None`，不从名称或坐标补造。
+- `partial` 标记原始观察不完整或子树被截断。分页的 `clipped` 说明这一页后还有结果。`virtualized` 依据来源标记返回 `True`、`False` 或未知的 `None`。可见树遍历完毕仍可能缺少未加载或屏幕外对象。换页不会要求应用滚动。
+- 已知虚拟化或仅暴露可见行时，`capability` 返回 `insufficient_evidence / virtualized`。直接执行也会在发送前停止。后续观察省略标记无法解除已知限制，须有完整整窗明确排除虚拟化。普通窗口从未出现该标记时仍可按原规则定位。只读投影和分页始终可用。
+- 快速编辑、带文件保存的编辑、原生改名和复选框批处理在首次写入前自行检查整窗范围。当前窗口没有完整且深度足够的有效整窗观察时会重新获取。仅有局部读数、旧观察、子树或其他窗口别名的缓存都不能替代这一步。观察内没有虚拟化标记只能说明提供方未声明该限制，无法证明未加载的数据不存在。
+- 任务暂停时，所有窗口及其不同深度、标题别名的观察一起失效。旧视图只作历史比对，不能续用引用、翻页或继续迭代。交还控制权后重新开始观察，已知的虚拟化限制仍然生效。能力查询若发现前后台冲突，会撤销缓存并报告策略拒绝，仍可继续只读查询。
+- 编辑槽的控件 ID、名称、旧值、运行时身份甚至父链完全相同，也可能已经切换业务记录。明确为虚拟列表时，只有能从应用独立读取文档与业务记录标识的后台纯文本框，才可用[提供记录身份的 FieldPanel](task-flow.md)补充证据。单独传入没有这项证据的面板会返回 `insufficient_evidence / record_identity`。
+- `id`、`id_kind` 和 `actions` 保留原意。`native_id` 形如 `{"kind":"automation_id","value":"field0"}`。仅在来源明确时提供 `automation_id`。受保护控件及后代隐藏名称、值、描述、引用等内容。可按 `window_id`、`pid`、`app`、`parent_role`、`parent_id`、`group_id`、`node_id` 和已有的 `parent/within/has/path/group` 限定范围。组和节点归属来自显式角色和祖先。
+- `ref_id` 仅在同一观察中配对 `observation` 过滤，例如 `view.one({"observation": view.observation, "ref_id": ref})`。不得交给写操作或等待步骤。局部刷新只采用上一次有效观察给出的根引用，失效时重新核对整窗。刷新同一窗口、关闭任务、改变投影或选择器后不得续用游标。失效时丢弃未完成的整轮结果，从新观察开始。长期恢复使用文档身份和可重新核实的选择器。
+- `a.diff(b,q)` 默认包含描述变化，限相同范围和深度。`basis="tree_position"` 仅标记树中该处出现差异，重排时无法据此认定对象。局部唯一 ID 也需独立核实。
+
+## 画布候选
+
+没有可靠图源时，给 [semantic_index](../scripts/desktop_graph.py) 传入明确的画布根。保留可见 `switch` 及描述，`unresolved` 中的 `item` 仅是本次 `items` 下标。对字面“甲 → 乙”提示只统计同范围内组名的匹配数。返回歧义、缺失、未验证、提示冲突或未知。即使两个名称各匹配一次，也不创建连线。用已核实版本的工作流数据核对端口、方向和组关系，不能凭距离、名称或排列猜测。详见[图源绑定](task-flow.md)。
+
+## 像素输入前的只读检查
+
+在 125% 显示缩放的独立测试中，未声明 DPI 感知的测试窗口把目标客户区点 (52, 50) 收成了 (41, 40)。已有像素操作入口会在派发前比对 [GetDpiForWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getdpiforwindow) 与 [GetScaleFactorForMonitor](https://learn.microsoft.com/en-us/windows/win32/api/shellscalingapi/nf-shellscalingapi-getscalefactorformonitor)，同时复核所在显示器。不一致或无法验证时停止。保护范围为 Python 入口的图案选择、点击和拖拽，不改变 DLL、进程 DPI 或系统设置。混合 DPI、窗口跨屏和调用期间动态缩放仍需单独验证。
+
+## 原生接口范围
+
+复用[随包 DLL 与构建记录](window-build.md)，ABI 7。[上游 C 头文件](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/ffi/include/agent_desktop.h)定义结构。加载前核对 SHA-256，校验动作大小及所读结构的大小、对齐、字段偏移与版本。仅在创建线程操作和销毁适配器。显示器 v1 为 64 字节，精确窗口 v2 为 96 字节，精确界面 v2 为 48 字节。借用的指针只在列表存活期间读取。复制字段后在 `finally` 里调用匹配的释放函数，含出错路径。原生 JSON 独立释放，进程句柄用 `CloseHandle` 关闭。
+
+已核对的 15 项均有 PE 导出。此处的调用只统计 Python 直接绑定对应符号的路径，不将同类操作计入。另有原有的 `ad_list_windows_exact` 已在同名窗口实测，新增 `ad_last_error_delivery_semantics` 在释放前读取当前线程的送达信息，错误分类和释放次序用模拟后端覆盖。
+
+| 符号 | 直接绑定 | 调用 | 此阶段 Windows 实测 |
+| --- | --- | --- | --- |
+| `ad_list_displays` | 是 | 是 | 单主屏，负原点与混合缩放仅模拟 |
+| `ad_list_surfaces_exact` | 是 | 是 | 同一进程两个测试窗口，不证明弹窗归属 |
+| `ad_mouse_event` | 否 | 否 | 未验证 |
+| `ad_mouse_event_with_modifiers` | 否 | 否 | 未验证 |
+| `ad_mouse_wheel` | 否 | 否 | 未验证 |
+| `ad_drag` | 否 | 否 | 未验证 |
+| `ad_screenshot` | 否 | 否 | 未验证 |
+| `ad_screenshot_window_exact` | 否 | 否 | 未验证 |
+| `ad_launch_app_exact` | 否 | 否 | 未验证 |
+| `ad_close_app` | 否 | 否 | 未验证 |
+| `ad_list_apps` | 否 | 否 | 未验证 |
+| `ad_get_clipboard` | 否 | 否 | 未验证 |
+| `ad_set_clipboard` | 否 | 否 | 未验证 |
+| `ad_find_exact` | 否 | 否 | 未验证 |
+| `ad_execute_action_with_policy` | 否 | 否 | 未验证 |

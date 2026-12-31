@@ -17,15 +17,15 @@ Praxis GS 是一个可按需安装的 Agent 技能库。每个 Skill 面向一�
 
 ## gs-agent desktop
 
-在 CC Switch 从本仓库安装或更新 `gs-agent-desktop`，启用到目标客户端即可。Windows x64 上，技能用现有 Python 3.11+ x64 自动加载[随包优化库](skills/gs-agent-desktop/references/window-build.md)。单步后台操作无需配置 DLL 路径、哈希或独立 EXE。安装不会运行二进制文件，也不会替换系统程序或注册 MCP。
+在 CC Switch 从本仓库安装或更新 `gs-agent-desktop`，启用到目标客户端即可。Windows x64 上，技能用现有 Python 3.11+ x64 自动加载[随包优化库](skills/gs-agent-desktop/references/window-build.md)。自检、控件查询、分组和后台操作无需另装 Agent Desktop 或配置 DLL 路径。安装不会运行二进制文件，也不会替换系统程序或注册 MCP。
 
 - `$gs-agent-desktop 列出 7-Zip 的压缩窗口，确认目标后在后台勾选“压缩共享文件”，检查另一个窗口未改变。`
 - `$gs-agent-desktop 核对当前窗口和指定图源中的节点标签及分组，列出图源连线。只读检查。`
-- `$gs-agent-desktop 检查官方 agent-desktop 的版本并诊断权限，保留现有配置。`
+- `$gs-agent-desktop 只读列出同名窗口和画布候选，标记无法核实端点的关系，不发送输入。`
 
-随包库来自 [Vercel agent-desktop 1.4.1](https://github.com/vercel-labs/agent-desktop/tree/v1.4.1) 和本仓库补丁，是未签名的独立构建。首次调用时核对 SHA-256 和 ABI。请从可信来源安装。后台操作、局部查询、原生批处理和[任务编排](skills/gs-agent-desktop/references/task-flow.md)可直接使用随包入口。独立 CLI 及程序维护需官方程序。默认只读，写入需授权并显式启用。编辑器回读、应用版本与本地文件保存分开核实。
+随包库来自 [Vercel agent-desktop 1.4.1](https://github.com/vercel-labs/agent-desktop/tree/v1.4.1) 和本仓库补丁，是未签名的独立构建。首次调用时核对 SHA-256 和 ABI。请从可信来源安装。后台操作、局部查询、原生批处理和[任务编排](skills/gs-agent-desktop/references/task-flow.md)可直接使用随包入口。[只读能力查询与分页](skills/gs-agent-desktop/references/read-only.md)支持精确窗口和进程实例核对。默认只读，写入需授权并显式启用。编辑器回读、应用版本与本地文件保存分开核实。
 
-[技能入口与用法](skills/gs-agent-desktop/SKILL.md) · [版本与耗时检查](skills/gs-agent-desktop/scripts/check_desktop.py) · [后台控件操作](skills/gs-agent-desktop/scripts/background_controls.py)
+[技能入口与用法](skills/gs-agent-desktop/SKILL.md) · [随包自检](skills/gs-agent-desktop/scripts/check_desktop.py) · [后台控件操作](skills/gs-agent-desktop/scripts/background_controls.py)
 
 ## gs-Lean Code
 

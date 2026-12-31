@@ -118,7 +118,7 @@ class EditorTests(unittest.TestCase):
         def refuse(i):
             raise ValueError("gs_series failed: POLICY_DENIED")
         self.b.before_probe = refuse
-        self.error(self.ready,"unsupported")
+        self.error(self.ready,"policy_denied")
         self.assertEqual(self.b.pre,1)
         self.assertFalse(self.b.sent)
 

@@ -254,7 +254,7 @@ sys.exit(1)"""
         with patch.object(self.b,"series",return_value={"fields":[{"id":"field0","proof":"a","value":"\ufffc"}]}):
             self.error("window_changed",self.w.read_plain,self.q)
         with patch.object(self.b,"series",side_effect=ValueError("POLICY_DENIED")):
-            self.error("unsupported",self.w.read_plain,self.q)
+            self.error("policy_denied",self.w.read_plain,self.q)
         self.assertFalse(self.b.observations)
 
     def test_local_dry_run_and_protected_preflight(self):

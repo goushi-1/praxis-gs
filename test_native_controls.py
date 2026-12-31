@@ -11,7 +11,7 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from test_background_controls import SCRIPT, button, checked, controls, entry
+from test_background_controls import SCRIPT, button, checked, shared as controls, entry
 
 
 SPEC = importlib.util.spec_from_file_location("native_controls", SCRIPT.with_name("native_controls.py"))
@@ -34,7 +34,7 @@ class InactiveWindowTests(unittest.TestCase):
             subprocess.run([compiler, "/nologo", "/target:winexe", "/platform:x64", f"/out:{exe}", source],
                            check=True, cwd=root, timeout=30)
             with patch.dict(os.environ, AGENT_DESKTOP_HOME=str(root / "state")), module.NativeControls() as api:
-                proc = subprocess.Popen([exe, str(os.getpid())], cwd=root)
+                proc = subprocess.Popen([exe, str(os.getpid()), "--physical-pixels"], cwd=root)
                 try:
                     for _ in range(100):
                         if (root / "ready").exists():
@@ -208,6 +208,7 @@ class InactiveWindowTests(unittest.TestCase):
 class NativeControlTests(unittest.TestCase):
     def setUp(self):
         self.guard = self.enterContext(patch.object(module, "check_background_window"))
+        self.dpi = self.enterContext(patch.object(module, "_check_pixel_dpi"))
         env = patch.dict(os.environ, AGENT_DESKTOP_SESSION="", AGENT_DESKTOP_AGENT_ID="", AGENT_DESKTOP_TRACE="")
         env.start()
         self.addCleanup(env.stop)
@@ -244,8 +245,7 @@ class NativeControlTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.exe = Path(folder.name, "test.exe").resolve()
         self.exe.write_bytes(b"test")
-        self.enterContext(patch.object(module, "EXE_SHA256", hashlib.sha256(b"test").hexdigest()))
-        self.cli = self.enterContext(patch.object(controls, "run", return_value=self.snap))
+        self.cli = self.enterContext(patch.object(subprocess, "run", side_effect=AssertionError("no CLI")))
         self.owners = {9: 120, 8: 130}
 
         def lookup(hwnd, out):
@@ -253,10 +253,21 @@ class NativeControlTests(unittest.TestCase):
             return int(hwnd in self.owners)
 
         self.enterContext(patch.object(module, "_owner_query", return_value=lookup))
-        if direct:
-            self.direct = self.lib.ad_gs_snapshot_window_v1
-            return self.enterContext(module.NativeControls.from_window_build("test.dll", sha256="a"*64))
-        return self.enterContext(module.NativeControls("test.dll", window_exe=self.exe))
+        self.direct = self.lib.ad_gs_snapshot_window_v1
+        if not direct:
+            self.direct.side_effect = self.reply("snapshot", self.snap)
+        return self.enterContext(module.NativeControls.from_window_build("test.dll", sha256="a"*64))
+
+    def snapshots(self, rows):
+        replies = iter(rows)
+
+        def read(*args):
+            row = next(replies)
+            if isinstance(row, Exception):
+                raise row
+            return self.reply("snapshot", row)(*args)
+
+        self.direct.side_effect = read
 
     def test_bundled_artifact_matches_release_and_is_not_a_pointer(self):
         base = SCRIPT.resolve().parents[1] / "bin/windows-x64"
@@ -275,7 +286,7 @@ class NativeControlTests(unittest.TestCase):
     def test_default_is_pinned_and_never_starts_cli(self):
         with patch.object(subprocess, "run") as cli, module.NativeControls() as api:
             module._load.assert_called_once_with(module.BUNDLED_DLL, module.BUNDLED_SHA256)
-            self.assertIsNone(api._window_exe)
+            self.assertFalse(hasattr(api, "_window_exe"))
             self.assertEqual(api._observe_window, self.lib.ad_gs_snapshot_window_v1)
             self.assertIn("error", api.single("w-9", "Demo.exe", "click", "Run", apply=True))
             self.act.assert_not_called()
@@ -486,6 +497,11 @@ class NativeControlTests(unittest.TestCase):
         self.assertFalse(act()["recheck_before_retry"])
         region[2] = 80
         self.assertFalse(calls)
+        self.dpi.side_effect = ValueError("unverified canvas DPI")
+        self.assertFalse(act()["recheck_before_retry"])
+        self.assertFalse(act(drag, move)["recheck_before_retry"])
+        self.assertFalse(calls)
+        self.dpi.side_effect = None
         self.assertEqual(act()["results"], ["local_change"])
         self.assertEqual(act(drag, move)["results"], ["translation_verified"])
         unknown = act(drag, move)
@@ -541,6 +557,10 @@ class NativeControlTests(unittest.TestCase):
         self.assertFalse(request()["recheck_before_retry"])
         point[0] -= 1
         self.assertFalse(calls)
+        self.dpi.side_effect = ValueError("unverified canvas DPI")
+        self.assertFalse(request()["recheck_before_retry"])
+        self.assertFalse(calls)
+        self.dpi.side_effect = None
         self.assertEqual(request()["results"], ["patch_verified"])
         ack["point"] = [103, 28]
         mismatch = request()
@@ -910,13 +930,14 @@ class NativeControlTests(unittest.TestCase):
     def test_alternating_windows_only_use_fresh_scoped_refs(self):
         api = self.scoped()
         other = dict(self.snap, window={"id": "w-8"}, snapshot_id="s2", tree=button(ref="@s2:e6"))
-        self.cli.side_effect = [self.snap, other, dict(self.snap, snapshot_id="s3", tree=button(ref="@s3:e7"))]
+        self.snapshots([self.snap, other, dict(self.snap, snapshot_id="s3", tree=button(ref="@s3:e7"))])
         for index, (window, owner, ref) in enumerate((
                 ("w-9", 120, b"@s1:e1"), ("w-8", 130, b"@s2:e6"), ("w-9", 120, b"@s3:e7")), 1):
             result = api.single(window, "Demo.exe", "click", "Run", expected_pid=owner, apply=True)
             self.assertEqual(result, {"apply": True, "results": ["verify_effect"]})
-            self.assertEqual(self.cli.call_args.args, (self.exe, "snapshot", "--window-id", window, "-i", "--compact"))
-            self.assertEqual(self.cli.call_count, index)
+            self.cli.assert_not_called()
+            self.assertEqual(self.direct.call_args.args[:2], (1234, int(window[2:])))
+            self.assertEqual(self.direct.call_count, index)
             self.assertEqual(self.act.call_count, index)
             self.assertEqual(self.act.call_args.args[:2], (1234, ref))
             self.assertEqual(self.act.call_args.args[3], module.HEADLESS)
@@ -929,7 +950,7 @@ class NativeControlTests(unittest.TestCase):
         self.snap["tree"]["children"][1]["states"] = ["checked"]
         result = api.single("w-9", "Demo.exe", "check", "Sound", expected_pid=120, apply=True)
         self.assertEqual(result, {"apply": True, "results": ["observed_checked"]})
-        self.assertEqual(self.cli.call_count, 2)
+        self.assertEqual(self.direct.call_count, 2)
         self.observe.assert_not_called()
         self.act.assert_not_called()
 
@@ -943,25 +964,26 @@ class NativeControlTests(unittest.TestCase):
 
         def reassign(*args):
             self.owners[9] = 130
-            return self.snap
+            return self.reply("snapshot", self.snap)(*args)
 
-        self.cli.side_effect = reassign
+        self.direct.side_effect = reassign
         result = api.single("w-9", "Demo.exe", "click", "Run", expected_pid=120, apply=True)
         self.assertIn("process mismatch", result["error"])
-        self.cli.assert_called_once()
+        self.direct.assert_called_once()
+        self.cli.assert_not_called()
         self.observe.assert_not_called()
         self.act.assert_not_called()
 
     def test_scoped_snapshot_error_never_uses_app_lookup(self):
         api = self.scoped()
-        failures = [subprocess.TimeoutExpired("snapshot", 1), ValueError("snapshot failed"), None,
+        failures = [TimeoutError("snapshot"), ValueError("snapshot failed"), None,
                     dict(self.snap, window={"id": "w-8"}), dict(self.snap, app="Other.exe"),
                     dict(self.snap, complete=False), dict(self.snap, tree=button(ref="@s2:e1"))]
-        self.cli.side_effect = failures
+        self.snapshots(failures)
         for _ in failures:
             result = api.single("w-9", "Demo.exe", "click", "Run", expected_pid=120, apply=True)
             self.assertFalse(result["recheck_before_retry"])
-        self.assertEqual(self.cli.call_count, len(failures))
+        self.assertEqual(self.direct.call_count, len(failures))
         self.observe.assert_not_called()
         self.act.assert_not_called()
 
@@ -970,10 +992,17 @@ class NativeControlTests(unittest.TestCase):
         with patch.dict(os.environ, AGENT_DESKTOP_HOME="changed"):
             self.assertIn("namespace", api.single("w-9", "Demo.exe", "click", "Run", expected_pid=120)["error"])
         self.assertEqual(api.single("w-9", "Demo.exe", "click", "Run", expected_pid=120)["results"], ["planned"])
+        pin = hashlib.sha256(b"test").hexdigest()
+        self.assertEqual(module._verified(self.exe, pin, ".exe"), self.exe)
+        with self.assertRaisesRegex(ValueError, "retired"):
+            module.NativeControls("test.dll", window_exe=self.exe)
         self.exe.write_bytes(b"replaced")
-        result = api.single("w-9", "Demo.exe", "click", "Run", expected_pid=120, apply=True)
-        self.assertIn("1.4.1", result["error"])
-        self.cli.assert_called_once()
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            module._verified(self.exe, pin, ".exe")
+        with self.assertRaisesRegex(ValueError, "retired"):
+            module.NativeControls("test.dll", window_exe=self.exe)
+        self.direct.assert_called_once()
+        self.cli.assert_not_called()
         self.observe.assert_not_called()
         self.act.assert_not_called()
 
@@ -985,7 +1014,8 @@ class NativeControlTests(unittest.TestCase):
         result = api.single("w-9", "Demo.exe", "click", "Run", expected_pid=120, apply=True)
         self.assertTrue(result["recheck_before_retry"])
         self.assertEqual(result["results"], ["unknown"])
-        self.cli.assert_called_once()
+        self.direct.assert_called_once()
+        self.cli.assert_not_called()
         self.observe.assert_not_called()
         self.act.assert_called_once()
 
