@@ -917,16 +917,22 @@ class Window:
         check(any((s,self.grant_key(s),action) in self.task.grants for s in ("window","app","task")),
               "no current foreground authorization", "permission")
 
-    def _background_context(self):
-        """A cache hint only. A foreground inspection cannot prime a background write."""
+    def _interaction_context(self):
+        """Sample both foreground and background observations for read-only reuse."""
         try:
             front = self.backend.front()
-            if front and front != self.hwnd:
-                return front, self.backend.input_tick()
-        except (AttributeError, OSError, ValueError):
+            if front:
+                tick = self.backend.input_tick()
+                if type(tick) is int:
+                    return front, tick
+        except (AttributeError, OSError, ValueError, C.ArgumentError):
             # The inspection itself remains useful for read-only queries.
             pass
         return None
+
+    def _background_context(self):
+        context = self._interaction_context()
+        return context if context and context[0] != self.hwnd else None
 
     def inspect(self, *, depth=None, subtree=None, timeout_ms=3000):
         self.verify()
@@ -951,7 +957,9 @@ class Window:
                 fingerprint = (n["id_kind"], n["id"], n["role"], n["name"])
         self._subroots.clear()
         observations.pop(self.hwnd, None)
-        context = self._background_context() if root is None and self.task.write else None
+        # Anchor even read-only previews before the snapshot, so a handoff
+        # during the read cannot be mistaken for a fresh observation.
+        context = self._interaction_context() if root is None else None
         with self.task.timed("snapshot"):
             try:
                 data = self.backend.snapshot(self.hwnd, depth, root, _timeout(timeout_ms))
@@ -980,7 +988,8 @@ class Window:
         view._limited = hwnd in self.task._virtualized
         if root is None:
             self.latest = view
-            self._coverage_context = context
+            view._context = context
+            self._coverage_context = context if self.task.write and context and context[0] != hwnd else None
             self.task.counts["full_snapshots"] += 1
         else:
             n = view._values(())
@@ -1285,8 +1294,94 @@ class Window:
                     self.task.counts["focus_changes"] += 1
         check_now()
 
+    def capabilities(self, requests, *, view=None, timeout_ms=3000):
+        """Read-only, one complete observation or no results. Never accepts callbacks."""
+        task = self.task
+        task.ready()
+        # A single GetTickCount64 tick on Windows Python 3.12 can exceed the
+        # entire budget. Use one high-resolution monotonic deadline throughout.
+        end = time.perf_counter() + _timeout(timeout_ms)/1000
+
+        def remaining():
+            left = end - time.perf_counter()
+            check(left > 0, "capability batch deadline", "timeout")
+            return left
+
+        def deliver(observation, items):
+            report = dict(observation=observation, items=items)
+            remaining()
+            return report
+
+        check(type(requests) in (list,tuple) and 1 <= len(requests) <= 256,
+              "supply 1..256 capability requests")
+        for req in requests:
+            check(type(req) is dict and {"where","verb"} <= req.keys() <=
+                  {"where","verb","mode","value","expected","plain"},
+                  "provide selectors and action parameters only")
+            View._validate(req["where"])
+            remaining()
+        if task.paused or task._unconfirmed_dispatch or task.counts["save_pending"]:
+            # The shared gate returns before attempting a lookup, even for read previews.
+            items = []
+            for req in requests:
+                remaining()
+                items.append(self.capability(**req))
+            return deliver(None, items)
+
+        def whole(v):
+            return (v is not None and v is self.latest and v._current() and v.root is None
+                    and v.scope == self.scope and v.depth >= self.depth and not v.partial)
+
+        grants = (task.write, frozenset(task.grants))
+
+        def guard():
+            remaining()
+            check(not task.paused and not task._unconfirmed_dispatch and not task.counts["save_pending"]
+                  and grants == (task.write, task.grants), "task state changed", "permission")
+            check(whole(view), "capability observation changed", "window_changed")
+            if context is None or context != view._context or context != self._interaction_context():
+                task._invalidate_observations()
+                raise TaskError("input_conflict","input context changed during capability batch")
+
+        if view is not None:
+            check(view is self.latest and view._current(), "expected this window's current view", "window_changed")
+            check(whole(view), "need a complete full-depth observation", "unavailable")
+        try:
+            context = self._interaction_context()
+            remaining()
+            self._dispatch_identity()
+            if view is None:
+                if whole(self.latest):
+                    view = self.latest
+                else:
+                    # Only the snapshot API requires whole milliseconds. Keep
+                    # the fractional remainder and enforce the original cutoff.
+                    ms = min(timeout_ms, math.ceil(remaining()*1000))
+                    view = self.inspect(timeout_ms=ms)
+                    remaining()
+            check(whole(view), "incomplete capability observation", "unavailable")
+            items = []
+            for req in requests:
+                guard()
+                remaining()
+                items.append(self._capability(**req, batch=view))
+            remaining()
+            self._dispatch_identity()
+            guard()
+            return deliver(view.observation, items)
+        except TaskError:
+            raise
+        except (ValueError, OSError, C.ArgumentError) as exc:
+            raise TaskError(_native_error(exc),"capability batch could not be verified") from exc
+
     def capability(self, where, verb, *, mode="background", value=None, expected=None,
                    plain=False, timeout_ms=3000, field_panel=None):
+        """Single explicit route. Always take a fresh observation for an eligible probe."""
+        return self._capability(where, verb, mode=mode, value=value, expected=expected,
+                                plain=plain, timeout_ms=timeout_ms, field_panel=field_panel)
+
+    def _capability(self, where, verb, *, mode="background", value=None, expected=None,
+                    plain=False, timeout_ms=3000, field_panel=None, batch=None):
         """Read-only preflight for one explicit route. Never grant, activate, send or switch."""
         def result(status, code, **details):
             return dict(status=status, code=code, mode=mode, probe_delivery="not_sent",
@@ -1313,24 +1408,34 @@ class Window:
                 self._approved(verb)
                 if field_panel is not None:
                     return result("insufficient_evidence", "background_field_required")
-            end = time.monotonic() + _timeout(timeout_ms)/1000
-            # Share target, ref, protected ancestor and value checks with the action path.
-            self.perform(where, verb, mode="read", value=value, expected=expected, plain=plain,
-                         timeout_ms=timeout_ms, field_panel=field_panel)
-            view = self.latest
-            node = view.one(where)
-            self.verify()
-            check(time.monotonic() <= end, "preflight deadline", "timeout")
+            if batch is None:
+                end = time.monotonic() + _timeout(timeout_ms)/1000
+                self.perform(where, verb, mode="read", value=value, expected=expected, plain=plain,
+                             timeout_ms=timeout_ms, field_panel=field_panel)
+                view = self.latest
+                node = view.one(where)
+                self.verify()
+                check(time.monotonic() <= end, "preflight deadline", "timeout")
+            else:
+                # The enclosing batch checks its original deadline around each
+                # in-memory row. Do not start a rounded per-item timer here.
+                view = batch
+                _make_action(verb, value)
+                _, node, _ = self._resolve(view, where, verb, value, expected, plain)
             if mode == "read":
                 return result("planned", "preview_only")
             if mode == "background" and verb in ("focus", "double_click", "key"):
                 return result("unsupported", "foreground_only")
             if mode == "background" and verb == "select" and {"collapsed", "haspopup"} <= set(node["states"]):
                 return result("unsupported", "popup")
-            front = self.backend.front()
-            check(time.monotonic() <= end, "preflight deadline", "timeout")
+            if batch is None:
+                front = self.backend.front()
+                check(time.monotonic() <= end, "preflight deadline", "timeout")
+            else:
+                front = view._context[0]
             if not front or (front == self.hwnd) != (mode == "foreground"):
-                self.task._invalidate_observations()
+                if batch is None:
+                    self.task._invalidate_observations()
                 return result("policy_denied", "input_conflict")
             _require_hit(mode, verb)
             actions = {"click":"Click", "check":"Toggle", "uncheck":"Toggle", "select":"Select",
@@ -1345,11 +1450,51 @@ class Window:
                           requires_verifier=verb in ("click", "right_click", "scroll", "scroll_to", "key"))
         except (ValueError, OSError, KeyError, TypeError, AttributeError, C.ArgumentError) as exc:
             code = _native_error(exc) if isinstance(exc, (ValueError, OSError)) else "unavailable"
+            if batch is not None and code == "window_changed":
+                # Match perform(read)'s identity barrier, never return an earlier green row.
+                task.paused = True
+                raise
             if isinstance(exc, TaskError) and "evidence" in exc.info:
                 return result("insufficient_evidence", exc.info["evidence"])
             status = {"permission":"permission", "policy_denied":"policy_denied", "unknown":"unknown",
                       "input_conflict":"policy_denied", "unsupported":"unsupported"}.get(code)
             return result(status or "insufficient_evidence", code, recheck_before_retry=code=="unknown")
+
+    @staticmethod
+    def _resolve(view, where, verb, value, expected, plain, *, panel=False):
+        """Shared target evidence. A projected node is never a write authorization."""
+        path = view._one(where,full=True)
+        node = view._values(path)
+        chain = [*_ancestors(view._nodes, path), view._nodes[path]]
+        check(not any(_protected(n) for n in chain), "protected control", "permission")
+        ref = view._ref(path)
+        check(node["visible"] and not any(BLOCKED.intersection(n.get("states",())) for n in chain),
+              "control not available", "unavailable")
+        if not panel:
+            view._require_global()
+        if verb=="set_value":
+            check(plain is True and isinstance(expected,str),
+                  "declare plain text and provide the expected value", "unavailable",
+                  evidence="plain_precondition")
+            check(node["role"], "field role unavailable", "unavailable", evidence="role_unavailable")
+            check(node["role"] in {"textfield","text_field","textbox","edit","search_field",
+                                   "searchbox","combobox"} and not view._nodes[path].get("children")
+                  and "\ufffc" not in value, "plain leaf required", "unsupported")
+            check(isinstance(node["value"],str), "no readable text value", "unavailable",
+                  evidence="value_unavailable")
+            check("\ufffc" not in node["value"], "embedded objects are not plain text", "unsupported")
+            check("SetValue" in node["actions"], "SetValue is not advertised", "unavailable",
+                  evidence="action_not_advertised")
+            check(node["editable"], "field is not editable", "unavailable", evidence="not_editable")
+            check(node["value"]==expected, "text changed", "window_changed")
+            check("value" not in where, "use a stable selector independent of the old value")
+        if verb=="key":
+            check(node["focused"], "keys require the exact focused item", "unavailable")
+        if verb=="select":
+            check(bool(value) and ("Select" in node["actions"] or node["role"] in
+                  {"list_item","listitem","combobox","combo_box","list","option","tab"}),
+                  "no selection interface", "unsupported")
+        return path, node, ref
 
     def perform(self, where, verb, *, mode="read", value=None, expected=None,
                 plain=False, verify=None, observe=None, timeout_ms=3000, before_send=None, local=None,
@@ -1402,31 +1547,9 @@ class Window:
                         return direct
                 view = self.inspect(timeout_ms=timeout_ms)
                 with t.timed("locate"):
-                    path = view._one(where,full=True)
-                    node = view._values(path)
-                    chain = [*_ancestors(view._nodes, path), view._nodes[path]]
-                    check(not any(_protected(n) for n in chain), "protected control", "permission")
-                    ref = view._ref(path)
-                    check(node["visible"] and not any(BLOCKED.intersection(n.get("states",())) for n in chain),
-                          "control not available", "unavailable")
-                    if field_panel is None:
-                        view._require_global()
+                    path, node, ref = self._resolve(view, where, verb, value, expected, plain,
+                                                    panel=field_panel is not None)
                     if verb=="set_value":
-                        check(plain is True and isinstance(expected,str),
-                              "declare plain text and provide the expected value", "unavailable",
-                              evidence="plain_precondition")
-                        check(node["role"], "field role unavailable", "unavailable", evidence="role_unavailable")
-                        check(node["role"] in {"textfield","text_field","textbox","edit","search_field",
-                                               "searchbox","combobox"} and not view._nodes[path].get("children")
-                              and "\ufffc" not in value, "plain leaf required", "unsupported")
-                        check(isinstance(node["value"],str), "no readable text value", "unavailable",
-                              evidence="value_unavailable")
-                        check("\ufffc" not in node["value"], "embedded objects are not plain text", "unsupported")
-                        check("SetValue" in node["actions"], "SetValue is not advertised", "unavailable",
-                              evidence="action_not_advertised")
-                        check(node["editable"], "field is not editable", "unavailable", evidence="not_editable")
-                        check(node["value"]==expected, "text changed", "window_changed")
-                        check("value" not in where, "use a stable selector independent of the old value")
                         if field_panel is not None:
                             from desktop_series import _field_probe, _fields, _confirm
                             probe = _field_probe(where)
@@ -1440,14 +1563,8 @@ class Window:
                     if headed and verb in POINTER_ACTIONS:
                         check(node["bounds"] is not None and _inside(node["bounds"],view._values(())["bounds"]),
                               "foreground pointer target outside the observed window", "unavailable")
-                    if verb=="key":
-                        check(node["focused"], "keys require the exact focused item", "unavailable")
                     if verb in ("focus","double_click","key") and mode=="background":
                         raise TaskError("unsupported","requires explicit foreground mode")
-                    if verb=="select":
-                        check(bool(value) and ("Select" in node["actions"] or node["role"] in
-                              {"list_item","listitem","combobox","combo_box","list","option","tab"}),
-                              "no selection interface", "unsupported")
                     if (mode=="background" and verb=="select" and "collapsed" in node["states"]
                             and "haspopup" in node["states"]):
                         raise TaskError("unsupported","collapsed popup may require foreground interaction")
