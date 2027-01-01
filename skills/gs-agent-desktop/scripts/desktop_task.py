@@ -1402,7 +1402,7 @@ class Window:
     @contextmanager
     def _watch(self, headed, receipt=None, *, reviewing=False):
         self.verify()
-        monitor_input = headed or reviewing or (receipt is not None and receipt.clearing)
+        monitor_input = headed or reviewing or (receipt is not None and (receipt.clearing or receipt.toggle is not None))
         try:
             tick = self.backend.input_tick() if monitor_input else None
             if monitor_input and type(tick) is not int:
@@ -1615,6 +1615,11 @@ class Window:
                 return result("permission", "write_required")
             if type(verb) is str and verb in _HELD:
                 return result("policy_denied", "held_input", policy_checked=True, policy_allowed=False)
+            flipping = type(verb) is str and verb == "toggle"
+            if flipping:
+                from desktop_series import _Toggle
+                _Toggle.request(self, where, mode, value, expected, plain, field_panel)
+                verb = _Toggle.wire(expected)
             clearing = type(verb) is str and verb == "clear"
             if clearing:
                 self._clear_request(where, mode, value, expected, plain, field_panel)
@@ -1627,7 +1632,7 @@ class Window:
                     return result("insufficient_evidence", "background_field_required")
             if batch is None:
                 end = time.monotonic() + _timeout(timeout_ms)/1000
-                self.perform(where, "clear" if clearing else verb, mode="read",
+                self.perform(where, "clear" if clearing else "toggle" if flipping else verb, mode="read",
                              value=None if clearing else value, expected=expected, plain=plain,
                              timeout_ms=timeout_ms, field_panel=field_panel)
                 view = self.latest
@@ -1640,7 +1645,7 @@ class Window:
                 view = batch
                 _make_action(verb, value)
                 _, node, _ = self._resolve(view, where, verb, value, expected, plain,
-                                           clearing=clearing)
+                                           clearing=clearing, flipping=flipping)
             if mode == "read":
                 return result("planned", "preview_only")
             if batch is None:
@@ -1671,7 +1676,7 @@ class Window:
             return result(status or "insufficient_evidence", code, recheck_before_retry=code=="unknown")
 
     @staticmethod
-    def _resolve(view, where, verb, value, expected, plain, *, panel=False, clearing=False):
+    def _resolve(view, where, verb, value, expected, plain, *, panel=False, clearing=False, flipping=False):
         """Shared target evidence. A projected node is never a write authorization."""
         path = view._one(where,full=True)
         node = view._values(path)
@@ -1682,6 +1687,9 @@ class Window:
               "control not available", "unavailable")
         if not panel:
             view._require_global()
+        if flipping:
+            from desktop_series import _Toggle
+            check(_Toggle.projected(view, path, node) is expected, "checkbox changed", "window_changed")
         if clearing:
             check(node["id_kind"] and view._one({"id":where["id"]}, full=True) == path,
                   "need one independent field ID", "unavailable", evidence="clear_target")
@@ -1730,6 +1738,9 @@ class Window:
         # The bundled Windows implementation of Clear is precisely SetValue("").
         # Keep the wire verb on the receipt so a different native action cannot count.
         action = "set_value" if type(verb) is str and verb == "clear" else verb
+        if type(verb) is str and verb == "toggle":
+            from desktop_series import _Toggle
+            action = _Toggle.wire(expected)
         record = None if mode=="read" else Receipt(self,mode,action)
         try:
             result = self._perform(where, verb, mode, value, expected, plain, verify, observe, timeout_ms,
@@ -1768,6 +1779,11 @@ class Window:
             check(mode=="read" or (t.write and not t.paused), "read-only or paused task", "permission")
             check(not (type(verb) is str and verb in _HELD), "held input is forbidden",
                   "policy_denied", evidence="held_input")
+            flipping = type(verb) is str and verb == "toggle"
+            if flipping:
+                from desktop_series import _Toggle
+                _Toggle.request(self, where, mode, value, expected, plain, field_panel)
+                verb = _Toggle.wire(expected)
             clearing = type(verb) is str and verb == "clear"
             if clearing:
                 self._clear_request(where, mode, value, expected, plain, field_panel)
@@ -1776,11 +1792,19 @@ class Window:
                 verb, value = "set_value", ""
                 if mode != "read":
                     expect = {"value":""}
+            if flipping:
+                check(all(option is None for option in (verify, observe, before_send, local, _saving, expect)),
+                      "toggle supplies its own exact postcondition", "policy_denied")
+                if mode != "read":
+                    expect = {}  # Internal goal only. User predicates still require positive evidence.
             if expect is not None:
                 check(record is not None and verify is None and before_send is None and local is None
                       and field_panel is None and _saving is None and not t.counts["save_pending"],
                       "declared effects require a standalone write without callbacks or pending saves")
-                record.plan(where, observe, expect, value, timeout_ms)
+                if flipping:
+                    record.plan_toggle(where, expected, timeout_ms)
+                else:
+                    record.plan(where, observe, expect, value, timeout_ms)
             headed = mode=="foreground"
             if headed:
                 self._approved(verb)
@@ -1832,7 +1856,7 @@ class Window:
                 view = self.inspect(timeout_ms=record.remaining() if expect is not None else remaining())
                 with t.timed("locate"):
                     path, node, ref = self._resolve(view, where, verb, value, expected, plain,
-                                                    panel=field_panel is not None, clearing=clearing)
+                                                    panel=field_panel is not None, clearing=clearing, flipping=flipping)
                     if verb=="set_value":
                         if field_panel is not None:
                             from desktop_series import _field_probe, _fields, _confirm
@@ -1946,20 +1970,28 @@ class Window:
                 with t.timed("action"):
                     if expect is not None:
                         record.remaining(for_dispatch=True)
-                    t._observations.pop(self.hwnd, None)
-                    t.counts[mode] += 1
-                    if probe is not None:
-                        self.latest = None
-                        self._subroots.clear()
-                    sent = record.started = True
-                    record.order.append("dispatch")
-                    with t._identity_check(self.hwnd):
-                        result = self.backend.send(self.scope,ref,a,headed)
-                    record.delivery = record.native_delivery(result, value)
-                    check(record.delivery != "unknown", "unconfirmed native receipt", "unknown")
-                    ack = record.delivery == "acknowledged"
-                    skipped = not ack
-                    record.order.append("acknowledged" if ack else "skipped")
+                    if flipping:
+                        try:
+                            record.toggle.send(record, view, guard)
+                        finally:
+                            sent = record.started
+                        ack = True
+                        record.order.append("acknowledged")
+                    else:
+                        t._observations.pop(self.hwnd, None)
+                        t.counts[mode] += 1
+                        if probe is not None:
+                            self.latest = None
+                            self._subroots.clear()
+                        sent = record.started = True
+                        record.order.append("dispatch")
+                        with t._identity_check(self.hwnd):
+                            result = self.backend.send(self.scope,ref,a,headed)
+                        record.delivery = record.native_delivery(result, value)
+                        check(record.delivery != "unknown", "unconfirmed native receipt", "unknown")
+                        ack = record.delivery == "acknowledged"
+                        skipped = not ack
+                        record.order.append("acknowledged" if ack else "skipped")
                 guard("verify")
                 with t.timed("verify"):
                     def verified(n):
@@ -2033,6 +2065,10 @@ class Window:
             if error is exc:
                 raise
             raise error from exc
+
+    def toggle(self, where, *, expected, mode="read", timeout_ms=3000):
+        """Invert one proven native binary checkbox. Never infer off from a missing state."""
+        return self.perform(where, "toggle", expected=expected, mode=mode, timeout_ms=timeout_ms)
 
     def clear(self, where, *, expected, plain, mode="read", timeout_ms=3000):
         """Clear one known plain field with exact, stable readback. No keys or clipboard."""

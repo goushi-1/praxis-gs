@@ -417,3 +417,19 @@ report = batch(win, steps, checkpoint, apply=True, on_failure="pause")
 同一检查点持锁执行。只写计划摘要、步骤摘要、待确认和已完成状态。先持久化待确认，再发送。恢复时使用原计划、原进程实例和同一窗口，按实际状态核对。已成功或可能送达的步骤都不重放。应用重启、外部改名、旧值或计划变化时重新审查，禁止删除检查点后盲目重跑。最后重新观察整窗验收。检查点不包含明文，摘要仍应作为项目数据保护。
 
 `TaskError.info` 提供问题代码、送达状态和恢复建议。区分缺失、歧义、暂不可用、不支持、身份变化、输入冲突、权限、未发送、未知、验证失败和超时。派发调用开始后若不能证明结果，保守标为未知。使用 `task.metrics()` 查看各阶段中位数和 P95、派发与验证次数、前台变化、重新定位和失败分布。验证耗时包含对应的读取，不要相加。进程启动时间需由外层调用计时。计数覆盖任务接口，直接使用底层适配器需另行统计。
+
+## 二态复选框切换
+
+用于标题已绑定、可以同时读取 UIA 和原生状态的 Win32 自动二态复选框。已知所需最终状态时，优先使用 `check`、`uncheck` 或 `CheckboxPanel.set`。切换要求用户或工作流明确知道旧状态，不能对未知状态取反。
+
+```python
+box = {"role": "checkbox", "id": control_id, "name": caption}
+plan = win.toggle(box, expected=old_checked)
+# 仅在已有后台写入授权，且调用方确实要反转状态时执行。
+result = win.toggle(box, expected=old_checked, mode="background")
+```
+
+- 同一入口也支持 `win.perform(box, "toggle", expected=old_checked, mode="background")`。`expected` 必须是布尔值。能力预检可批量复用完整观察，`native_check_pending` 表示仍需在写入时取得原生证据。预览本身不发命令。
+- 执行时重新检查全局唯一的十进制自动化 ID、真实子窗口、父链、类型、所属进程和窗口标题。缺少 `checked` 标记本身不能证明未勾选。验证原生 `BM_GETCHECK`、UIA 状态和整窗投影一致后，复用随包 ABI 7 的单项面板操作。派发前最后一次比较完整控件证据，接管或条件改变时停止。
+- 回执中 `verb` 表示明确的 `check` 或 `uncheck`。原生必须确认一次写入且返回对应的新状态。之后在原预算内重新取证至少两次，稳定间隔至少 130 毫秒。已通知但回执不明时，即使看到目标状态也不自动重发或解锁。已确认通知后如遇接管，须独立核实、明确交还并通过 `resume_verified` 重新验收。
+- [上游 1.4.1 的状态切换](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/windows/src/actions/toggle_state.rs) 还覆盖其他 UIA 提供程序。这里仅覆盖可独立验证的原生二态框。三态、开关、虚拟化列表和手绘控件不走此入口。未更换 DLL、构建来源或许可证。

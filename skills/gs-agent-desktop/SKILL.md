@@ -27,6 +27,8 @@ python -I -B scripts/native_controls.py --app Demo.exe --window-id w-123 --pid 4
 
 按键、展开或清空后需要确认效果时，先读[动作回执与暂停恢复](references/task-flow.md#动作回执与暂停恢复)。对已授权的单项操作可用 `perform(..., expect=...)` 声明同窗可见结果。发生中断先看 `task.inspect_interruption()`，分开判断是否进入派发、是否送达、界面效果和用户接管。原生跳过且目标已满足时禁止补发。只读复核不会重发或解除暂停。送达未知、身份失效、未决断点或未获交还时都不能继续。
 
+需要把单个 Win32 自动二态复选框切换到相反状态时，用 `win.toggle(box, expected=old_checked)` 预览。明确授权后台写入时加 `mode="background"`。传入准确的控件 ID、名称、角色和调用方核实的旧布尔值。只支持可独立核实的自动二态框，详见[二态切换及回执](references/task-flow.md)。三态、手动和自绘控件继续使用各自的专用方法。
+
 普通输入框用 `win.clear(field, plain=True, expected=old)` 只读预览，已有授权的后台执行加 `mode="background"`。清空与 `perform(field, "set_value", ...)` 共用精确空串验收。整窗可能省略空值，支持局部读回时按派发前绑定的控件身份稳定核实。缺失、`None`、读取失败和纯空格均不能证明文本为空。暂停期间任一同窗别名的局部读取一旦证实原控件身份已变，旧动作永久失效，即使编号和内容恢复也不能解锁。
 
 连续读取、定位和编辑优先在同一进程内使用 [DesktopTask](scripts/desktop_task.py)。先读[任务用法](references/task-flow.md)。一次任务建立一个适配器。利用同一观察做多个查询，按父子关系、标识、区域和状态定位。遇到歧义返回候选差异。通过 [desktop_flow.py](scripts/desktop_flow.py) 编排独立文本叶子编辑、依赖步骤、断点续做和统一验收。节点画布需要可验证的语义和坐标依据。
