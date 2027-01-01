@@ -2,7 +2,7 @@
 from contextlib import contextmanager, nullcontext
 import ctypes as C
 
-from desktop_inventory import _Win32, _function, _handles, _provider, _retire, _same_token, _win_error
+from desktop_inventory import _Win32, _function, _handles, _provider, _read_owner, _same_token, _win_error, require_candidate
 from desktop_lifecycle import _Watch, _state
 from desktop_task import TaskError, _exclusive, _native_error, check
 
@@ -26,7 +26,7 @@ def _pin_process(source, scope):
         if not source.times(handle, *(C.byref(x) for x in stamps)):
             raise _win_error()
         check(stamps[0].value, "missing process creation time", "unavailable")
-        if stamps[0].value != scope[3] or stamps[1].value:
+        if stamps[0].value != scope[3]:
             raise _ProcessGone("window_changed", "bound process has exited")
 
         def exited():
@@ -34,6 +34,10 @@ def _pin_process(source, scope):
             check(code in (0, 258), "process signal unavailable", "unavailable")
             return code == 0
 
+        # lpExitTime has no defined value for a running process. Check the
+        # signal on the original waitable object before any business probe.
+        if exited():
+            raise _ProcessGone("window_changed", "bound process has exited")
         yield exited
     finally:
         source.close(handle)
@@ -58,6 +62,26 @@ def _clean(read):
     return state[:2]
 
 
+def _default_ime(source, hwnd):
+    """The IME class alone does not identify the input method's default window."""
+    check(isinstance(source, _Win32), "no default IME evidence", "unavailable")
+    lib = C.WinDLL("imm32", winmode=0x800, use_last_error=True)
+    return _function(lib, "ImmGetDefaultIMEWnd", C.c_void_p, C.c_void_p)(hwnd)
+
+
+def _inert_ime(w, pair, facts):
+    return (pair == (w.scope[2], w.scope[4]) and facts.get("owner_id") == w.scope[0]
+            and facts.get("class_name") == "IME" and all(facts.get(k) is False for k in (
+                "visible", "enabled", "minimized", "nonempty", "cloaked", "tool", "no_activate")))
+
+
+def _check_ime(w, source, hwnd):
+    # No title, text or IME contents are requested. Never send to this HWND.
+    check(_default_ime(source, w.hwnd) == hwnd, "unverified auxiliary window", "ambiguous")
+    pair, facts = _read_owner(w.task, source, hwnd, details=True)
+    check(_inert_ime(w, pair, facts), "auxiliary window changed", "window_changed")
+
+
 def _single(w, watch):
     wid, app, pid, stamp, thread = w.scope
     task = w.task
@@ -67,8 +91,18 @@ def _single(w, watch):
                 and row.get("status") in ("window_changed", "permission")):
             raise TaskError(row["status"], "cannot reverify bound application")
     check(info["complete"] and len(info["apps"]) == 1, "incomplete application inventory", "unavailable")
-    check(len(info["windows"]) == 1, "require one window and no other documents or dialogs", "ambiguous")
-    row, = info["windows"]
+    targets = [r for r in info["windows"] if r["window_id"] == wid]
+    others = [r for r in info["windows"] if r["window_id"] != wid]
+    check(len(targets) == 1 and len(others) <= 1, "require a single window and no dialogs", "ambiguous")
+    helper = None
+    if others:
+        extra, = others
+        check(extra.get("status") == "auxiliary" and
+              _inert_ime(w, (extra["pid"], extra["thread_id"]), extra),
+              "additional application window", "ambiguous")
+        helper = int(extra["window_id"][2:])
+        _check_ime(w, _provider(task), helper)
+    row, = targets
     evidence = row.get("exact")
     check(row.get("status") == "candidate" and evidence and evidence["window_id"] == wid
           and evidence["pid"] == pid and evidence["thread_id"] == thread
@@ -77,6 +111,7 @@ def _single(w, watch):
           and evidence["title"] == w.title, "window or document changed", "window_changed")
     w._dispatch_identity()
     watch.remaining()
+    return helper
 
 
 def close_app(w, mode, authorized, document_state, timeout_ms):
@@ -95,27 +130,33 @@ def close_app(w, mode, authorized, document_state, timeout_ms):
     try:
         with (_exclusive() if writing else nullcontext()), watch, _pin_process(_provider(task), w.scope) as exited:
             check(w.hwnd != watch.front, "background close requires an inactive window", "policy_denied")
-            _single(w, watch)
+            helper = _single(w, watch)
             before = _clean(document_state)
             watch.remaining()
             invoke = _prepare_close() if writing else None
             if writing:
                 task._invalidate_observations()
             watch.stage = "close_preflight"
-            _single(w, watch)
+            check(_single(w, watch) == helper, "window set changed", "window_changed")
             check(_clean(document_state) == before, "document or revision changed", "window_changed")
             # The application callback can take time. Revalidate process, window
             # set, title and task gates after it and before entering PostMessage.
-            _single(w, watch)
+            check(_single(w, watch) == helper, "window set changed", "window_changed")
             # One UIA slot may present another document by the end of the
             # inventory. Never let that inventory be the last business probe.
             check(_clean(document_state) == before, "document or revision changed", "window_changed")
             source = _provider(task)
+            pair = (w.scope[2], w.scope[4])
+            expected = {w.hwnd:pair}
+            if helper is not None:
+                expected[helper] = pair
+            owners = _handles(task, source, {w.scope[2]}, set(expected), watch.remaining)
+            check(owners == expected, "application window set changed", "window_changed")
+            if helper is not None:
+                _check_ime(w, source, helper)
+            require_candidate(task, dict(window_id=w.scope[0], pid=pair[0], thread_id=pair[1], title=w.title),
+                              task._inventory_classes[w.hwnd])
             w.verify()
-            check(w.backend.window_title(w.hwnd) == w.title, "document changed", "window_changed")
-            owners = _handles(task, source, {w.scope[2]}, {w.hwnd}, watch.remaining)
-            check(owners == {w.hwnd: (w.scope[2], w.scope[4])},
-                  "application window set changed", "window_changed")
             if exited():
                 raise _ProcessGone("window_changed", "original process exited")
             watch.remaining()
@@ -132,13 +173,13 @@ def close_app(w, mode, authorized, document_state, timeout_ms):
                 # Never answer an application prompt. A hidden or closed
                 # window is insufficient evidence of process termination.
                 watch.wait(.025)
-            _retire(task, w.hwnd)
+            task._retire_process(w.scope[2])
             watch.remaining()
         return dict(status="exited", window_id=w.scope[0], dispatch_started=True,
                     delivery="acknowledged", process_exit="verified")
     except BaseException as exc:
         if isinstance(exc, _ProcessGone):
-            _retire(task, w.hwnd)
+            task._retire_process(w.scope[2])
         pending = started and not rejected
         if pending:
             task._close_pending = task._unconfirmed_dispatch = True

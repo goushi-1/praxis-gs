@@ -19,6 +19,63 @@ with patch.object(sys, "path", [str(Path(d.__file__).parent), *sys.path]):
 CLEAN = ("example-project", "revision-1", False)
 
 
+
+class PinnedProcess(unittest.TestCase):
+    """The waitable object, not the optional exit FILETIME, identifies a completed process."""
+    def setUp(self):
+        self.source = object.__new__(close._Win32)
+        self.source.open = Mock(return_value=123)
+        self.source.close = Mock()
+        self.stamp, self.exit_field = 200, 0
+
+        def times(handle, created, exited, kernel, user):
+            self.assertEqual(handle, 123)
+            created._obj.value = self.stamp
+            exited._obj.value = self.exit_field
+            return True
+
+        self.source.times = times
+        self.wait = Mock(return_value=258)
+        self.enterContext(patch.object(close.C, "WinDLL", create=True))
+        self.enterContext(patch.object(close, "_function", return_value=self.wait))
+        self.scope = ("w-9", "demo.exe", 100, 200, 8)
+
+    def tearDown(self):
+        self.source.open.assert_called_once_with(0x00101000, False, 100)
+        self.source.close.assert_called_once_with(123)
+
+    def test_live_handle_ignores_unspecified_exit_time(self):
+        self.exit_field = 41
+        with close._pin_process(self.source, self.scope) as exited:
+            self.assertFalse(exited())
+            self.wait.return_value = 0
+            self.assertTrue(exited())
+        self.assertTrue(all(call.args == (123, 0) for call in self.wait.call_args_list))
+
+    def test_signaled_before_inspection_even_without_exit_time(self):
+        self.wait.return_value = 0
+        with self.assertRaises(close._ProcessGone):
+            with close._pin_process(self.source, self.scope):
+                self.fail("do not inspect a document from an exited instance")
+        self.wait.assert_called_once_with(123, 0)
+
+    def test_inconclusive_wait_refuses_without_retiring_original(self):
+        self.wait.return_value = 0xffffffff
+        with self.assertRaises(d.TaskError) as err:
+            with close._pin_process(self.source, self.scope):
+                self.fail("missing process signal")
+        self.assertEqual(err.exception.code, "unavailable")
+        self.assertNotIsInstance(err.exception, close._ProcessGone)
+
+    def test_creation_change_survives_later_unavailable_signal(self):
+        self.stamp = 201
+        self.wait.return_value = 0xffffffff
+        with self.assertRaises(close._ProcessGone):
+            with close._pin_process(self.source, self.scope):
+                self.fail("wrong process")
+        self.wait.assert_not_called()
+
+
 class CleanClose(unittest.TestCase):
     def setUp(self):
         self.b = fixture.Application()
@@ -83,6 +140,66 @@ class CleanClose(unittest.TestCase):
     def test_second_window_refused(self):
         self.b.add(10)
         self.reject("ambiguous")
+
+    def ime(self):
+        self.b.add(17)
+        self.b.dll.pop(17)
+        item = self.b.states[17]
+        item.update(class_name="IME", owner_id="w-9", enabled=False, visible=False, nonempty=False)
+        return item
+
+    def test_only_a_proven_inert_default_ime_is_permitted(self):
+        self.ime()
+        with patch.object(close, "_default_ime", return_value=17) as default:
+            self.assertEqual(self.request()["status"], "exited")
+        self.assertEqual(self.calls, [9])
+        self.assertEqual([c.args for c in default.call_args_list], [(self.b, 9)]*4)
+
+    def test_ime_class_name_does_not_prove_system_ownership(self):
+        self.ime()
+        for value in (None, 19):
+            with self.subTest(handle=value), patch.object(close, "_default_ime", return_value=value):
+                self.reject("ambiguous")
+
+    def test_inert_window_does_not_permit_closing_dirty_document(self):
+        self.ime()
+        with patch.object(close, "_default_ime", return_value=17):
+            self.reject("policy_denied", lambda:(*CLEAN[:2], True))
+
+    def test_default_ime_must_be_inert_and_owned_by_this_main_window(self):
+        helper = self.ime()
+        for change in (dict(owner_id="w-16"), dict(visible=True), dict(enabled=True),
+                       dict(nonempty=True), dict(tool=True), dict(cloaked=None),
+                       dict(class_name="dialog")):
+            with self.subTest(change=change), patch.dict(helper, change), \
+                    patch.object(close, "_default_ime", return_value=17):
+                self.reject("ambiguous")
+
+    def test_default_ime_thread_is_checked(self):
+        self.ime()
+        self.b.hosts[17] = (100,91)
+        with patch.object(close, "_default_ime", return_value=17):
+            self.reject("ambiguous")
+
+    def test_final_helper_identity_matters_even_when_handle_count_is_unchanged(self):
+        self.ime()
+        with patch.object(close, "_default_ime", side_effect=[17, 17, 17, 18]):
+            self.reject("ambiguous")
+
+    def test_default_ime_cannot_hide_a_third_window(self):
+        self.ime()
+        self.b.add(19)
+        self.b.states[19]["visible"] = False
+        with patch.object(close, "_default_ime", return_value=17):
+            self.reject("ambiguous")
+
+    def test_disabled_main_at_last_read_is_never_closed(self):
+        def read():
+            if current.call_count == 3:
+                self.b.states[9]["enabled"] = False
+            return CLEAN
+        current = Mock(side_effect=read)
+        self.reject("unavailable", current)
 
     def test_late_dialog_refused(self):
         def lookup():
@@ -165,6 +282,25 @@ class CleanClose(unittest.TestCase):
         with self.assertRaises(d.TaskError) as retired:
             self.w.verify()
         self.assertEqual(retired.exception.code, "window_changed")
+
+
+    def test_process_exit_retires_all_former_windows_of_just_that_instance(self):
+        self.b.add(12)
+        self.b.add(16, pid=222)
+        rows = self.t.inventory("demo.exe")["windows"]
+        other, separate = (self.t.attach_exact(next(r["exact"] for r in rows if r["window_id"] == wid))
+                           for wid in ("w-12", "w-16"))
+        self.t.allow_foreground(other, actions=["activate"], authorized=True)
+        self.t.allow_foreground(separate, actions=["activate"], authorized=True)
+        lost = close._ProcessGone("window_changed", "original handle is signaled")
+        with patch.object(close, "_pin_process", side_effect=lost):
+            self.reject("window_changed")
+        self.assertEqual(len(self.t.grants), 1)
+        self.t.resume(inspected=True)
+        with self.assertRaises(d.TaskError) as retired:
+            other.verify()
+        self.assertEqual(retired.exception.code, "window_changed")
+        separate.verify()
 
     def test_no_implicit_close_permission(self):
         self.reject("permission", authorized=False)
