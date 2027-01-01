@@ -716,10 +716,25 @@ class DesktopTask:
         with self.timed("dll_init"):
             self.backend.__enter__()
         self.open = True
+        # A preview can bypass task.native and a bound method may predate
+        # attachment. Install the check on this adapter for the task lifetime.
+        self._control_adapter = None
+        try:
+            native = getattr(self.backend, "native", None)
+            if isinstance(native, nc.NativeControls):
+                check(native._task_owner is None, "adapter already belongs to a task", "permission")
+                native._task_owner = self._control_owner
+                self._control_adapter = native
+        except BaseException as exc:
+            self.__exit__(type(exc), exc, exc.__traceback__)
+            raise
         return self
 
     def __exit__(self, *args):
         self.open = False
+        if self._control_adapter is not None:
+            self._control_adapter._task_owner = None
+            self._control_adapter = None
         self._interruption = None
         self._last_receipt = None
         self.grants.clear()
@@ -828,6 +843,32 @@ class DesktopTask:
             grant for grant in tuple(self.grants)
             if grant[0] == "window" and grant[1][0][0] == wid)
         self._retire_action(hwnd)
+
+    def _control_owner(self, wid, pid, dispatch):
+        """Consume the exact PID/TID sample used by the adapter. Never resample a failure."""
+        self.ready()
+        hwnd = int(wid[2:])
+        bound = self.instances.get(wid)
+        check(wid not in self._retired, "retired window", "window_changed")
+        if bound:
+            check(type(pid) is int and pid == bound[2], "wrong requested process", "window_changed")
+        try:
+            _, thread = nc._check_owner(wid, pid, with_thread=True)
+        except nc._OwnerMismatch as exc:
+            if bound:
+                self._owner_changed(hwnd)
+            raise TaskError("window_changed", "window process changed") from exc
+        except (ValueError, OSError) as exc:
+            self._invalidate_observations(hwnd)
+            raise TaskError(_native_error(exc), "cannot verify control owner") from exc
+        if bound and thread != bound[4]:
+            self._owner_changed(hwnd)
+            raise TaskError("window_changed", "window thread changed")
+        if dispatch:
+            check(self.write and not self.paused and not self._unconfirmed_dispatch
+                  and not self.counts["save_pending"] and self._pending_recovery is None,
+                  "task cannot dispatch", "permission")
+        return hwnd
 
     def _owner_changed(self, hwnd):
         # Inventory-bound aliases must not be resurrected by the numeric ID.
