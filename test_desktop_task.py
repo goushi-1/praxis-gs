@@ -27,6 +27,7 @@ class Fake:
         self.opened = self.closed = 0
         self.values = ["old-1","old-2"]
         self.assets = ["asset1","asset2"]
+        self.runtime_nodes = {}
         self.fault = None
         self.native = self
 
@@ -52,6 +53,12 @@ class Fake:
     def activate(self, hwnd):
         self.active = hwnd
         return True
+
+    def control_identity(self, view, path, remaining):
+        # Independent fixture handles. Tests may replace one without changing
+        # any visible fields or the fresh snapshot's traversal order.
+        return tuple(self.runtime_nodes.setdefault((view.scope, path[:i]),
+                     (42, len(self.runtime_nodes)+1)) for i in range(len(path)+1))
 
     def snapshot(self, hwnd, depth, root, timeout):
         self.observations.append((hwnd,depth,root,timeout))

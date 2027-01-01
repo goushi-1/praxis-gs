@@ -18,6 +18,7 @@ from secrets import token_hex
 import native_controls as nc
 from background_controls import background_risk, is_virtualized, omitted_children
 from desktop_receipt import Receipt
+from desktop_identity import runtime_chain
 
 
 RECOVERY = {
@@ -636,6 +637,14 @@ class Windows:
 
     def snapshot(self, hwnd, depth, root, ms):
         return self.native._read("snapshot", self.observe, hwnd, depth, root.encode() if root else None, ms)
+
+    def control_identity(self, view, path, remaining):
+        node = view._values(path)
+        key = node["automation_id"]
+        selector = {"id": key} if key else {"name": node["name"]}
+        check((key or node["name"]) and view._find(selector) == (path,),
+              "no unique control key for a callback", "unavailable")
+        return runtime_chain(int(view.scope[0][2:]), view.scope[2], key, node["name"], remaining)
 
     def series(self, scope, mode, payload, pulse=None):
         self.native._ready()
@@ -1678,6 +1687,17 @@ class Window:
                   "no selection interface", "unsupported")
         return path, node, ref
 
+    def _callback_identity(self, view, path, remaining):
+        """A qualified ref or matching projection alone cannot survive a journal hook."""
+        read = getattr(self.backend, "control_identity", None)
+        check(callable(read), "no runtime control identity", "unavailable")
+        chain = read(view, path, remaining)
+        check(type(chain) is tuple and len(path)+1 <= len(chain) <= 65
+              and all(type(key) is tuple and 1 <= len(key) <= 128
+                      and all(type(n) is int for n in key) for key in chain)
+              and len(set(chain)) == len(chain), "unverified runtime ancestry", "unavailable")
+        return chain
+
     def perform(self, where, verb, *, mode="read", value=None, expected=None,
                 plain=False, verify=None, observe=None, timeout_ms=3000, before_send=None, local=None,
                 field_panel=None, _saving=None, expect=None):
@@ -1747,9 +1767,16 @@ class Window:
             if local is True:
                 check(eligible, "local verification requires an exact background plain edit", "unsupported")
             a = _make_action(verb, value)
-            refresh = before_send is not None and verb != "set_value" and mode != "read"
-            if refresh:
-                cutoff = time.perf_counter() + _timeout(timeout_ms)/1000
+            refresh = before_send is not None and mode != "read"
+            cutoff = time.perf_counter() + _timeout(timeout_ms)/1000 if refresh else None
+
+            def remaining():
+                if cutoff is None:
+                    return timeout_ms
+                left = math.ceil((cutoff - time.perf_counter()) * 1000)
+                check(left > 0, "callback deadline", "timeout")
+                return min(timeout_ms, left)
+
             with self._guard(headed, record) if mode!="read" else _readonly_guard(self) as guard:
                 if eligible and field_panel is None and self.hwnd in t._virtualized:
                     current = self._cached_coverage()
@@ -1768,7 +1795,7 @@ class Window:
                         if direct["status"]=="verified":
                             t.counts["background_verified"] += 1
                         return direct
-                view = self.inspect(timeout_ms=record.remaining() if expect is not None else timeout_ms)
+                view = self.inspect(timeout_ms=record.remaining() if expect is not None else remaining())
                 with t.timed("locate"):
                     path, node, ref = self._resolve(view, where, verb, value, expected, plain,
                                                     panel=field_panel is not None)
@@ -1825,30 +1852,49 @@ class Window:
                     check(local_before["value"]==expected,"text changed before dispatch","window_changed")
                     if _saving is not None:
                         _saving.proof = local_before["proof"]
+                # Bind runtime evidence before yielding. A full-text edit with a
+                # custom verifier still needs an independent pre-send field probe.
+                proof_row = probe
+                if refresh:
+                    remaining()
+                    if (proof_row is None and verb == "set_value" and node["role"] == "textfield"
+                            and getattr(self.backend, "local_fields", False) and node["automation_id"]):
+                        from desktop_series import _field_probe, _fields
+                        proof_row = _field_probe(dict(id=node["automation_id"], name=node["name"],
+                                                       role=node["role"]))
+                        local_before = _fields(self, [proof_row], before_read=remaining)[0]
+                        check(local_before["value"] == expected, "text changed before hook", "window_changed")
+                    if proof_row is None:
+                        original = self._callback_identity(view, path, remaining)
+                    remaining()
                 guard("before_send")
-                if before_send is not None:
+                if refresh:
                     before_send()
                     guard()
-                    if refresh:
-                        # A journal hook can yield to a UI update. Don't send a
-                        # stale ref, or retarget after the original view expired.
-                        check(view._current() and not t.paused, "preflight changed", "window_changed")
-                        left = math.ceil((cutoff - time.perf_counter()) * 1000)
-                        check(left > 0, "callback deadline", "timeout")
-                        fresh = self.inspect(timeout_ms=min(timeout_ms, left))
-                        guard()
-                        new_path, current, ref = self._resolve(fresh, where, verb, value, expected, plain)
-                        _require_route(current, verb, mode, value)
-                        check(new_path == path and all(
-                            view._values(path[:i], EXPECT_FIELDS) == fresh._values(path[:i], EXPECT_FIELDS)
-                            for i in range(len(path)+1)), "target changed in callback", "window_changed")
-                        view = fresh
-                    if probe is not None:
-                        check(_fields(self,[probe])[0] == local_before, "field changed in callback",
-                              "window_changed")
-                        guard()
                 if field_panel is not None:
                     field_panel._check_record(required=view._limited)
+                if refresh:
+                    # Never re-use a pre-hook ref. Re-evaluate *all* target,
+                    # ancestor, plain-text and policy preconditions before send.
+                    check(view._current() and not t.paused, "preflight changed", "window_changed")
+                    fresh = self.inspect(timeout_ms=remaining())
+                    guard()
+                    new_path, current, ref = self._resolve(
+                        fresh, where, verb, value, expected, plain, panel=field_panel is not None)
+                    _require_route(current, verb, mode, value)
+                    check(new_path == path and all(
+                        view._values(path[:i], EXPECT_FIELDS) == fresh._values(path[:i], EXPECT_FIELDS)
+                        for i in range(len(path)+1)), "target changed in callback", "window_changed")
+                    view = fresh
+                    if field_panel is not None and view._limited:
+                        check(field_panel._record is not None, "missing record identity", "unavailable")
+                    if proof_row is None:
+                        check(self._callback_identity(view, path, remaining) == original,
+                              "control or ancestor replaced", "window_changed")
+                    else:
+                        check(_fields(self, [proof_row], before_read=remaining)[0] == local_before,
+                              "field changed in callback", "window_changed")
+                    guard()
                 if expect is not None:
                     record._current()
                 else:
@@ -1858,8 +1904,7 @@ class Window:
                 check(t.write, "task is no longer writable", "permission")
                 if headed:
                     self._approved(verb)
-                if refresh:
-                    check(time.perf_counter() < cutoff, "callback deadline", "timeout")
+                remaining()
                 with t.timed("action"):
                     if expect is not None:
                         record.remaining(for_dispatch=True)
@@ -1899,12 +1944,13 @@ class Window:
                     if expect is not None:
                         record.observe(guard)
                     elif probe is not None:
-                        _confirm(self,probe,local_before,value,guard,timeout_ms,result)
+                        _confirm(self,probe,local_before,value,guard,remaining(),result)
                         if field_panel is not None:
                             field_panel._check_record(required=view._limited)
                     else:
-                        self.wait(observe or where, verified, timeout_ms=timeout_ms, _global=True)
+                        self.wait(observe or where, verified, timeout_ms=remaining(), _global=True)
                     guard()
+                    remaining()
             if expect is not None:
                 record.remaining()
             if skipped:

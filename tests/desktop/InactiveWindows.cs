@@ -28,6 +28,9 @@ class InactiveWindows {
   [DllImport(U,CharSet=CharSet.Unicode)] static extern IntPtr DispatchMessage(ref Msg m);
   [DllImport(U)] static extern bool ShowWindow(IntPtr h,int how);
   [DllImport(U)] static extern bool DestroyWindow(IntPtr h);
+  [DllImport(U)] static extern IntPtr GetWindow(IntPtr h, int cmd);
+  [DllImport(U)] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hgt, uint flags);
+  [DllImport(U)] static extern IntPtr GetDlgItem(IntPtr h, int id);
   [DllImport(U)] static extern int GetWindowTextLengthW(IntPtr h);
   [DllImport(U, EntryPoint="SetWindowLongPtrW")]
   static extern IntPtr SetEditorId(IntPtr h, int index, IntPtr value);
@@ -128,6 +131,25 @@ class InactiveWindows {
       if (msg == WM_COMMAND && (w.ToInt64() >> 16) == 0x300 && l != IntPtr.Zero && l == alternate)
         File.AppendAllText("alternate.edits", "1\n");
       if (msg == WM_TIMER && site == "A" && editors.TryGetValue(h, out editor)) {
+        if (File.Exists("gate-revise") && !File.Exists("gate-revised") && SetWindowText(editor, "external"))
+          File.WriteAllText("gate-revised", "1");
+        // Replace only our own control. Preserve the original z-order as well
+        // as the nominal ID, text, style and position.
+        if (File.Exists("gate-swap") && !File.Exists("gate-swapped")) {
+          bool box = File.Exists("gate-check");
+          int id = box ? 102 : 101;
+          IntPtr old = GetDlgItem(h, id);
+          IntPtr after = GetWindow(old, 3);
+          if (old != IntPtr.Zero && DestroyWindow(old)) {
+            IntPtr child = CreateWindowEx(0, "BUTTON", box ? "Preview" : "Count",
+              0x50010000u + (box ? BS_AUTOCHECKBOX : 0u), 10, box ? 41 : 8,
+              190, 29, h, new IntPtr(id), GetModuleHandle(null), IntPtr.Zero);
+            if (child != IntPtr.Zero && SetWindowPos(child,after,0,0,0,0,19)) {
+              buttons[child] = "replacement";
+              File.WriteAllText("gate-swapped", old.ToInt64() + "/" + child.ToInt64());
+            }
+          }
+        }
         // Keep the original EDIT alive. Only this fixture changes its own child IDs.
         const int GWLP_ID = -12;
         if (alternate == IntPtr.Zero && File.Exists("exchange")) {
