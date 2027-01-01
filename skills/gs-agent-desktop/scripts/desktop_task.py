@@ -16,7 +16,7 @@ from pathlib import Path
 from secrets import token_hex
 
 import native_controls as nc
-from background_controls import is_virtualized, omitted_children
+from background_controls import background_risk, is_virtualized, omitted_children
 from desktop_receipt import Receipt
 
 
@@ -478,10 +478,59 @@ def _conflict(reason, stage):
 POINTER_ACTIONS = frozenset(("click", "double_click", "right_click", "scroll"))
 
 
-def _require_hit(mode, verb):
+_ADVERTISED = {"click":"Click", "check":"Toggle", "uncheck":"Toggle", "select":"Select",
+               "set_value":"SetValue", "focus":"SetFocus", "expand":"Expand", "collapse":"Collapse",
+               "right_click":"RightClick", "scroll":"Scroll", "scroll_to":"ScrollTo"}
+_HELD = frozenset(("key_down", "key_up", "mouse_down", "mouse_up", "key-down", "key-up",
+                   "mouse-down", "mouse-up", "mousedown", "mouseup", "keydown", "keyup"))
+
+
+def _route(node, verb, mode, ready, value):
+    """One side-effect-free decision for reference probes and actual sends."""
+    marker = _ADVERTISED.get(verb)
+    advertised = None if marker is None or node["available_actions"] is None else marker in node["actions"]
+
+    def decision(status, code, *, supported=True, allowed=None):
+        return dict(status=status, code=code, advertised=advertised, adapter_supported=supported,
+                    window_ready=ready, policy_checked=allowed is not None, policy_allowed=allowed,
+                    native_check_pending=status=="available")
+
+    if mode == "background" and verb in ("focus", "double_click", "key"):
+        return decision("unsupported", "foreground_only", supported=False)
+    if not ready:
+        return decision("policy_denied", "input_conflict", allowed=False)
     if mode == "foreground" and verb in POINTER_ACTIONS:
-        # The reference backend cannot prove an unobstructed physical hit.
-        raise TaskError("unavailable","physical hit not verified", evidence="physical_hit_unverified")
+        return decision("insufficient_evidence", "physical_hit_unverified")
+    if type(node["role"]) is not str or not node["role"].strip():
+        return decision("insufficient_evidence", "role_unavailable")
+    if mode == "background":
+        risk = background_risk(node["role"], node["name"], node["states"], node["actions"], verb)
+        if risk:
+            return decision("policy_denied", risk, allowed=False)
+    if verb in ("check", "uncheck") and (node["role"] not in ("checkbox", "switch")
+            or {"mixed", "indeterminate"}.intersection(node["states"])):
+        return decision("insufficient_evidence", "toggle_state")
+    if marker is not None and not advertised:
+        return decision("insufficient_evidence", "action_not_advertised")
+    if mode == "background":
+        role = node["role"].lower().replace("_", "")
+        if verb == "scroll_to" and role == "treeitem":
+            # Win32 ScrollIntoView can activate its owner. The normalized
+            # role alone cannot distinguish this provider from a WPF item.
+            return decision("insufficient_evidence", "scroll_provider_unverified")
+        if (verb == "select" and "collapsed" in node["states"]
+                and not (role == "treeitem" and node["name"] == value)):
+            return decision("insufficient_evidence", "selection_route_unverified")
+    return decision("available", "preflight_only", allowed=True)
+
+
+def _require_route(node, verb, mode, value):
+    # _watch already checked the current foreground, and continues to do so.
+    route = _route(node, verb, mode, True, value)
+    if route["status"] != "available":
+        code = route["status"]
+        raise TaskError("unavailable" if code=="insufficient_evidence" else code,
+                        "reference route refused before dispatch", evidence=route["code"], route=route)
 
 
 def _make_action(verb, value):
@@ -498,6 +547,8 @@ def _make_action(verb, value):
     elif verb == "key":
         check(type(value) is str, "use a single key combination")
         *mods, key = value.lower().split("+")
+        check(not (key == "escape" and {"ctrl", "shift"}.issubset(mods)),
+              "system shortcut", "policy_denied", evidence="blocked_shortcut")
         check(len(mods)==len(set(mods)) and set(mods) <= {"ctrl","shift","alt"}
               and re.fullmatch(r"[a-z0-9]|enter|escape|space|tab|up|down|left|right|home|end|f2", key)
               and not ("alt" in mods and key in {"tab","escape","space"}), "invalid application key")
@@ -1522,8 +1573,11 @@ class Window:
                     plain=False, timeout_ms=3000, field_panel=None, batch=None):
         """Read-only preflight for one explicit route. Never grant, activate, send or switch."""
         def result(status, code, **details):
+            facts = dict(advertised=None, adapter_supported=None, policy_checked=False,
+                         policy_allowed=None, window_ready=None, native_check_pending=False)
+            facts.update(details)
             return dict(status=status, code=code, mode=mode, probe_delivery="not_sent",
-                        delivery="unknown" if status=="unknown" else "not_sent", **details)
+                        delivery="unknown" if status=="unknown" else "not_sent", **facts)
 
         try:
             task = self.task
@@ -1537,11 +1591,10 @@ class Window:
                 return result("unsupported", "mode")
             if mode != "read" and not task.write:
                 return result("permission", "write_required")
-            if verb in ("key_down", "key_up", "mouse_down", "mouse_up", "key-down", "key-up",
-                        "mouse-down", "mouse-up", "mousedown", "mouseup", "keydown", "keyup"):
-                return result("policy_denied", "held_input")
+            if type(verb) is str and verb in _HELD:
+                return result("policy_denied", "held_input", policy_checked=True, policy_allowed=False)
             if type(verb) is not str or verb not in KINDS:
-                return result("unsupported", "verb")
+                return result("unsupported", "verb", adapter_supported=False)
             if mode == "foreground":
                 self._approved(verb)
                 if field_panel is not None:
@@ -1562,30 +1615,19 @@ class Window:
                 _, node, _ = self._resolve(view, where, verb, value, expected, plain)
             if mode == "read":
                 return result("planned", "preview_only")
-            if mode == "background" and verb in ("focus", "double_click", "key"):
-                return result("unsupported", "foreground_only")
-            if mode == "background" and verb == "select" and {"collapsed", "haspopup"} <= set(node["states"]):
-                return result("unsupported", "popup")
             if batch is None:
                 front = self.backend.front()
                 check(time.monotonic() <= end, "preflight deadline", "timeout")
             else:
                 front = view._context[0]
-            if not front or (front == self.hwnd) != (mode == "foreground"):
-                if batch is None:
-                    self.task._invalidate_observations()
-                return result("policy_denied", "input_conflict")
-            _require_hit(mode, verb)
-            actions = {"click":"Click", "check":"Toggle", "uncheck":"Toggle", "select":"Select",
-                       "set_value":"SetValue", "focus":"SetFocus", "expand":"Expand", "collapse":"Collapse",
-                       "right_click":"RightClick", "scroll":"Scroll", "scroll_to":"ScrollTo"}
-            if verb in ("check", "uncheck") and (node["role"] not in ("checkbox", "switch")
-                    or {"mixed", "indeterminate"}.intersection(node["states"])):
-                return result("insufficient_evidence", "toggle_state")
-            if verb != "key" and actions[verb] not in node["actions"]:
-                return result("insufficient_evidence", "action_not_advertised")
-            return result("available", "preflight_only", observation=view.observation,
-                          requires_verifier=verb in ("click", "right_click", "scroll", "scroll_to", "key"))
+            ready = bool(front) and (front == self.hwnd) == (mode == "foreground")
+            route = _route(node, verb, mode, ready, value)
+            if not ready and batch is None:
+                task._invalidate_observations()
+            if route["status"] == "available":
+                route.update(observation=view.observation,
+                             requires_verifier=verb in ("click", "right_click", "scroll", "scroll_to", "key"))
+            return result(**route)
         except (ValueError, OSError, KeyError, TypeError, AttributeError, C.ArgumentError) as exc:
             code = _native_error(exc) if isinstance(exc, (ValueError, OSError)) else "unavailable"
             if batch is not None and code == "window_changed":
@@ -1593,6 +1635,8 @@ class Window:
                 task.paused = True
                 raise
             if isinstance(exc, TaskError) and "evidence" in exc.info:
+                if code == "policy_denied":
+                    return result(code, exc.info["evidence"], policy_checked=True, policy_allowed=False)
                 return result("insufficient_evidence", exc.info["evidence"])
             status = {"permission":"permission", "policy_denied":"policy_denied", "unknown":"unknown",
                       "input_conflict":"policy_denied", "unsupported":"unsupported"}.get(code)
@@ -1676,6 +1720,8 @@ class Window:
             check(mode in {"read","background","foreground"}, "choose one operating mode")
             View._validate(where)
             check(mode=="read" or (t.write and not t.paused), "read-only or paused task", "permission")
+            check(not (type(verb) is str and verb in _HELD), "held input is forbidden",
+                  "policy_denied", evidence="held_input")
             if expect is not None:
                 check(record is not None and verify is None and before_send is None and local is None
                       and field_panel is None and _saving is None and not t.counts["save_pending"],
@@ -1701,6 +1747,9 @@ class Window:
             if local is True:
                 check(eligible, "local verification requires an exact background plain edit", "unsupported")
             a = _make_action(verb, value)
+            refresh = before_send is not None and verb != "set_value" and mode != "read"
+            if refresh:
+                cutoff = time.perf_counter() + _timeout(timeout_ms)/1000
             with self._guard(headed, record) if mode!="read" else _readonly_guard(self) as guard:
                 if eligible and field_panel is None and self.hwnd in t._virtualized:
                     current = self._cached_coverage()
@@ -1738,15 +1787,11 @@ class Window:
                                 guard()
                                 record.remaining()
                             return dict(status="already", delivery="not_sent")
+                    if mode != "read":
+                        _require_route(node, verb, mode, value)
                     if headed and verb in POINTER_ACTIONS:
                         check(node["bounds"] is not None and _inside(node["bounds"],view._values(())["bounds"]),
                               "foreground pointer target outside the observed window", "unavailable")
-                    if verb in ("focus","double_click","key") and mode=="background":
-                        raise TaskError("unsupported","requires explicit foreground mode")
-                    if (mode=="background" and verb=="select" and "collapsed" in node["states"]
-                            and "haspopup" in node["states"]):
-                        raise TaskError("unsupported","collapsed popup may require foreground interaction")
-                    _require_hit(mode, verb)
                     if _saving is not None:
                         check(_saving.win is self and node["id"] == _saving.probe["id"]
                               and node["role"]=="textfield" and "SetValue" in node["actions"],
@@ -1784,6 +1829,20 @@ class Window:
                 if before_send is not None:
                     before_send()
                     guard()
+                    if refresh:
+                        # A journal hook can yield to a UI update. Don't send a
+                        # stale ref, or retarget after the original view expired.
+                        check(view._current() and not t.paused, "preflight changed", "window_changed")
+                        left = math.ceil((cutoff - time.perf_counter()) * 1000)
+                        check(left > 0, "callback deadline", "timeout")
+                        fresh = self.inspect(timeout_ms=min(timeout_ms, left))
+                        guard()
+                        new_path, current, ref = self._resolve(fresh, where, verb, value, expected, plain)
+                        _require_route(current, verb, mode, value)
+                        check(new_path == path and all(
+                            view._values(path[:i], EXPECT_FIELDS) == fresh._values(path[:i], EXPECT_FIELDS)
+                            for i in range(len(path)+1)), "target changed in callback", "window_changed")
+                        view = fresh
                     if probe is not None:
                         check(_fields(self,[probe])[0] == local_before, "field changed in callback",
                               "window_changed")
@@ -1797,6 +1856,10 @@ class Window:
                 guard("dispatch")
                 check(view._current() and not t.paused, "preflight changed", "window_changed")
                 check(t.write, "task is no longer writable", "permission")
+                if headed:
+                    self._approved(verb)
+                if refresh:
+                    check(time.perf_counter() < cutoff, "callback deadline", "timeout")
                 with t.timed("action"):
                     if expect is not None:
                         record.remaining(for_dispatch=True)

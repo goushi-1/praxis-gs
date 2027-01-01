@@ -116,6 +116,9 @@ class InactiveWindows {
       }
     }
     if (sites.TryGetValue(h, out site)) {
+      // A drop-down may close before the next read. Count the notification itself.
+      if (msg == WM_COMMAND && (w.ToInt64() & 65535) == 125 && (w.ToInt64() >> 16) == 7)
+        File.AppendAllText(site + ".events", "dropdown\n");
       IntPtr editor;
       if (msg == WM_COMMAND && (w.ToInt64() >> 16) == 0x300 &&
           editors.TryGetValue(h, out editor) && editor == l) {
@@ -210,6 +213,11 @@ class InactiveWindows {
                                  190, 29, h, new IntPtr(ids[j]), module, IntPtr.Zero);
         if (ctl == IntPtr.Zero) return 4;
         buttons.Add(ctl, site + "-" + names[j] + (ids[j] == 107 ? "-" + j : ""));
+      }
+      if (Array.IndexOf(args, "--popup") >= 0) {
+        IntPtr popup = CreateWindowEx(0, "COMBOBOX", "", 0x50210003u, 10, 524, 190, 96,
+                                      h, new IntPtr(125), module, IntPtr.Zero);
+        if (popup == IntPtr.Zero) return 16;
       }
       if (Array.IndexOf(args, "--plain-editor") >= 0) {
         IntPtr field = CreateWindowEx(0, "EDIT", "baseline", 0x50810080u, 10, 524, 190, 22,
