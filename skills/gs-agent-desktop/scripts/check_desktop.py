@@ -13,6 +13,8 @@ import desktop_task as desktop
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
+    for name in ("version", "permissions", "status"):
+        mode.add_argument("--"+name, dest="query", action="store_const", const=name)
     mode.add_argument("--list-displays", action="store_true")
     mode.add_argument("--exact-windows", metavar="APP.EXE")
     mode.add_argument("--list-apps", action="store_true", help="processes in the current Windows session")
@@ -42,7 +44,9 @@ def main(argv=None):
     try:
         with desktop.DesktopTask() as task:
             report.update(abi=7, sha256=desktop.nc.BUNDLED_SHA256)
-            if inventory:
+            if args.query:
+                report.update(command=args.query, data=getattr(task, args.query)())
+            elif inventory:
                 data = task.inventory(args.app if args.diagnose_app is None else args.diagnose_app,
                                       pid=args.pid, tray=tray, titles=args.titles,
                                       timeout_ms=5000 if args.timeout_ms is None else args.timeout_ms)

@@ -843,6 +843,21 @@ class DesktopTask:
     def ready(self):
         check(self.open and self.owner is threading.current_thread(), "use the live task on its owning thread")
 
+    def version(self):
+        """Return the pinned runtime version read from the installed DLL."""
+        from desktop_runtime import diagnose
+        return diagnose(self, "version")
+
+    def permissions(self):
+        """Probe this process without requesting grants or reading a target."""
+        from desktop_runtime import diagnose
+        return diagnose(self, "permissions")
+
+    def status(self):
+        """Current task only. No external session, titles, text or stored refs."""
+        from desktop_runtime import diagnose
+        return diagnose(self, "status")
+
     def metrics(self):
         def describe(v):
             a = sorted(v)

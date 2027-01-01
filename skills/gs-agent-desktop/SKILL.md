@@ -7,6 +7,8 @@ description: "Windows 桌面自动化、运行应用和窗口枚举、隐藏与�
 
 ## 安装后直接使用
 
+在需要核对安装或排查权限时，运行 `python -I -B scripts/check_desktop.py --status`。也可单独查询 `--version` 或 `--permissions`。在任务内调用 `task.status()` 才能看见该任务自己的暂停、未决和保存状态。详见[本机运行诊断](references/runtime.md)。
+
 应用已经运行但找不到主窗口时，先用 `python -I -B scripts/check_desktop.py --diagnose-app Demo.exe`，将示例替换为已知 EXE 名。名称不明时使用 `--list-apps`，需要跨应用检查顶层窗口时使用 `--list-windows`。按[应用与主窗口诊断](references/window-inventory.md)核对进程、可见性和归属。空列表不能作为重启、点托盘或抢焦点的理由。
 
 已有实例优先用 `task.attach_running` 只读附加。未指定窗口 ID 时，附加前按原范围复查唯一性。任务已授权启动可信的本地 EXE 时，使用[应用启动与重定位](references/application-lifecycle.md)中的 `task.launch`。单实例转交需要单独核实已驻留的进程。窗口重建前记录独立文档标识，重建后显式重新定位，排除已见与旧窗共存的窗口。接管或结果未知时停止，禁止自动重启或沿用旧授权。
