@@ -124,6 +124,28 @@ class CleanClose(unittest.TestCase):
     def test_last_thread_change_retires_alias_even_after_recovery(self):
         self._last_owner_check((100, 91))
 
+    def test_last_enumeration_sees_thread_change_before_timeout(self):
+        src = object.__new__(fixture.inv._Win32)
+        src.callback = getattr(fixture.C, "WINFUNCTYPE", fixture.C.CFUNCTYPE)(
+            fixture.C.c_int, fixture.C.c_void_p, fixture.C.c_ssize_t)
+        src.owner_thread = Mock(return_value=(100, 91))
+        def walk(visit, arg):
+            visit(9,0)
+            raise TimeoutError("incomplete enumeration")
+        src.enumerate = walk
+        count = 0
+        def document():
+            nonlocal count
+            count += 1
+            if count == 3:
+                self.b.handles = src.handles
+            return CLEAN
+        self.reject("timeout", document)
+        self.assertIn("w-9", self.t._retired)
+        self.assertEqual(self.released, 1)
+        with self.assertRaises(d.TaskError):
+            self.w.verify()
+
     def test_last_missing_owner_stops_close_without_replacement_proof(self):
         count = 0
         def document():

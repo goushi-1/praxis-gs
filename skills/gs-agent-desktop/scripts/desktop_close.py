@@ -2,7 +2,7 @@
 from contextlib import contextmanager, nullcontext
 import ctypes as C
 
-from desktop_inventory import _Win32, _function, _provider, _retire, _same_token, _win_error
+from desktop_inventory import _Win32, _function, _handles, _provider, _retire, _same_token, _win_error
 from desktop_lifecycle import _Watch, _state
 from desktop_task import TaskError, _exclusive, _native_error, check
 
@@ -113,10 +113,7 @@ def close_app(w, mode, authorized, document_state, timeout_ms):
             source = _provider(task)
             w.verify()
             check(w.backend.window_title(w.hwnd) == w.title, "document changed", "window_changed")
-            owners = source.handles({w.scope[2]}, {w.hwnd}, watch.remaining)
-            pair = owners.get(w.hwnd)
-            if type(pair) is tuple and len(pair) == 2:
-                task._check_snapshot_owner(w.scope[0], dict(id=w.scope[0], pid=pair[0], thread_id=pair[1]))
+            owners = _handles(task, source, {w.scope[2]}, {w.hwnd}, watch.remaining)
             check(owners == {w.hwnd: (w.scope[2], w.scope[4])},
                   "application window set changed", "window_changed")
             if exited():
