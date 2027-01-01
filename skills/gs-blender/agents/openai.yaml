@@ -1,0 +1,4 @@
+interface:
+  display_name: "gs-Blender"
+  short_description: "检索 Blender 离线手册与 Python API，按实际版本验证场景和插件"
+  default_prompt: "用 $gs-blender 核对目标版本和操作上下文，查找对应的 Blender 资料，给出实现方法和能发现误改的验证步骤。"

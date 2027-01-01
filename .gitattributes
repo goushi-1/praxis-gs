@@ -1,4 +1,7 @@
 * text=auto eol=lf
+skills/gs-blender/references/upstream/pages.json.gz binary
+skills/gs-blender/references/upstream/LICENSE-* -text
+skills/gs-blender/references/upstream/NOTICE -text
 skills/gs-agent-desktop/bin/windows-x64/*.dll binary
 skills/gs-agent-desktop/bin/windows-x64/COPYRIGHT-library.html linguist-vendored
 skills/gs-agent-desktop/bin/windows-x64/THIRD-PARTY-NOTICES.txt linguist-vendored

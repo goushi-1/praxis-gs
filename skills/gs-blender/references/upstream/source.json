@@ -1,0 +1,13 @@
+{
+  "source": "https://github.com/LevyBytes/AI-SKILL-blender",
+  "commit": "8b2d659fa198fdedde9dffbfc5c4e64f26c1dd8f",
+  "blender": "5.1",
+  "entries": 15083,
+  "examples": 28,
+  "sha256": "6f7d5775d3bbd96be9d120672db012bb80ebc43891a7e2b472d14ab0bb79dbfe",
+  "notices": {
+    "LICENSE-MIT": "c5224c92870725a5d8211889eb85ea3a64d46705f4c9acf06c26835303f95435",
+    "LICENSE-APACHE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+    "NOTICE": "77af7d359d511a02ce2cae30168b799a46bca18e95dc0442ccd93a60893cc01c"
+  }
+}

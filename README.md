@@ -9,11 +9,21 @@ Praxis GS 是一个可按需安装的 Agent 技能库。每个 Skill 面向一�
 | Skill | 调用 | 适用范围 |
 | --- | --- | --- |
 | [gs-Artifex](skills/gs-artifex/SKILL.md) | `$gs-artifex` | 跨媒介创作、工具选择、画面诊断、制作与交付检查 |
+| [gs-Blender](skills/gs-blender/SKILL.md) | `$gs-blender` | 离线查询 Blender 手册与 Python API，按版本验证场景、节点、动画和插件 |
 | [gs-Code to Video](skills/gs-code-to-video/SKILL.md) | `$gs-code-to-video` | 代码动画、分镜计时、音画同步、渲染与成片检查 |
 | [gs-Lean Code](skills/gs-lean-code/SKILL.md) | `$gs-lean-code` | 代码骨架、命令行设计、精简实现、重构对照与验收 |
 | [gs-Technique Study](skills/gs-technique-study/SKILL.md) | `$gs-technique-study` | 技术调研、案例拆解、技能评估、方案访谈与决策记录 |
 | [gs-Scroll Story](skills/gs-scroll-story/SKILL.md) | `$gs-scroll-story` | 可逆滚动、跨镜定位、文案同步与媒体降级 |
 | [gs-agent desktop](skills/gs-agent-desktop/SKILL.md) | `$gs-agent-desktop` | Windows 多窗口后台操作、Electron 编辑、画布检查和保存验证 |
+
+## gs-Blender
+
+选择创作方法和跨软件交付可用 `gs-artifex`。查 Blender 的具体命令、参数与数据关系可单独安装 `gs-blender`。它包含按版本固定的离线资料，检索只需 Python 3.11+ 标准库。安装技能不会安装或更改 Blender、插件或 MCP。
+
+- `$gs-blender 我只想给两个实例中的一个换材质，保留共享网格。核对材质槽和节点组，列出复开时的检查项。`
+- `$gs-blender 核对这个版本的动作槽和关键帧写入方法，找出帧值不变的最小原因。`
+
+[技能入口](skills/gs-blender/SKILL.md) · [实践记录](skills/gs-blender/references/practice.md) · [资料与许可](skills/gs-blender/references/sources.md) · [更新与复核](tools/blender-update.md)
 
 ## gs-agent desktop
 
