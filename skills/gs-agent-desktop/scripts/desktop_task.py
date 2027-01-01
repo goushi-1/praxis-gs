@@ -608,6 +608,22 @@ class Windows:
         return self.native._read("execute_by_ref", self.action, ref.encode(), C.byref(a), (2 if a.kind in (0,1,2,12,14) else 1) if headed else 0, 0)
 
 
+class _ObservedAdapter:
+    """Give injected providers the same window-list boundary as NativeControls."""
+    def __init__(self, task, native):
+        self._task = task
+        self._native = native
+
+    def __getattr__(self, name):
+        return getattr(self._native, name)
+
+    def windows(self, *args, **kwargs):
+        self._task.ready()
+        rows = self._native.windows(*args, **kwargs)
+        self._task._note_windows((row["window_id"], row["pid"]) for row in rows)
+        return rows
+
+
 class DesktopTask:
     """Own one native adapter for a single task. All operation modes are explicit."""
     def __init__(self, *, write=False, backend=None, startup_ms=None):
@@ -692,6 +708,18 @@ class DesktopTask:
         self.owner = threading.current_thread()
         with self.timed("dll_init"):
             self.backend.__enter__()
+        try:
+            native = getattr(self.backend, "native", None)
+            if isinstance(native, nc.NativeControls):
+                # Keep the actual adapter and its ABI. Even a previously bound
+                # windows() method must consult the task's *current* tickets.
+                native._window_observers.add(self._note_windows)
+                self._adapter = native
+            else:
+                self._adapter = _ObservedAdapter(self, native)
+        except BaseException as exc:
+            self.backend.__exit__(type(exc), exc, exc.__traceback__)
+            raise
         self.open = True
         return self
 
@@ -702,6 +730,9 @@ class DesktopTask:
         self.grants.clear()
         self._foreground_limits.clear()
         self._document_tracks.clear()
+        if isinstance(self._adapter, nc.NativeControls):
+            self._adapter._window_observers.discard(self._note_windows)
+        self._adapter = None
         self._last_launch = None
         self._invalidate_observations()
         self._windows.clear()
@@ -716,7 +747,7 @@ class DesktopTask:
         self.ready()
         check(self.write and not self.paused, "raw adapter access requires a live write task", "permission")
         self._invalidate_observations()
-        return self.backend.native
+        return self._adapter
 
     def ready(self):
         check(self.open and self.owner is threading.current_thread(), "use the live task on its owning thread")
@@ -790,8 +821,7 @@ class DesktopTask:
             if receipt and receipt.identity[0][1].casefold() == app.casefold():
                 watched.add(receipt.identity[0][0])
         try:
-            rows = self.backend.native.windows(app, exact=True) if exact else self.backend.native.windows(app)
-            self._note_windows((r["window_id"], r["pid"]) for r in rows)
+            rows = self._adapter.windows(app, exact=True) if exact else self._adapter.windows(app)
             listed = {r["window_id"] for r in rows}
             check(len(listed) == len(rows), "duplicate exact window", "ambiguous")
         except (ValueError, OSError):

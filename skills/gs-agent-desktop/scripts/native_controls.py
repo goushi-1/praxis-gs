@@ -290,6 +290,7 @@ class NativeControls:
         self.path = BUNDLED_DLL if dll is None else dll
         self._window_digest = BUNDLED_SHA256 if dll is None else None
         self.handle = None
+        self._window_observers = set()
 
     @classmethod
     def from_window_build(cls, dll, *, sha256):
@@ -468,7 +469,12 @@ class NativeControls:
         def decode(item):
             return _decode_window(item, app, exact=exact)
 
-        return self._list("windows", fetch, (app.encode() if app else None, False), count, get, free, decode)
+        rows = self._list("windows", fetch, (app.encode() if app else None, False), count, get, free, decode)
+        # Only publish successfully decoded lists, after releasing borrowed
+        # memory and before the caller can filter or modify its copy.
+        for observe in tuple(self._window_observers):
+            observe((row["window_id"], row["pid"]) for row in rows)
+        return rows
 
     def controls(self, window, app, *, expected_pid):
         """Return button and checkbox labels from a fresh scoped snapshot, never reusable refs."""

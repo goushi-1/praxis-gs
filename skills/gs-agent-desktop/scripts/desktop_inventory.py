@@ -393,8 +393,7 @@ def inventory(task, app, pid, tray, titles, timeout_ms):
                   if r["pid"] in processes or selected(r["app"], r["pid"])}
         budget()
         exact = {}
-        native_rows = task.backend.native.windows(app, exact=True)
-        task._note_windows((r["window_id"], r["pid"]) for r in native_rows)
+        native_rows = task._adapter.windows(app, exact=True)
         for r in native_rows:
             if selected(r["app"], r["pid"]):
                 hwnd = int(r["window_id"][2:])

@@ -296,8 +296,10 @@ def launch(task, executable, title, authorized, handoff, timeout):
     watch = _Watch(task, timeout)
     result = dict(dispatch_started=False, delivery="not_sent", arrival=None, window_verified=False,
                   recheck_before_retry=False)
+    entered = False
     try:
         with task.timed("launch"), _exclusive(), watch:
+            entered = True
             source = _provider(task)
             with _pin(source, path) as verify:
                 before = _inventory(watch, path)
@@ -360,15 +362,25 @@ def launch(task, executable, title, authorized, handoff, timeout):
         code = _native_error(exc)
         if isinstance(exc, nc.NativeFailure) and exc.rc == -7:
             code = "unavailable"  # No observed window. The process may have been started.
+        stage = watch.stage
         if watch.signal:
             code = "input_conflict"
-            result["conflict_reason"] = watch.signal["first"][0]
-        result.update(code=code, stage=watch.stage)
+            result["conflict_reason"], stage = watch.signal["first"]
+        elif (isinstance(exc, TaskError) and code == "input_conflict"
+              and not entered and exc.info.get("stage") == "entry"
+              and exc.info.get("conflict_reason") in ("writer_busy", "writer_abandoned")):
+            # The writer guard runs before the input monitor. Preserve its
+            # diagnosis without copying backend text or revising delivery.
+            result["conflict_reason"] = exc.info["conflict_reason"]
+            stage = "entry"
+        result.update(code=code, stage=stage)
         task._last_launch = result
         if not isinstance(exc, Exception):
             raise
         error = TaskError(code, "launch did not establish the requested window", launch=dict(result),
                           delivery=result["delivery"], recheck_before_retry=result["recheck_before_retry"])
+        if "conflict_reason" in result:
+            error.info.update(conflict_reason=result["conflict_reason"], stage=result["stage"])
         if result["delivery"] == "unknown":
             error.info["recovery"] = "Inspect the running application. Do not launch again or resume this task."
         raise error from None

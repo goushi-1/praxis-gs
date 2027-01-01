@@ -158,6 +158,135 @@ class LifecycleReview(unittest.TestCase):
         self.refuse("window_changed",w.verify)
         self.assertFalse(self.backend.invocations)
 
+    def native_sibling(self, *, exact, retained=False, global_list=False):
+        query = self.task.native.windows if retained else None
+        w, ticket = self.record()
+        self.backend.add(10)
+        if query is None:
+            query = self.task.native.windows
+        app = None if global_list else "demo.exe"
+        start = len(self.backend.calls)
+        rows = query(app, exact=exact)
+        self.assertEqual(self.backend.calls[start:], [("windows", app)])
+        self.assertEqual({(r["window_id"], r["pid"]) for r in rows}, {("w-9", 100), ("w-10", 100)})
+        # The caller's copy is mutable. It cannot erase the evidence in a ticket.
+        rows[1]["window_id"] = "w-99"
+        rows.clear()
+        self.exclude(w, ticket)
+
+    def test_native_ordinary_list_excludes_known_view_before_document_read(self):
+        self.native_sibling(exact=False)
+
+    def test_native_exact_list_excludes_known_view_before_document_read(self):
+        self.native_sibling(exact=True)
+
+    def test_native_bound_method_retained_before_ticket(self):
+        self.native_sibling(exact=False, retained=True)
+
+    def test_native_retained_global_exact_query(self):
+        self.native_sibling(exact=True, retained=True, global_list=True)
+
+    def test_native_list_notifies_all_live_tickets(self):
+        adapter = self.task.native
+        w, first = self.record()
+        second = w.track_document(DOC, expected="old-1")
+        self.backend.add(10)
+        adapter.windows("demo.exe", exact=True)
+        self.exclude(w, first)
+        with patch.object(self.backend, "snapshot", wraps=self.backend.snapshot) as read:
+            self.refuse("timeout", lambda:second.relocate(timeout_ms=350))
+            read.assert_not_called()
+        self.refuse("permission", second.relocate)
+
+    def test_native_filtered_list_can_omit_a_still_existing_original(self):
+        w, ticket = self.record()
+        ten = self.backend.add(10)
+        with patch.object(self.backend, "windows", return_value=[ten]):
+            self.task.native.windows("demo.exe")
+        self.exclude(w, ticket)
+
+    def test_native_sibling_does_not_hide_real_rebuild_or_transfer_grants(self):
+        adapter = self.task.native
+        w, ticket = self.record()
+        self.backend.add(10)
+        adapter.windows("demo.exe")
+        self.backend.remove(9)
+        self.backend.add(11)
+        adapter.windows(None, exact=True)
+        with patch.object(self.backend, "snapshot", wraps=self.backend.snapshot) as read:
+            fresh = ticket.relocate()
+        self.assertEqual([call.args[0] for call in read.call_args_list], [11, 11])
+        self.assertEqual(fresh.hwnd, 11)
+        self.refuse("permission", lambda:fresh._approved("activate"))
+        self.refuse("window_changed", w.verify)
+        self.refuse("permission", ticket.relocate)
+        self.assertFalse(self.backend.invocations)
+
+    def test_native_unrelated_pid_does_not_exclude_new_handle(self):
+        _, ticket = self.record()
+        self.backend.add(11, pid=200)
+        self.task.native.windows(None, exact=True)
+        self.backend.remove(11)
+        self.backend.remove(9)
+        self.backend.add(11)
+        self.assertEqual(ticket.relocate().hwnd, 11)
+        self.assertFalse(self.backend.invocations)
+
+    def test_bundled_list_notifies_after_free_and_detaches_at_exit(self):
+        from test_desktop_readonly import Lists
+        fixture = Lists()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        api = fixture.api
+        b = Application()
+        b.native = api
+        w = d.nc._Window(b"w-10", b"fixture", b"demo.exe", 100, (0, 0, 300, 200), True, False)
+        item = d.nc._ExactWindow(2, 96, w, b"windows-proc-v1:0:200", True)
+        fixture.feed("windows_exact", "exact_window", [item])
+        released = fixture.lib.ad_exact_window_list_free
+        observed = []
+        class Ticket:
+            pid = 100
+            def observe(self, ids):
+                observed.append((released.call_count, ids))
+        with d.DesktopTask(backend=b, write=True) as task:
+            native = task.native
+            self.assertIs(native, api)
+            ticket = Ticket()
+            task._document_tracks.add(ticket)
+            native.windows("demo.exe")
+            b.native.windows(None, exact=True)
+            self.assertEqual(observed, [(1, {"w-10"}), (2, {"w-10"})])
+            with patch.object(ticket, "observe", side_effect=OSError("observer")):
+                with self.assertRaisesRegex(OSError, "observer"):
+                    native.windows("demo.exe")
+            self.assertEqual(released.call_count, 3)
+            item.version = 0
+            with self.assertRaisesRegex(ValueError, "incompatible"):
+                native.windows("demo.exe")
+            self.assertEqual(released.call_count, 4)
+        item.version = 2
+        api.windows("demo.exe")
+        self.assertEqual(released.call_count, 5)
+        self.assertEqual(len(observed), 2)
+        self.assertFalse(api._window_observers)
+
+    def test_failed_adapter_registration_closes_provider(self):
+        class Broken:
+            def __enter__(self):
+                self.closed = False
+            @property
+            def native(self):
+                raise OSError("cannot attach observer")
+            def __exit__(self, *args):
+                self.closed = True
+
+        provider = Broken()
+        with self.assertRaisesRegex(OSError, "cannot attach observer"):
+            with d.DesktopTask(backend=provider):
+                self.fail("missing native adapter")
+        self.assertTrue(provider.closed)
+
     def test_sibling_seen_while_reading_marker(self):
         original = self.backend.snapshot
         def concurrent(*args):

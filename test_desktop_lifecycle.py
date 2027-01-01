@@ -517,6 +517,80 @@ class Lifecycle(unittest.TestCase):
         self.assertTrue(self.t.paused)
         self.assertFalse(self.b.invocations)
 
+    def assert_launch_conflict(self, info, reason, stage, sent):
+        launch = self.t.last_launch()
+        self.assertEqual(info["launch"], launch)
+        for evidence in (info, launch):
+            self.assertEqual(evidence["code"], "input_conflict")
+            self.assertEqual((evidence.get("conflict_reason"), evidence.get("stage")), (reason, stage))
+            self.assertEqual(evidence["delivery"], "unknown" if sent else "not_sent")
+            self.assertEqual(evidence["recheck_before_retry"], sent)
+        self.assertEqual(launch["dispatch_started"], sent)
+        self.assertTrue(self.t.paused)
+        self.assertEqual(self.t.counts["launch_calls"], int(sent))
+        self.assertEqual(len(self.b.invocations), int(sent))
+        self.assertEqual(self.t._launch_pending, sent)
+        if sent:
+            self.t.resume(inspected=True)
+            self.assertTrue(self.t.paused and self.t._unconfirmed_dispatch)
+            self.fail_with("permission", self.launch)
+            self.assertEqual(len(self.b.invocations), 1)
+
+    def test_writer_contention_keeps_entry_diagnosis_and_invalidates_view(self):
+        view = self.attach().inspect()
+        before = self.b.front(), self.b.input_tick()
+        with d._exclusive():
+            info = self.fail_with("input_conflict", self.launch)
+        self.assert_launch_conflict(info, "writer_busy", "entry", False)
+        self.assertEqual(before, (self.b.front(), self.b.input_tick()))
+        self.assertFalse(view._current())
+        self.prepare.assert_not_called()
+        self.t.resume(inspected=True)
+        self.assertEqual(self.launch().hwnd, 9)
+        self.assertNotIn("conflict_reason", self.t.last_launch())
+        self.assertFalse(self.b.invocations)
+
+    def test_abandoned_writer_keeps_separate_reason_without_extra_fields(self):
+        conflict = d.TaskError("input_conflict", "private detail", stage="entry",
+                               conflict_reason="writer_abandoned", detail="private detail")
+        with patch.object(life, "_exclusive", side_effect=conflict):
+            info = self.fail_with("input_conflict", self.launch)
+        self.assert_launch_conflict(info, "writer_abandoned", "entry", False)
+        self.assertNotIn("private detail", str(info))
+        self.prepare.assert_not_called()
+
+    def test_tick_wrap_at_preflight_still_pauses_before_native(self):
+        self.b.empty()
+        self.b.tick = 0xffffffff
+        def changed(native):
+            self.b.tick = 0
+            return self.b.launch
+        self.prepare.side_effect = changed
+        self.assert_launch_conflict(self.fail_with("input_conflict", self.launch),
+                                    "input_changed", "preflight", False)
+
+    def test_foreground_during_launcher_retains_delivery_barrier_and_cause(self):
+        self.b.empty()
+        def moved():
+            self.b.active += 1
+            return self.b.add(11)
+        self.b.outcome = moved
+        self.assert_launch_conflict(self.fail_with("input_conflict", self.launch),
+                                    "foreground_changed", "native_launch", True)
+
+    def test_delayed_lock_error_cannot_relabel_a_dispatched_call_as_entry(self):
+        self.b.empty()
+        def late():
+            raise d.TaskError("input_conflict", "private detail",
+                              conflict_reason="writer_busy", stage="entry")
+        self.b.outcome = late
+        info = self.fail_with("input_conflict", self.launch)
+        self.assertEqual(info["delivery"], "unknown")
+        self.assertEqual(info["launch"]["stage"], "native_launch")
+        self.assertNotIn("conflict_reason", info["launch"])
+        self.assertTrue(self.t.paused and self.t._launch_pending)
+        self.assertEqual(len(self.b.invocations), 1)
+
     def test_preflight_takeover_invalidates_old_view_without_starting(self):
         v = self.attach().inspect()
         self.b.empty()
