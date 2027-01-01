@@ -24,6 +24,7 @@ class AdapterEvidence(unittest.TestCase):
         self.t = self.enterContext(d.DesktopTask(write=True, backend=b))
         self.prebound = self.t.native.raster_target
         self.saved_controls = self.t.native.controls
+        self.held_scroll = self.t.native.raster_scroll
         self.record = self.t.inventory("demo.exe")["windows"][0]["exact"]
         self.w = self.t.attach_exact(self.record)
         self.alias = self.t.attach_exact(self.record, depth=23)
@@ -83,6 +84,173 @@ class AdapterEvidence(unittest.TestCase):
         self.assertEqual(seen, [(9, item) for item in samples+[pair]])
         self.assertEqual(self.api._read.call_count, int(after))
         self.revoked()
+
+    def _held_scroll(self, change=None, *, later=False):
+        # Only _read spans the adapter boundary. Keep its real arguments and
+        # count the nonzero write op separately from the read-only query.
+        calls = []
+        target = nc._public_target(self.frame)["target"]
+
+        def observe(cmd, fn, hwnd, pid, child, app, op, *rest):
+            if op:
+                calls.append((hwnd, pid, child, op))
+                return dict(hwnd=child, op=op, line=0, status="shift_verified", shift=-8)
+            if change and not later:
+                change()
+            return self.frame
+
+        self.api._read.side_effect = observe
+        encode = nc._ticket_bytes
+
+        def prepare(ticket):
+            data = encode(ticket)
+            if later and ticket is self.frame:
+                change()
+            return data
+
+        with patch.object(nc, "_ticket_bytes", side_effect=prepare):
+            report = self.held_scroll("w-9", "demo.exe", 55, "up", target, expected_pid=100, apply=True)
+        return calls, report
+
+    def _replacement(self, change, *, later=False):
+        self.owners((100,8))
+        calls, report = self._held_scroll(change, later=later)
+        self.b.states[9]["class_name"] = "Fixture"
+        self.b.instance = 200
+        self.assertEqual(calls, [])
+        self.assertIn("error", report)
+        self.assertFalse(report["recheck_before_retry"])
+        self.revoked()
+
+    def test_frame_class_switch_while_raster_is_read(self):
+        self._replacement(lambda: self.b.states[9].update(class_name="Replacement"))
+
+    def test_process_stamp_switch_while_raster_is_read(self):
+        self._replacement(lambda: setattr(self.b, "instance", 900))
+
+    def test_frame_class_switch_at_last_raster_boundary(self):
+        self._replacement(lambda: self.b.states[9].update(class_name="Replacement"), later=True)
+
+    def test_process_stamp_switch_at_last_raster_boundary(self):
+        self._replacement(lambda: setattr(self.b, "instance", 901), later=True)
+
+    def test_held_controls_detect_frame_replacement_before_read(self):
+        self.owners((100,8))
+        self.b.states[9]["class_name"] = "Replacement"
+        self.api._read.return_value = self.b.snapshot(9,16,None,500)
+        with self.assertRaises(d.TaskError) as failure:
+            self.saved_controls("w-9", "demo.exe", expected_pid=100)
+        self.assertEqual(failure.exception.code, "window_changed")
+        self.api._read.assert_not_called()
+        self.b.states[9]["class_name"] = "Fixture"
+        self.revoked()
+
+    def test_class_metadata_temporarily_unavailable(self):
+        self.owners((100,8))
+        calls, report = self._held_scroll(lambda: self.b.states[9].update(class_name=""))
+        self.assertFalse(calls or self.old._current() or report["recheck_before_retry"])
+        self.b.states[9]["class_name"] = "Fixture"
+        self.intact()
+
+    def test_ownership_permission_loss_during_query(self):
+        self.owners((100,8))
+        original = self.b.window
+        calls, report = self._held_scroll(lambda: setattr(self.b, "window", Mock(side_effect=PermissionError())))
+        self.assertFalse(calls or self.old._current() or report["recheck_before_retry"])
+        self.b.window = original
+        self.intact()
+
+    def test_prebound_write_once_to_unchanged_inventory_owner(self):
+        self.owners((100,8))
+        calls, report = self._held_scroll()
+        self.assertEqual((calls, report["results"]), ([(9,100,55,13)], ["shift_verified"]))
+        self.assertFalse(self.b.log)
+        self.assertIn(self.grant, self.t.grants)
+
+    def test_changed_image_at_final_boundary(self):
+        def change():
+            self.b.identity = lambda name, app, pid: (name, "other.exe", pid, 200, 8)
+        self._replacement(change, later=True)
+        # Restoring all original image evidence must not restore the grant.
+        del self.b.identity
+        self.t.resume(inspected=True)
+        self.revoked()
+
+    def test_raster_gesture_with_temporary_denial_then_fresh_success(self):
+        self.owners((100,8))
+        token = nc._public_target(self.frame)["target"]
+        calls = []
+        def read(command, fn, hwnd, pid, child, name, op, mode, encoded):
+            if not op:
+                return self.frame
+            calls.append((hwnd,pid,child,op))
+            return dict(hwnd=child, op=op, line=0, status="translation_verified",
+                        point=self.frame["point"], end=self.frame["end"])
+        self.api._read.side_effect = read
+        def drag():
+            return self.api.raster_gesture("w-9", "demo.exe", 55, "sample", token, expected_pid=100,
+                                            drag_by=(12,12), background_safe=True, apply=True)
+        with patch.object(nc, "_check_pixel_dpi"):
+            with patch.object(self.b, "window", side_effect=PermissionError("sensitive marker")):
+                denied = drag()
+            self.assertIn("error", denied)
+            self.assertNotIn("sensitive marker", str(denied))
+            self.assertFalse(denied["recheck_before_retry"] or calls or self.old._current())
+            self.assertIn(self.grant, self.t.grants)
+            self.assertEqual(drag()["results"], ["translation_verified"])
+            self.assertEqual(calls, [(9,100,55,17)])
+
+    def test_single_revalidates_after_scope_checks(self):
+        self.owners((100,8))
+        self.api._control = object()
+        self.api._home = nc.os.getenv("AGENT_DESKTOP_HOME")
+        self.api._read.return_value = self.b.snapshot(9,16,None,500)
+        with patch.object(nc, "resolve_targets", return_value=([(0,"click","@s1:e1")], ["planned"])), \
+                patch.object(nc, "_check_scope", side_effect=lambda: setattr(self.b, "instance", 901)), \
+                patch.object(self.api, "_send_control") as send:
+            report = self.api.single("w-9", "demo.exe", "click", "Run", apply=True, expected_pid=100)
+        self.assertIn("error", report)
+        self.assertFalse(report["recheck_before_retry"])
+        self.api._read.assert_called_once()
+        send.assert_not_called()
+        self.b.instance = 200
+        self.revoked()
+
+    def test_manual_model_callback_cannot_change_owner(self):
+        self.owners((100,8))
+        item = dict(window=9, pid=100, hwnd=55, app="demo.exe", kind="manual", name="Mode", state=0)
+        def read():
+            self.b.states[9]["class_name"] = "Replacement"
+            return nc._STATES[0]
+        with patch.object(self.api, "_targets", return_value=[item]):
+            report = self.api.surface("w-9", "demo.exe", "advance", nc._public_target(item)["target"],
+                                      expected_pid=100, name="Mode", read_model=read, apply=True)
+        self.assertIn("error", report)
+        self.assertFalse(report["recheck_before_retry"])
+        self.api._read.assert_not_called()
+        self.b.states[9]["class_name"] = "Fixture"
+        self.revoked()
+
+    def test_changed_class_retires_unverified_receipt(self):
+        self.b.fault = "ignored"
+        with self.assertRaises(d.TaskError):
+            self.w.perform(**self.edit, timeout_ms=350)
+        self.assertTrue(self.t.paused)
+        key = self.t.inspect_interruption()["action_id"]
+        self.owners((100,8))
+        self.api._read.return_value = self.b.snapshot(9,16,None,500)
+        with patch.dict(self.b.states[9], class_name="Replacement"):
+            with self.assertRaises(d.TaskError):
+                self.saved_controls("w-9", "demo.exe", expected_pid=100)
+        info = self.t.inspect_interruption()
+        self.assertTrue(info["retired"])
+        self.assertEqual(info["effect"], "unverified")
+        self.b.values[0] = "new"
+        self.b.fault = None
+        with self.assertRaises(d.TaskError):
+            self.t.resume_verified(key, inspected=True, control_returned=True)
+        self.assertTrue(self.t.paused)
+        self.assertEqual(len(self.b.log), 1)
 
     def test_pid_before_locating(self):
         self.owner_change((201,91))
@@ -264,6 +432,74 @@ class AdapterEvidence(unittest.TestCase):
         free.assert_called_once()
         self.assertEqual([(r["window_id"],r["pid"]) for r in rows], [(wid.decode(),pid)])
         return rows
+
+    def test_ordinary_list_retires_on_transient_creation_change(self):
+        notify = self.t._listed_owner
+        delivered = []
+        def observer(row):
+            delivered.append(row.copy())
+            notify(row)
+        with patch.object(self.t, "_listed_owner", side_effect=observer):
+            rows = self.window_listing(exact=False, token=b"windows-proc-v1:0:201")
+        self.assertEqual(rows, [dict(window_id="w-9", app="demo.exe", title="fixture", pid=100)])
+        self.assertEqual([row.get("process_instance") for row in delivered], ["windows-proc-v1:0:201"])
+        self.assertEqual(self.b.instance, 200)
+        self.revoked()
+
+    def test_ordinary_list_blocks_held_method_after_single_changed_sample(self):
+        self.owners((100,8))
+        self.window_listing(exact=False, token=b"windows-proc-v1:0:201")
+        calls, report = self._held_scroll()
+        self.assertFalse(calls or report["recheck_before_retry"])
+        self.assertIn("error", report)
+        self.api._read.assert_not_called()
+        self.revoked()
+
+    def test_ordinary_stable_or_unusable_creation_evidence(self):
+        for item in (None, b"", b"missing", b"\xff", b"windows-proc-v1:0:0",
+                     b"windows-proc-v1:0:200", b"windows-proc-v1:9999999999999:9000000"):
+            with self.subTest(token=item):
+                rows = self.window_listing(exact=False, token=item)
+                self.assertEqual(set(rows[0]), {"window_id","app","pid","title"})
+                self.assertIn(self.grant, self.t.grants)
+        self.intact()
+
+    def test_ordinary_creation_on_sibling_does_not_revoke(self):
+        self.window_listing(exact=False, token=b"windows-proc-v1:0:201", wid=b"w-42")
+        self.intact()
+
+    def test_native_list_evidence_only_after_complete_decode_and_free(self):
+        rows = []
+        for version in (2,1):
+            item = nc._ExactWindow(version=version, size=C.sizeof(nc._ExactWindow),
+                                   instance=b"windows-proc-v1:0:201", accessible=True)
+            item.window = nc._Window(id=b"w-9", app=b"demo.exe", pid=100, title=b"fixture")
+            rows.append(item)
+        events = []
+        def free(_):
+            events.append("free")
+            rows[0].instance = b"windows-proc-v1:0:200"
+        notify = self.t._listed_owner
+        def seen(row):
+            events.append("observed")
+            notify(row)
+        def fetch(handle, app, flag, result):
+            C.cast(result, C.POINTER(C.c_void_p))[0] = 145
+            return 0
+        functions = dict(list_windows_exact=fetch, exact_window_list_count=lambda *_:len(rows),
+                         exact_window_list_get=lambda _, index:C.pointer(rows[index]), exact_window_list_free=free)
+        with patch.object(nc, "_bind", side_effect=lambda lib, name, *_:functions[name]), \
+                patch.object(self.api, "_lib", create=True), patch.object(self.t, "_listed_owner", side_effect=seen):
+            with self.assertRaises(ValueError):
+                nc.NativeControls.windows(self.api, "demo.exe")
+            self.assertEqual(events, ["free"])
+            self.assertIn(self.grant, self.t.grants)
+            rows.pop()
+            rows[0].instance = b"windows-proc-v1:0:201"
+            result = nc.NativeControls.windows(self.api, "demo.exe")
+            self.assertEqual(set(result[0]), {"window_id","app","pid","title"})
+        self.assertEqual(events, ["free", "free", "observed"])
+        self.revoked()
 
     def test_native_list_reports_changed_owner(self):
         self.window_listing(exact=False, pid=222)

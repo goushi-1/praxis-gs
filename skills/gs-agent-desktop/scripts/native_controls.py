@@ -408,20 +408,30 @@ class NativeControls:
             n = count(result)
             require(0 <= n <= 65536, "invalid list length")
             items = []
+            owner = self._task_owner if command == "windows" else None
+            evidence = []
             for index in range(n):
                 ptr = get(result, index)
                 require(ptr, "missing native item")
-                row = decode(ptr.contents)
+                item = ptr.contents
+                row = decode(item)
                 if row is not None:
                     items.append(row)
+                    if owner is not None:
+                        # Even a four-field public projection came from a v2
+                        # record. Copy its optional creation token while owned.
+                        # Invalid bytes cannot form a valid ASCII generation.
+                        token = item.instance
+                        evidence.append(dict(row, process_instance=token.decode("ascii", "replace"))
+                                        if token else row)
         finally:
             if result.value:
                 free(result)
         # Only successful, fully decoded lists are evidence. Never hold native
         # allocations while notifying the owner of the adapter.
-        if command == "windows" and self._task_owner is not None:
-            for row in items:
-                self._task_owner._listed_owner(row)
+        if owner is not None:
+            for row in evidence:
+                owner._listed_owner(row)
         return items
 
     def displays(self):
@@ -811,9 +821,9 @@ class NativeControls:
             if not apply:
                 return {"apply": False, "results": ["planned"]}
             self._ready()
-            hwnd = self._checked_window(window, expected_pid, dispatch=True)
             encoded = _ticket_bytes(item)
             op = _SURFACE_OP[command]
+            hwnd = self._checked_window(window, expected_pid, dispatch=True)
             report["results"] = ["unknown"]
             dispatch = True
             data = self._read("gs_surface", self._surface, hwnd, expected_pid, item["hwnd"],
@@ -871,7 +881,8 @@ class NativeControls:
                 snap = self._control_snapshot(window, hwnd)
                 jobs, results = resolve_targets(snap, window, app, actions,
                                                 native_tristate=self._control is not None)
-                self._checked_window(window, expected_pid, dispatch=apply)
+                if not (apply and jobs):
+                    self._checked_window(window, expected_pid, dispatch=apply)
             report["results"] = results
             if apply and jobs:
                 _check_scope()
@@ -879,6 +890,10 @@ class NativeControls:
                 if self._control is None:
                     check_background_window(window)
                 _, verb, ref = jobs[0]
+                if self._window_digest is not None:
+                    self._checked_window(window, expected_pid, dispatch=True)
+                else:
+                    require(self._task_owner is None, "task dispatch needs a pinned window adapter")
                 results[0] = "unknown"
                 dispatch = True
                 if verb == "mixed":
