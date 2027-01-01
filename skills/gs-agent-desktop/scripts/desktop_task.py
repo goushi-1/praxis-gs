@@ -730,6 +730,7 @@ class DesktopTask:
         self._last_launch = None
         self._launch_pending = False
         self._placement_pending = False
+        self._close_pending = False
         self._paused = False
         self._unconfirmed_dispatch = False
         self._receipt_scope = token_hex(16)
@@ -1242,7 +1243,7 @@ class DesktopTask:
 
     def _needs_reconciliation(self):
         active = self._interruption
-        return (self._launch_pending or self._placement_pending
+        return (self._launch_pending or self._placement_pending or self._close_pending
                 or (active is not None and active.started and active.goal is not None))
 
     def last_receipt(self):
@@ -1305,6 +1306,11 @@ class Window:
         self._subroots = {}
         self._editor_sample = None
         self._coverage_context = None
+
+    def close_app(self, *, mode="read", authorized=False, document_state=None, timeout_ms=5000):
+        """Preview or request a clean, single-window application exit without activation."""
+        from desktop_close import close_app
+        return close_app(self, mode, authorized, document_state, timeout_ms)
 
     def placement(self, *, timeout_ms=3000):
         """Query the current physical outer frame of an inventory-bound main window."""

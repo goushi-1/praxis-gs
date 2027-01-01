@@ -1,0 +1,138 @@
+"""One ordinary close request to an exact, clean, single-window application."""
+from contextlib import contextmanager, nullcontext
+import ctypes as C
+
+from desktop_inventory import _Win32, _function, _provider, _retire, _same_token, _win_error
+from desktop_lifecycle import _Watch, _state
+from desktop_task import TaskError, _exclusive, _native_error, check
+
+
+@contextmanager
+def _pin_process(source, scope):
+    """The original process object is the only evidence that can confirm exit."""
+    if not isinstance(source, _Win32):
+        raise TaskError("unsupported", "a Windows process handle is required")
+    kernel = C.WinDLL("kernel32", winmode=0x800, use_last_error=True)
+    wait = _function(kernel, "WaitForSingleObject", C.c_uint32, C.c_void_p, C.c_uint32)
+    handle = source.open(0x00101000, False, scope[2])  # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
+    if not handle:
+        raise _win_error()
+    try:
+        stamps = [C.c_uint64() for _ in range(4)]
+        if not source.times(handle, *(C.byref(x) for x in stamps)):
+            raise _win_error()
+        check(stamps[0].value == scope[3] and not stamps[1].value,
+              "bound process has exited", "window_changed")
+
+        def exited():
+            code = wait(handle, 0)
+            check(code in (0, 258), "process signal unavailable", "unavailable")
+            return code == 0
+
+        yield exited
+    finally:
+        source.close(handle)
+
+
+def _prepare_close():
+    user = C.WinDLL("user32", winmode=0x800, use_last_error=True)
+    post = _function(user, "PostMessageW", C.c_int, C.c_void_p, C.c_uint32, C.c_size_t, C.c_ssize_t)
+    return lambda hwnd: bool(post(hwnd, 0x10, 0, 0))  # WM_CLOSE, no PID-wide fan-out
+
+
+def _clean(read):
+    """An independent application-wide revision and dirty flag, never a caption heuristic."""
+    try:
+        state = read()
+    except Exception:
+        raise TaskError("unavailable", "unable to verify document state") from None
+    check(type(state) is tuple and len(state) == 3
+          and all(type(v) is str and v.strip() for v in state[:2])
+          and type(state[2]) is bool, "need current document, revision and dirty flag", "unavailable")
+    check(not state[2], "unsaved work requires user action", "policy_denied")
+    return state[:2]
+
+
+def _single(w, watch):
+    wid, app, pid, stamp, thread = w.scope
+    task = w.task
+    info = task.inventory(app, pid=pid, timeout_ms=watch.remaining())
+    check(info["complete"] and len(info["apps"]) == 1, "incomplete application inventory", "unavailable")
+    check(len(info["windows"]) == 1, "require one window and no other documents or dialogs", "ambiguous")
+    row, = info["windows"]
+    evidence = row.get("exact")
+    check(row.get("status") == "candidate" and evidence and evidence["window_id"] == wid
+          and evidence["pid"] == pid and evidence["thread_id"] == thread
+          and _same_token(evidence["process_instance"], stamp)
+          and evidence["inventory_class"] == task._inventory_classes.get(w.hwnd)
+          and evidence["title"] == w.title, "window or document changed", "window_changed")
+    w._dispatch_identity()
+    watch.remaining()
+
+
+def close_app(w, mode, authorized, document_state, timeout_ms):
+    task = w.task
+    watch = _Watch(task, timeout_ms)
+    check(type(mode) is str and mode in ("read", "background") and type(authorized) is bool,
+          "expect read or background mode and explicit task authorization")
+    check(w._exact and w.title and w.hwnd in task._inventory_classes,
+          "bind an exact inventory candidate first", "unavailable")
+    check(callable(document_state), "application-wide saved state required", "unavailable")
+    writing = mode == "background"
+    if writing:
+        _state(task)
+        check(authorized, "require authorization for this application's normal exit", "permission")
+    started = rejected = False
+    try:
+        with (_exclusive() if writing else nullcontext()), watch, _pin_process(_provider(task), w.scope) as exited:
+            check(w.hwnd != watch.front, "background close requires an inactive window", "policy_denied")
+            _single(w, watch)
+            before = _clean(document_state)
+            watch.remaining()
+            invoke = _prepare_close() if writing else None
+            if writing:
+                task._invalidate_observations()
+            watch.stage = "close_preflight"
+            _single(w, watch)
+            check(_clean(document_state) == before, "document or revision changed", "window_changed")
+            # The application callback can take time. Revalidate process, window
+            # set, title and task gates after it and before entering PostMessage.
+            _single(w, watch)
+            check(not exited(), "original process exited", "window_changed")
+            watch.remaining()
+            if not writing:
+                return dict(status="planned", window_id=w.scope[0], delivery="not_sent", dispatch_started=False)
+            _state(task)
+            watch.stage = "close_dispatch"
+            started = True
+            if not invoke(w.hwnd):
+                rejected = True
+                raise _win_error()
+            watch.stage = "close_verify"
+            while not exited():
+                # Never answer an application prompt. A hidden or closed
+                # window is insufficient evidence of process termination.
+                watch.wait(.025)
+            _retire(task, w.hwnd)
+            watch.remaining()
+        return dict(status="exited", window_id=w.scope[0], dispatch_started=True,
+                    delivery="acknowledged", process_exit="verified")
+    except BaseException as exc:
+        pending = started and not rejected
+        if pending:
+            task._close_pending = task._unconfirmed_dispatch = True
+            task.paused = True
+        if not isinstance(exc, Exception):
+            raise
+        err = exc if isinstance(exc, TaskError) else TaskError(_native_error(exc), "close request failed")
+        if watch.signal:
+            reason, stage = watch.signal["first"]
+            err = TaskError("input_conflict", "foreground or input changed", conflict_reason=reason, stage=stage)
+        if err.code in ("window_changed", "input_conflict"):
+            task.paused = True
+        err.info.setdefault("stage", watch.stage)
+        err.info.update(operation="close_app", dispatch_started=started,
+                        delivery="unknown" if pending else "not_sent", recheck_before_retry=pending)
+        if pending:
+            err.info["recovery"] = "Inspect the original application and any prompt. Never replay this close."
+        raise err from None
