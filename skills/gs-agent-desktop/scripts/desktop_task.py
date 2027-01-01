@@ -509,6 +509,66 @@ def _make_action(verb, value):
     return a
 
 
+def _creation_stamp(token):
+    match = type(token) is str and re.fullmatch(r"windows-proc-v1:([0-9]{1,13}):([0-9]{1,7})", token)
+    if match:
+        stamp = int(match[1])*10000000 + int(match[2])
+        if 0 < stamp <= 0xffffffffffffffff:
+            return stamp
+    return None
+
+
+def _process_signaled(pid, handle):
+    """Rare ambiguous exit code. Require a waitable handle to the very same object."""
+    kernel = C.WinDLL("kernel32", winmode=0x800, use_last_error=True)
+    base = C.WinDLL("kernelbase", winmode=0x800, use_last_error=True)
+    pointer, u32 = C.c_void_p, C.c_uint32
+    kernel.OpenProcess.argtypes = [u32, C.c_int, u32]
+    kernel.OpenProcess.restype = pointer
+    kernel.CloseHandle.argtypes = [pointer]
+    check(hasattr(base, "CompareObjectHandles"), "process comparison unavailable", "unavailable")
+    base.CompareObjectHandles.argtypes = [pointer, pointer]
+    kernel.WaitForSingleObject.argtypes = [pointer, u32]
+    kernel.WaitForSingleObject.restype = u32
+    signal = kernel.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE only
+    check(signal, "cannot verify process termination", "permission")
+    try:
+        check(base.CompareObjectHandles(handle, signal), "inconclusive process identity", "unavailable")
+        state = kernel.WaitForSingleObject(signal, 0)
+        check(state in (0, 258), "cannot read process signal", "unavailable")
+        return state == 0
+    finally:
+        kernel.CloseHandle(signal)
+
+
+def _process_exited(query, pid, handle, exit_time):
+    """An unexited process's exit-time field is undefined. Do not trust it alone."""
+    check(callable(query), "process status unavailable", "unavailable")
+    code = C.c_uint32(259)
+    check(query(handle, C.byref(code)), "cannot read process status", "permission")
+    if code.value != 259:
+        return True
+    # STILL_ACTIVE can also be an application's actual exit code. A possible
+    # exit time warrants a zero-time wait, never retirement on its own.
+    return bool(exit_time) and _process_signaled(pid, handle)
+
+
+class _IdentityFailure(TaskError):
+    """Keep positive native evidence private even if a later query fails."""
+    def __init__(self, error, thread, stamp, replaced, exited=False):
+        code = "window_changed" if replaced else _native_error(error)
+        reason = error.info["reason"] if isinstance(error, TaskError) else "cannot verify window owner"
+        super().__init__(code, reason)
+        self.replaced = replaced
+        self.exited = exited
+        self.thread = thread
+        self.stamp = stamp
+
+    def contradicts(self, bound):
+        return (self.replaced or (self.thread is not None and self.thread != bound[4])
+                or (self.stamp is not None and self.stamp != bound[3]))
+
+
 class Windows:
     local_fields = True
     direct_fields = True
@@ -530,6 +590,7 @@ class Windows:
             self.kernel = k = C.WinDLL("kernel32", winmode=0x800)
             k.OpenProcess.argtypes = [u, C.c_int, u]
             k.OpenProcess.restype = p
+            k.GetExitCodeProcess.argtypes = [p, C.POINTER(u)]
             k.GetProcessTimes.argtypes = [p] + [C.POINTER(C.c_uint64)]*4
             k.CloseHandle.argtypes = [p]
             k.QueryFullProcessImageNameW.argtypes = [p, u, C.c_wchar_p, C.POINTER(u)]
@@ -543,24 +604,39 @@ class Windows:
 
     def identity(self, window, app, pid):
         self.native._ready()
+        thread = stamp = None
+        replaced = exited = False
         try:
-            hwnd = nc._check_owner(window, pid)
-        except (ValueError, OSError) as exc:
-            raise TaskError("window_changed", "closed window or wrong PID") from exc
-        handle = self.kernel.OpenProcess(0x1000, 0, pid)
-        check(handle, "cannot inspect process", "permission")
-        try:
-            buf = C.create_unicode_buffer(32768)
-            size = C.c_uint32(len(buf))
-            check(self.kernel.QueryFullProcessImageNameW(handle, 0, buf, C.byref(size)),
-                  "cannot verify executable", "permission")
-            check(Path(buf.value).name.casefold()==app.casefold(), "executable changed", "window_changed")
-            times = [C.c_uint64() for _ in range(4)]
-            check(self.kernel.GetProcessTimes(handle, *(C.byref(t) for t in times)),
-                  "cannot verify process instance", "permission")
-            return (window, app, pid, times[0].value, nc._owner_query()(hwnd, None))
-        finally:
-            self.kernel.CloseHandle(handle)
+            hwnd, thread = nc._check_owner(window, pid, with_thread=True)
+            handle = self.kernel.OpenProcess(0x1000, 0, pid)
+            check(handle, "cannot inspect process", "permission")
+            try:
+                buf = C.create_unicode_buffer(32768)
+                size = C.c_uint32(len(buf))
+                check(self.kernel.QueryFullProcessImageNameW(handle, 0, buf, C.byref(size)),
+                      "cannot verify executable", "permission")
+                image = Path(buf.value).name
+                check(image, "missing executable name", "unavailable")
+                replaced = image.casefold() != app.casefold()
+                check(not replaced, "executable changed", "window_changed")
+                times = [C.c_uint64() for _ in range(4)]
+                check(self.kernel.GetProcessTimes(handle, *(C.byref(t) for t in times)),
+                      "cannot verify process instance", "permission")
+                stamp = times[0].value or None
+                exited = _process_exited(self.kernel.GetExitCodeProcess, pid, handle, times[1].value)
+                check(not exited, "process exited", "window_changed")
+                check(stamp, "missing process instance", "unavailable")
+                _, after = nc._check_owner(window, pid, with_thread=True)
+                replaced = after != thread
+                check(not replaced, "window thread or process changed", "window_changed")
+                return (window, app, pid, stamp, thread)
+            finally:
+                self.kernel.CloseHandle(handle)
+        except (OSError, ValueError) as exc:
+            # Permission, an empty result, or an arbitrary window_changed
+            # exception is not by itself proof that this handle was reused.
+            replaced = replaced or isinstance(exc, nc._OwnerMismatch)
+            raise _IdentityFailure(exc, thread, stamp, replaced or exited, exited) from exc
 
     def front(self):
         return self.user.GetForegroundWindow()
@@ -623,8 +699,10 @@ class DesktopTask:
         self.instances = {}
         self._retired = set()
         self._listed = {}
+        self._inventory_classes = {}
         self._windows = {}
         self._observations = {}
+        self._observation_contexts = {}
         self._observed_titles = {}
         self._virtualized = set()
         self._pending_recovery = None
@@ -644,8 +722,10 @@ class DesktopTask:
         # leave their cursors and references usable after a handoff.
         if hwnd is None:
             self._observations.clear()
+            self._observation_contexts.clear()
         else:
             self._observations.pop(hwnd, None)
+            self._observation_contexts.pop(hwnd, None)
         for win in self._windows.values():
             if hwnd is None or win.hwnd == hwnd:
                 win.latest = None
@@ -684,10 +764,25 @@ class DesktopTask:
         with self.timed("dll_init"):
             self.backend.__enter__()
         self.open = True
+        # A preview can bypass task.native and a bound method may predate
+        # attachment. Install the check on this adapter for the task lifetime.
+        self._control_adapter = None
+        try:
+            native = getattr(self.backend, "native", None)
+            if isinstance(native, nc.NativeControls):
+                check(native._task_owner is None, "adapter already belongs to a task", "permission")
+                native._task_owner = self
+                self._control_adapter = native
+        except BaseException as exc:
+            self.__exit__(type(exc), exc, exc.__traceback__)
+            raise
         return self
 
     def __exit__(self, *args):
         self.open = False
+        if self._control_adapter is not None:
+            self._control_adapter._task_owner = None
+            self._control_adapter = None
         self._interruption = None
         self._last_receipt = None
         self.grants.clear()
@@ -721,6 +816,23 @@ class DesktopTask:
                     failures=dict(self.failures),
                     background_success=self.counts["background_verified"]/tries if tries else None)
 
+    def inventory(self, app=None, *, pid=None, tray=None, titles=False, timeout_ms=5000):
+        """Read current-session process and top-level evidence without changing any window."""
+        from desktop_inventory import inventory
+        self.ready()
+        with self.timed("inventory"):
+            try:
+                return inventory(self, app, pid, tray, titles, timeout_ms)
+            finally:
+                # An inventory is not a UI observation. Revoke stale UI caches
+                # on a handoff, never refresh them or lift an existing pause.
+                for win in self._windows.values():
+                    if win.hwnd in self._observations:
+                        context = win._interaction_context()
+                        if context is None or context != self._observation_contexts.get(win.hwnd):
+                            self._invalidate_observations()
+                            break
+
     def windows(self, app):
         self.ready()
         with self.timed("lookup"):
@@ -742,15 +854,12 @@ class DesktopTask:
                 self._invalidate_observations(int(wid[2:]))
             raise
         for wid in watched - listed:
-            self._retired.add(wid)
-            self._retire_action(int(wid[2:]))
+            self._retire_window(int(wid[2:]))
         for row in rows:
             wid = row["window_id"]
             hwnd = int(wid[2:])
             self._note_title(hwnd, row.get("title"))
-            bound = self.instances.get(wid)
-            if bound and (row["pid"] != bound[2] or row["app"].casefold() != bound[1].casefold()):
-                self._retire_action(hwnd)
+            self._listed_owner(row)
         return rows
 
     def _note_title(self, hwnd, observed):
@@ -771,6 +880,98 @@ class DesktopTask:
             if receipt and receipt.field_replaced(scope, fields):
                 receipt.retire()
                 self._invalidate_observations(receipt.window.hwnd)
+
+    def _retire_process(self, pid):
+        """An observed process exit also invalidates other windows of that PID."""
+        for wid, bound in self.instances.items():
+            if bound[2] == pid:
+                self._retire_window(int(wid[2:]))
+
+    def _retire_window(self, hwnd):
+        """Invalidate the handle, not the grants for other windows in this app."""
+        wid = f"w-{hwnd}"
+        self._retired.add(wid)
+        self.grants.difference_update(
+            grant for grant in tuple(self.grants)
+            if grant[0] == "window" and grant[1][0][0] == wid)
+        self._retire_action(hwnd)
+
+    def _listed_owner(self, row):
+        """Record positive evidence, without rejecting an unrelated list entry."""
+        wid = row["window_id"]
+        bound = self.instances.get(wid)
+        if not bound:
+            return
+        pid = row.get("pid")
+        if type(pid) is not int or not 0 < pid <= 0xffffffff:
+            self._invalidate_observations(int(wid[2:]))
+            return
+        app = row.get("app")
+        token = row.get("process_instance")
+        stamp = _creation_stamp(token)
+        if (pid != bound[2] or (type(app) is str and app and app.casefold() != bound[1].casefold())
+                or (stamp is not None and stamp != bound[3])):
+            self._owner_changed(int(wid[2:]))
+
+    def _check_snapshot_owner(self, wid, owner):
+        """Consider optional PID/TID only for the requested HWND, before any later sample."""
+        bound = self.instances.get(wid)
+        if bound is None or type(owner) is not dict or owner.get("id") != wid:
+            return
+        hwnd = int(wid[2:])
+        complete = True
+        for key, expected in (("pid", bound[2]), ("thread_id", bound[4])):
+            if key not in owner:
+                continue
+            actual = owner[key]
+            if type(actual) is not int or not 0 < actual <= 0xffffffff:
+                complete = False
+            elif actual != expected:
+                self._owner_changed(hwnd)
+                raise TaskError("window_changed", "snapshot owner mismatch")
+        if not complete:
+            self._invalidate_observations(hwnd)
+            raise TaskError("unavailable", "incomplete snapshot identity")
+
+    def _control_owner(self, wid, pid, dispatch):
+        """Consume the exact PID/TID sample used by the adapter. Never resample a failure."""
+        self.ready()
+        hwnd = int(wid[2:])
+        bound = self.instances.get(wid)
+        check(wid not in self._retired, "retired window", "window_changed")
+        if bound:
+            check(type(pid) is int and pid == bound[2], "wrong requested process", "window_changed")
+        try:
+            _, thread = nc._check_owner(wid, pid, with_thread=True)
+        except nc._OwnerMismatch as exc:
+            if bound:
+                self._owner_changed(hwnd)
+            raise TaskError("window_changed", "window process changed") from exc
+        except (ValueError, OSError) as exc:
+            self._invalidate_observations(hwnd)
+            raise TaskError(_native_error(exc), "cannot verify control owner") from exc
+        if bound and thread != bound[4]:
+            self._owner_changed(hwnd)
+            raise TaskError("window_changed", "window thread changed")
+        # The HWND/PID/TID sample above is necessary even if the independent
+        # check below succeeds. A frame class or process generation can also
+        # change while *all three* numeric identifiers stay the same.
+        if bound and (dispatch or hwnd in self._inventory_classes):
+            with self._identity_check(hwnd):
+                self._verified_scope(*bound[:3])
+        if dispatch:
+            check(self.write and not self.paused and not self._unconfirmed_dispatch
+                  and not self.counts["save_pending"] and self._pending_recovery is None,
+                  "task cannot dispatch", "permission")
+        return hwnd
+
+    def _owner_changed(self, hwnd):
+        # Inventory-bound aliases must not be resurrected by the numeric ID.
+        # A receipt alone still allows independent inspection after retirement.
+        if hwnd in self._inventory_classes:
+            self._retire_window(hwnd)
+        else:
+            self._retire_action(hwnd)
 
     def _retire_action(self, hwnd):
         """Revoke every alias of this HWND, including a dispatch still unwinding."""
@@ -803,26 +1004,70 @@ class DesktopTask:
 
     def exact_windows(self, app):
         """Cross-check DLL process creation tokens with independent Win32 identities."""
+        return self._exact_rows(app)
+
+    def _verified_scope(self, wid, app, pid, *, mismatch="stale window or process"):
+        """Recheck captured owner evidence on every alias, even without a caller-supplied class."""
+        hwnd = int(wid[2:])
+        check(wid not in self._retired, "window reappeared", "window_changed")
+        tracked = hwnd in self._inventory_classes
+        if tracked:
+            from desktop_inventory import _read_owner, _provider
+            try:
+                _read_owner(self, _provider(self), hwnd, details=True)
+            except OSError as exc:
+                raise TaskError(_native_error(exc), "cannot verify window class") from exc
+        bound = self.instances.get(wid)
+        if tracked and bound:
+            check(pid == bound[2] and app.casefold() == bound[1].casefold(),
+                  "wrong requested application", "window_changed")
+        try:
+            scope = self.backend.identity(wid, app, pid)
+        except _IdentityFailure as exc:
+            if exc.exited:
+                self._retire_process(pid)
+            if tracked and bound and exc.contradicts(bound):
+                self._retire_window(hwnd)
+                if exc.code != "window_changed":
+                    raise TaskError("window_changed", "owner changed before identity check completed") from exc
+            raise
+        if tracked and bound:
+            check(type(scope) is tuple and len(scope) == 5 and scope[0] == wid
+                  and type(scope[1]) is str and scope[1].strip()
+                  and all(type(x) is int and 0 < x <= limit
+                          for x, limit in zip(scope[2:], (0xffffffff, 0xffffffffffffffff, 0xffffffff))),
+                  "missing window owner evidence", "unavailable")
+            if scope[2:] != bound[2:] or scope[1].casefold() != bound[1].casefold():
+                self._retire_window(hwnd)
+                raise TaskError("window_changed", mismatch)
+        check(scope[-1] and (not bound or bound == scope), mismatch, "window_changed")
+        return scope
+
+    def _exact_rows(self, app, selected=None):
         self.ready()
         try:
             with self.timed("lookup"):
                 rows = self._window_rows(app, exact=True)
+                # Only a previously cross-checked inventory identity can
+                # narrow the second pass. Ordinary exact lists retain their
+                # full-scope checks, including during receipt reconciliation.
+                if (type(selected) is str and selected in self.instances
+                        and int(selected[2:]) in self._inventory_classes):
+                    rows = [row for row in rows if row["window_id"] == selected]
                 seen = {}
                 for row in rows:
                     wid = row["window_id"]
                     with self._identity_check(int(wid[2:])):
-                        check(wid not in self._retired, "window reappeared", "window_changed")
-                        scope = self.backend.identity(wid, row["app"], row["pid"])
-                        token = row.get("process_instance")
-                        stamp = type(token) is str and re.fullmatch(r"windows-proc-v1:([0-9]{1,13}):([0-9]{1,7})", token)
-                        check(scope[-1] and self.instances.get(wid, scope) == scope,
-                              "stale window or process", "window_changed")
-                        check(stamp, "incomplete process identity", "unavailable")
-                        check(int(stamp[1])*10000000 + int(stamp[2]) == scope[3],
-                              "stale window or process", "window_changed")
+                        scope = self._verified_scope(wid, row["app"], row["pid"])
+                        stamp = _creation_stamp(row.get("process_instance"))
+                        check(stamp is not None, "incomplete process identity", "unavailable")
+                        check(stamp == scope[3], "stale window or process", "window_changed")
                     row["thread_id"] = scope[-1]
                     seen[wid] = scope
-                self._listed[app.casefold()] = set(seen)
+                if selected is None:
+                    self._listed[app.casefold()] = set(seen)
+                else:
+                    self._listed.setdefault(app.casefold(), set()).update(seen)
                 self.instances.update(seen)
                 return rows
         except (ValueError, OSError) as exc:
@@ -835,10 +1080,14 @@ class DesktopTask:
         self.ready()
         check(type(record) is dict and type(record.get("app")) is str, "expected an exact window record")
         keys = ("window_id", "app", "pid", "thread_id", "process_instance", "title")
-        matches = [r for r in self.exact_windows(record["app"]) if all(r[k] == record.get(k) for k in keys)]
+        rows = self._exact_rows(record["app"], record.get("window_id"))
+        matches = [r for r in rows if all(r[k] == record.get(k) for k in keys)]
         check(len(matches)==1, "exact window changed", "window_changed")
         row, = matches
         check(row["accessible"], "no accessibility evidence", "unavailable")
+        if "inventory_class" in record:
+            from desktop_inventory import require_candidate
+            require_candidate(self, row, record["inventory_class"])
         win = self.window(row["window_id"], row["app"], row["pid"], title=row["title"], depth=depth)
         win._exact = True
         return win
@@ -850,7 +1099,7 @@ class DesktopTask:
               and type(depth) is int and 1<=depth<=64, "need a window ID, EXE, PID and depth")
         check(title is None or type(title) is str, "invalid document title")
         with self._identity_check(int(window[2:])):
-            scope = self.backend.identity(window, app, pid)
+            scope = self._verified_scope(window, app, pid)
             check(window not in self._retired and self.instances.setdefault(window,scope)==scope,
                   "window identity changed","window_changed")
         key = (scope, depth, title)
@@ -960,8 +1209,9 @@ class Window:
     def verify(self):
         self.task.ready()
         with self.task._identity_check(self.hwnd):
-            check(self.scope[0] not in self.task._retired and self.backend.identity(*self.scope[:3])==self.scope,
-                  "window or process changed", "window_changed")
+            reason = "window or process changed"
+            current = self.task._verified_scope(*self.scope[:3], mismatch=reason)
+            check(current == self.scope, reason, "window_changed")
 
     def _dispatch_identity(self):
         """Recheck the bound document outside the DLL's non-reentrant action lease."""
@@ -970,7 +1220,7 @@ class Window:
             return
         try:
             wid, app, pid = self.scope[:3]
-            rows = self.task.exact_windows(app) if self._exact else self.task.windows(app)
+            rows = self.task._exact_rows(app, wid) if self._exact else self.task.windows(app)
             match = [r for r in rows if r["window_id"] == wid]
             check(len(match) == 1 and match[0]["pid"] == pid and match[0]["app"] == app
                   and match[0].get("title") == self.title, "document changed", "window_changed")
@@ -985,6 +1235,8 @@ class Window:
         """Final veto inside an adapter callback. No adapter calls here."""
         check(not self.task.paused and (view is None or view._current()),
               "preflight superseded", "window_changed")
+        if self.hwnd in self.task._inventory_classes:
+            self.verify()
         if self.title is not None:
             with self.task._identity_check(self.hwnd):
                 check(self.backend.window_title(self.hwnd) == self.title, "document changed", "window_changed")
@@ -1030,8 +1282,13 @@ class Window:
         check(type(depth) is int and 1<=depth<=64, "depth must be 1..64")
         root = key = None
         observations = self.task._observations
+        context = self._interaction_context()
         if subtree is not None:
             check(self.latest is not None and self.latest.root is None, "first observe the full window")
+            if self.hwnd in observations and (context is None or
+                                              context != self.task._observation_contexts.get(self.hwnd)):
+                self.task._invalidate_observations()
+                raise TaskError("input_conflict", "refresh the window anchor after handoff")
             View._validate(subtree)
             key = digest(subtree)
             cached = self._subroots.get(key)
@@ -1049,7 +1306,7 @@ class Window:
         observations.pop(self.hwnd, None)
         # Anchor even read-only previews before the snapshot, so a handoff
         # during the read cannot be mistaken for a fresh observation.
-        context = self._interaction_context() if root is None else None
+        self.task._observation_contexts.pop(self.hwnd, None)
         with self.task.timed("snapshot"), self.task._identity_check(self.hwnd):
             try:
                 data = self.backend.snapshot(self.hwnd, depth, root, _timeout(timeout_ms))
@@ -1067,9 +1324,8 @@ class Window:
             # A positive mismatch is terminal even if the rest of the snapshot
             # is incomplete. Missing evidence by itself only blocks this read.
             complete = not data.get("identity_unproven")
-            for field, expected in ((data.get("app"), self.scope[1]), (owner.get("id"), self.scope[0]),
-                                    (owner.get("pid", self.scope[2]), self.scope[2]),
-                                    (owner.get("thread_id", self.scope[-1]), self.scope[-1])):
+            self.task._check_snapshot_owner(self.scope[0], owner)
+            for field, expected in ((data.get("app"), self.scope[1]), (owner.get("id"), self.scope[0])):
                 if type(field) is type(expected) and field:
                     check(field == expected, "snapshot owner mismatch", "window_changed")
                 else:
@@ -1086,6 +1342,7 @@ class Window:
         view = View(data, self.scope, depth, self.generation, key,
                     live=lambda token: observations.get(hwnd) == token)
         observations[hwnd] = view.observation
+        self.task._observation_contexts[hwnd] = context
         self.task._observed_titles[hwnd] = self.title
         if view.virtualized:
             self.task._virtualized.add(hwnd)
@@ -1363,8 +1620,12 @@ class Window:
         def sample():
             try:
                 switched = self.backend.front()!=start
-                changed = (hasattr(self.backend,"target_thread")
-                           and self.backend.target_thread(self.hwnd)!=self.scope[-1])
+                changed = False
+                if hasattr(self.backend,"target_thread"):
+                    thread = self.backend.target_thread(self.hwnd)
+                    if type(thread) is not int or not 0 < thread <= 0xffffffff:
+                        raise ValueError("missing target thread")
+                    changed = thread != self.scope[-1]
                 if changed:
                     # Identity loss is terminal even if another signal was first.
                     first["thread_changed"] = True
@@ -1394,6 +1655,8 @@ class Window:
             # Publish on the owner thread, including when the guarded read
             # raised before the next poll. Do not replace that exception.
             self.task.paused = True
+            if first.get("thread_changed"):
+                self.task._owner_changed(self.hwnd)
             if receipt is not None:
                 receipt.note_conflict(first["signal"], reviewing=reviewing,
                                       thread_changed=first.get("thread_changed",False))

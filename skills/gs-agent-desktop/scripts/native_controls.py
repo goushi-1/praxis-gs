@@ -31,6 +31,10 @@ class _Action(C.Structure):
     _fields_ = [("kind", C.c_int32), ("padding", C.c_uint32), ("unused", C.c_uint64 * 11)]
 
 
+class _App(C.Structure):
+    _fields_ = [("name", C.c_char_p), ("pid", C.c_uint32), ("bundle_id", C.c_char_p)]
+
+
 class _Window(C.Structure):
     _fields_ = [("id", C.c_char_p), ("title", C.c_char_p), ("app", C.c_char_p),
                 ("pid", C.c_uint32), ("bounds", C.c_double * 4),
@@ -64,6 +68,7 @@ class _Delivery(C.Structure):
 def _layout():
     # agent_desktop.h at e00ed7a, Windows x64. Validate every accessed field.
     for cls, size, offsets in (
+            (_App, 24, (0, 8, 16)),
             (_Window, 72, (0, 8, 16, 24, 32, 64, 65)),
             (_ExactWindow, 96, (0, 4, 8, 80, 88)),
             (_Display, 64, (0, 4, 8, 16, 48, 56)),
@@ -133,15 +138,22 @@ def _owner_query():
     return get_pid
 
 
-def _check_owner(window, expected_pid):
+class _OwnerMismatch(ValueError):
+    """GetWindowThreadProcessId positively reported another window owner."""
+
+
+def _check_owner(window, expected_pid, *, with_thread=False):
     # Windows w-N IDs are decimal HWNDs. Reject closed windows and wrong owners.
     hwnd = int(window[2:])
     require(type(expected_pid) is int and 0 < expected_pid <= 0xffffffff and hwnd <= 0xffffffff,
             "expected a valid window and process ID")
     owner = C.c_uint32()
-    require(_owner_query()(hwnd, C.byref(owner)) and owner.value == expected_pid,
-            "window closed or process mismatch")
-    return hwnd
+    tid = _owner_query()(hwnd, C.byref(owner))
+    require(type(tid) is int and 0 < tid <= 0xffffffff and owner.value,
+            "window closed or owner unavailable")
+    if owner.value != expected_pid:
+        raise _OwnerMismatch("window closed or process mismatch")
+    return (hwnd, tid) if with_thread else hwnd
 
 
 @cache
@@ -268,6 +280,7 @@ class NativeControls:
         require(window_exe is None, "window_exe retired, use the bundled window adapter")
         self.path = BUNDLED_DLL if dll is None else dll
         self._window_digest = BUNDLED_SHA256 if dll is None else None
+        self._task_owner = None
         self.handle = None
 
     @classmethod
@@ -353,6 +366,19 @@ class NativeControls:
         require(self.handle and self.owner is threading.current_thread(), "use an open adapter on its thread")
         require(self._home == os.getenv("AGENT_DESKTOP_HOME"), "snapshot namespace changed")
 
+    def _checked_window(self, window, pid, *, dispatch=False):
+        # Consult the live task even through a method obtained before attachment.
+        # Report proof here, before a public operation can convert a failure into a dict.
+        if self._task_owner is not None:
+            return self._task_owner._control_owner(window, pid, dispatch)
+        return _check_owner(window, pid)
+
+    def _control_snapshot(self, window, hwnd):
+        snap = self._read("snapshot", self._observe_window, hwnd)
+        if self._task_owner is not None:
+            self._task_owner._check_snapshot_owner(window, snap.get("window"))
+        return snap
+
     def _list(self, command, fetch, arguments, count, get, free, decode):
         """Convert borrowed list entries while their owning allocation is alive."""
         self._ready()
@@ -365,16 +391,31 @@ class NativeControls:
             n = count(result)
             require(0 <= n <= 65536, "invalid list length")
             items = []
+            owner = self._task_owner if command == "windows" else None
+            evidence = []
             for index in range(n):
                 ptr = get(result, index)
                 require(ptr, "missing native item")
-                row = decode(ptr.contents)
+                item = ptr.contents
+                row = decode(item)
                 if row is not None:
                     items.append(row)
-            return items
+                    if owner is not None:
+                        # Even a four-field public projection came from a v2
+                        # record. Copy its optional creation token while owned.
+                        # Invalid bytes cannot form a valid ASCII generation.
+                        token = item.instance
+                        evidence.append(dict(row, process_instance=token.decode("ascii", "replace"))
+                                        if token else row)
         finally:
             if result.value:
                 free(result)
+        # Only successful, fully decoded lists are evidence. Never hold native
+        # allocations while notifying the owner of the adapter.
+        if owner is not None:
+            for row in evidence:
+                owner._listed_owner(row)
+        return items
 
     def displays(self):
         self._ready()
@@ -415,10 +456,29 @@ class NativeControls:
                           _bind(self._lib, "exact_surface_list_get", C.POINTER(_ExactSurface), p, n),
                           _bind(self._lib, "exact_surface_list_free", None, p), decode)
 
-    def windows(self, app, *, exact=False):
-        """Copy identity fields, never a pointer into the exact-window list."""
+    def apps(self):
+        """ABI 7 lists owners of agent-facing windows, not all running processes."""
         self._ready()
-        require(re.fullmatch(r"[^/\\\x00]+\.exe", app, re.IGNORECASE), "expected EXE name")
+        p, n = C.c_void_p, C.c_uint32
+
+        def decode(item):
+            require(item.pid and item.name, "incomplete application")
+            return dict(app=item.name.decode(), pid=item.pid,
+                        bundle_id=item.bundle_id.decode() if item.bundle_id is not None else None)
+
+        rows = self._list("apps", _bind(self._lib, "list_apps", C.c_int32, p, C.POINTER(p)), (),
+                          _bind(self._lib, "app_list_count", n, p),
+                          _bind(self._lib, "app_list_get", C.POINTER(_App), p, n),
+                          _bind(self._lib, "app_list_free", None, p), decode)
+        require(len({r["pid"] for r in rows}) == len(rows), "duplicate application PID")
+        return rows
+
+    def windows(self, app, *, exact=False):
+        """Only an explicit global exact query may omit the EXE filter."""
+        self._ready()
+        require((app is None and exact is True) or
+                (isinstance(app, str) and re.fullmatch(r"[^/\\\x00]+\.exe", app, re.IGNORECASE)),
+                "expected EXE name")
         p, n = C.c_void_p, C.c_uint32
         fetch = _bind(self._lib, "list_windows_exact", C.c_int32, p, C.c_char_p, C.c_bool, C.POINTER(p))
         count = _bind(self._lib, "exact_window_list_count", n, p)
@@ -429,7 +489,7 @@ class NativeControls:
             require(item.version == 2 and item.size == C.sizeof(_ExactWindow), "incompatible window record")
             w = item.window
             name = (w.app or b"").decode()
-            if name.casefold() != app.casefold():
+            if app is not None and name.casefold() != app.casefold():
                 return None
             row = dict(app=name, window_id=(w.id or b"").decode(), pid=w.pid, title=(w.title or b"").decode())
             if exact:
@@ -440,23 +500,23 @@ class NativeControls:
                 require(not w.has_bounds or all(math.isfinite(v) for v in w.bounds), "invalid window bounds")
             return row
 
-        return self._list("windows", fetch, (app.encode(), False), count, get, free, decode)
+        return self._list("windows", fetch, (app.encode() if app else None, False), count, get, free, decode)
 
     def controls(self, window, app, *, expected_pid):
         """Return button and checkbox labels from a fresh scoped snapshot, never reusable refs."""
         self._ready()
         require(self._window_digest and re.fullmatch(r"w-[1-9][0-9]*", window),
                 "expected a window build and window ID")
-        hwnd = _check_owner(window, expected_pid)
-        snap = self._read("snapshot", self._observe_window, hwnd)
-        _check_owner(window, expected_pid)
+        hwnd = self._checked_window(window, expected_pid)
+        snap = self._control_snapshot(window, hwnd)
+        self._checked_window(window, expected_pid)
         return [dict(role=node["role"], name=node["name"], states=node.get("states", []))
                 for node in scoped_nodes(snap, window, app)
                 if node.get("role") in ("button", "checkbox") and node.get("name")]
 
     def _snapshot_counts(self, window, app, pid, hwnd):
-        snap = self._read("snapshot", self._observe_window, hwnd)
-        _check_owner(window, pid)
+        snap = self._control_snapshot(window, hwnd)
+        self._checked_window(window, pid)
         counts = {}
         for node in scoped_nodes(snap, window, app):
             native = node.get("native_id") or {}
@@ -477,7 +537,7 @@ class NativeControls:
         require(self._surface is not None and re.fullmatch(r"w-[1-9][0-9]*", window)
                 and isinstance(app, str) and re.fullmatch(r"[^/\\\x00]+\.exe", app, re.IGNORECASE),
                 "expected bundled library, window ID and EXE name")
-        hwnd = _check_owner(window, pid)
+        hwnd = self._checked_window(window, pid)
         # Discovery and twins need the full snapshot. For a selected manual
         # control or canvas the DLL re-reads the HWND, UIA and state under lease.
         counts = {} if canvas_only or manual_only else self._snapshot_counts(window, app, pid, hwnd)
@@ -500,7 +560,7 @@ class NativeControls:
             elif item["kind"] in ("scintilla", "vertical") or counts.get(
                     (item["kind"], item.get("name"), str(item["id"])), 0) >= 2:
                 tickets.append(item)
-        _check_owner(window, pid)
+        self._checked_window(window, pid)
         return tickets
 
     def targets(self, window, app, *, expected_pid):
@@ -513,10 +573,10 @@ class NativeControls:
         require(self._surface is not None and re.fullmatch(r"w-[1-9][0-9]*", window)
                 and isinstance(app, str) and re.fullmatch(r"[^/\\\x00]+\.exe", app, re.IGNORECASE),
                 "expected a specific window ID and EXE name")
-        hwnd = _check_owner(window, expected_pid)
+        hwnd = self._checked_window(window, expected_pid)
         self._snapshot_counts(window, app, expected_pid, hwnd)
         items = _candidate_handles(hwnd, expected_pid, set(), raster_list=True)
-        _check_owner(window, expected_pid)
+        self._checked_window(window, expected_pid)
         return items
 
     def _raster(self, window, app, child, pid, *, mode=1, query=None):
@@ -525,7 +585,7 @@ class NativeControls:
                 and isinstance(app, str) and re.fullmatch(r"[^/\\\x00]+\.exe", app, re.IGNORECASE)
                 and type(child) is int and 0 < child <= 0xffffffff,
                 "expected a specific canvas HWND, window ID and EXE name")
-        hwnd = _check_owner(window, pid)
+        hwnd = self._checked_window(window, pid)
         require(hwnd != child, "select a child canvas only")
         item = self._read("gs_surface", self._surface, hwnd, pid, child, app.encode(), 0, mode,
                           _ticket_bytes(query) if query is not None else None)
@@ -533,7 +593,7 @@ class NativeControls:
                 (hwnd, pid, child, app, "raster") and re.fullmatch(r"[0-9a-f]{16}", item["frame"])
                 and len(item["size"]) == 2 and all(type(x) is int and 96 <= x <= 4096 for x in item["size"]),
                 "inconsistent canvas identity")
-        _check_owner(window, pid)
+        self._checked_window(window, pid)
         return item
 
     def raster_target(self, window, app, child, *, expected_pid):
@@ -601,7 +661,7 @@ class NativeControls:
                 return dict(apply=False, results=["planned"], point=item["point"], end=item["end"])
             op, status = (16, "local_change") if drag_by is None else (17, "translation_verified")
             encoded = _ticket_bytes(item)
-            hwnd = _check_owner(window, expected_pid)
+            hwnd = self._checked_window(window, expected_pid, dispatch=True)
             report["results"] = ["unknown"]
             entered = True
             data = self._read("gs_surface", self._surface, hwnd, expected_pid, child, app.encode(), op, 0, encoded)
@@ -662,7 +722,7 @@ class NativeControls:
             if not apply:
                 return dict(apply=False, results=["planned"], point=item["point"])
             encoded = _ticket_bytes(item)
-            hwnd = _check_owner(window, expected_pid)
+            hwnd = self._checked_window(window, expected_pid, dispatch=True)
             report["results"] = ["unknown"]
             entered = True
             data = self._read("gs_surface", self._surface, hwnd, expected_pid, child, app.encode(), 15, 0, encoded)
@@ -686,7 +746,7 @@ class NativeControls:
                 return {"apply": False, "results": ["planned"]}
             op = 13 if direction == "up" else 14
             encoded = _ticket_bytes(item)
-            hwnd = _check_owner(window, expected_pid)
+            hwnd = self._checked_window(window, expected_pid, dispatch=True)
             report["results"] = ["unknown"]
             entered = True
             data = self._read("gs_surface", self._surface, hwnd, expected_pid, child, app.encode(), op, 0, encoded)
@@ -751,9 +811,9 @@ class NativeControls:
             if not apply:
                 return {"apply": False, "results": ["planned"]}
             self._ready()
-            hwnd = _check_owner(window, expected_pid)
             encoded = _ticket_bytes(item)
             op = _SURFACE_OP[command]
+            hwnd = self._checked_window(window, expected_pid, dispatch=True)
             report["results"] = ["unknown"]
             dispatch = True
             data = self._read("gs_surface", self._surface, hwnd, expected_pid, item["hwnd"],
@@ -807,11 +867,12 @@ class NativeControls:
                 snap = self._read("snapshot", self._observe, app.encode("utf-8"), 0, 10, True, True)
                 jobs, results = resolve_targets(snap, window, app, actions)
             else:
-                hwnd = _check_owner(window, expected_pid)
-                snap = self._read("snapshot", self._observe_window, hwnd)
+                hwnd = self._checked_window(window, expected_pid)
+                snap = self._control_snapshot(window, hwnd)
                 jobs, results = resolve_targets(snap, window, app, actions,
                                                 native_tristate=self._control is not None)
-                _check_owner(window, expected_pid)
+                if not (apply and jobs):
+                    self._checked_window(window, expected_pid, dispatch=apply)
             report["results"] = results
             if apply and jobs:
                 _check_scope()
@@ -819,6 +880,10 @@ class NativeControls:
                 if self._control is None:
                     check_background_window(window)
                 _, verb, ref = jobs[0]
+                if self._window_digest is not None:
+                    self._checked_window(window, expected_pid, dispatch=True)
+                else:
+                    require(self._task_owner is None, "task dispatch needs a pinned window adapter")
                 results[0] = "unknown"
                 dispatch = True
                 if verb == "mixed":
