@@ -42,7 +42,7 @@ class _Window(C.Structure):
 
 
 class _ExactWindow(C.Structure):
-    # agent_desktop.h v1.4.1, AdExactWindowInfo v2. Fields belong to the list.
+    # agent_desktop.h v1.4.1, AdExactWindowInfo v2. Borrow list entries. Free single results separately.
     _fields_ = [("version", C.c_uint32), ("size", C.c_uint32), ("window", _Window),
                 ("instance", C.c_char_p), ("accessible", C.c_bool)]
 
@@ -273,6 +273,22 @@ def _public_target(item):
     return view
 
 
+def _decode_window(item, app=None, *, exact=True):
+    require(item.version == 2 and item.size == C.sizeof(_ExactWindow), "incompatible window record")
+    w = item.window
+    name = (w.app or b"").decode()
+    if app is not None and name.casefold() != app.casefold():
+        return None
+    row = dict(app=name, window_id=(w.id or b"").decode(), pid=w.pid, title=(w.title or b"").decode())
+    if exact:
+        require(item.instance and w.pid and re.fullmatch(r"w-[1-9][0-9]*", row["window_id"]),
+                "incomplete process instance")
+        row.update(process_instance=item.instance.decode(), accessible=item.accessible,
+                   focused=w.focused, bounds=list(w.bounds) if w.has_bounds else None)
+        require(not w.has_bounds or all(math.isfinite(v) for v in w.bounds), "invalid window bounds")
+    return row
+
+
 class NativeControls:
     """Use as a context manager on one thread. No automatic fallback or action replay."""
 
@@ -282,6 +298,7 @@ class NativeControls:
         self._window_digest = BUNDLED_SHA256 if dll is None else None
         self._task_owner = None
         self.handle = None
+        self._window_observers = set()
 
     @classmethod
     def from_window_build(cls, dll, *, sha256):
@@ -486,21 +503,14 @@ class NativeControls:
         free = _bind(self._lib, "exact_window_list_free", None, p)
 
         def decode(item):
-            require(item.version == 2 and item.size == C.sizeof(_ExactWindow), "incompatible window record")
-            w = item.window
-            name = (w.app or b"").decode()
-            if app is not None and name.casefold() != app.casefold():
-                return None
-            row = dict(app=name, window_id=(w.id or b"").decode(), pid=w.pid, title=(w.title or b"").decode())
-            if exact:
-                require(item.instance and w.pid and re.fullmatch(r"w-[1-9][0-9]*", row["window_id"]),
-                        "incomplete process instance")
-                row.update(process_instance=item.instance.decode(), accessible=item.accessible,
-                           focused=w.focused, bounds=list(w.bounds) if w.has_bounds else None)
-                require(not w.has_bounds or all(math.isfinite(v) for v in w.bounds), "invalid window bounds")
-            return row
+            return _decode_window(item, app, exact=exact)
 
-        return self._list("windows", fetch, (app.encode() if app else None, False), count, get, free, decode)
+        rows = self._list("windows", fetch, (app.encode() if app else None, False), count, get, free, decode)
+        # Only publish successfully decoded lists, after releasing borrowed
+        # memory and before the caller can filter or modify its copy.
+        for observe in tuple(self._window_observers):
+            observe((row["window_id"], row["pid"]) for row in rows)
+        return rows
 
     def controls(self, window, app, *, expected_pid):
         """Return button and checkbox labels from a fresh scoped snapshot, never reusable refs."""

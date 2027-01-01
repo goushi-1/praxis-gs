@@ -14,6 +14,8 @@ CC Switch 安装整个技能目录。对 Windows x64 Python 3.11+，直接使用
 | 基线 | Vercel agent-desktop 1.4.1，Rust 1.89.0 MSVC，`release-ffi` |
 | 许可和修改 | [Apache 2.0](../bin/windows-x64/LICENSE) · [修改与依赖声明](../bin/windows-x64/THIRD-PARTY-NOTICES.txt) · [Rust 标准库声明](../bin/windows-x64/COPYRIGHT-library.html) |
 
+[应用生命周期](application-lifecycle.md)直接复用现有 DLL。95 个 PE 导出中，Python 直接绑定 33 个。新增两处绑定，沿用 ABI 7 及 x64 的 96 字节精确窗口布局。上游 1.4.1 的 [启动入口](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/ffi/src/apps/launch.rs)接受适配器、UTF-8 路径、无符号 64 位毫秒预算和单条记录的输出指针。沿用[上游 Windows 启动策略](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/windows/src/system/launch.rs)。适配器所属线程读取结果，先复制成功字段或错误送达状态，进入调用后始终用 [ad_release_exact_window_fields](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/ffi/src/windows/free_one.rs) 释放一次。列表借用的元素仍由列表释放。监测线程只读 Win32 输入和前台信息。未更换 DLL、补丁或第三方依赖。
+
 这是 Praxis GS 基于上游的独立构建。只从可信仓库安装。摘要可发现文件缺失、损坏或脚本与库版本不一致。若脚本和库同时被替换，单靠随包摘要无法证明来源。系统策略拒绝加载、运行库缺失或平台不支持时应报告错误。不要关闭保护、忽略校验或重放已派发的操作。
 
 ## 能力边界

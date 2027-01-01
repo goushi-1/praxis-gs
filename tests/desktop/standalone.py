@@ -97,7 +97,9 @@ def analyze(skill):
                 if func in ("_bind", "nc._bind"):
                     bindings.add("ad_" + ast.literal_eval(node.args[1]))
     assert bindings <= exports, bindings - exports
-    assert bindings & REQUESTED == {"ad_list_displays", "ad_list_surfaces_exact", "ad_list_apps"}
+    assert bindings & REQUESTED == {"ad_list_displays", "ad_list_surfaces_exact", "ad_list_apps",
+                                    "ad_launch_app_exact"}
+    assert "ad_release_exact_window_fields" in bindings
     assert {"ad_app_list_count", "ad_app_list_get", "ad_app_list_free"} <= bindings
     return dict(sha256=hashlib.sha256(data).hexdigest(), bytes=len(data), exports=len(exports),
                 requested=len(REQUESTED), bound=sorted(bindings), newly_bound=sorted(REQUESTED & bindings))
@@ -189,6 +191,20 @@ def exercise(root, scripts, dll, total):
     assert not invalid["ready"] and invalid["delivery"] == "not_sent"
     invoke("incomplete_icon","check_desktop",["--diagnose-app",app,"--icon-id","1"],2,no_json=True)
     assert not invoke("wrong_owner","background_controls",group,2)["recheck_before_retry"]
+    # Public Python endpoints must not need a launcher to diagnose an absent
+    # file or to enforce task scope. No command is ever authorized here.
+    with d.DesktopTask() as task:
+        for key, fn in (("absent_exe", task.attach_running), ("read_only", task.launch)):
+            try:
+                fn(root / "absent.exe", title="standalone")
+            except d.TaskError as error:
+                assert error.info["delivery"] == "not_sent"
+                if key == "read_only":
+                    assert error.code == "permission"
+                cases[key] = error.code
+            else:
+                raise AssertionError(key)
+        assert task.last_launch() is None and not task.counts["launch_calls"]
     assert not events and total() == 1, (events, total())
     print(json.dumps(dict(result, python=sys.version.split()[0], cli_found=False, child_processes=total()-1,
                           subprocess_or_network_events=events, cases=cases)))

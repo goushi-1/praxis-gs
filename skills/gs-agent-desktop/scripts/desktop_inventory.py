@@ -141,6 +141,10 @@ class _Win32:
         return rows, skipped
 
     def process(self, pid):
+        path, stamp = self.image_identity(pid)
+        return Path(path).name, stamp
+
+    def image_identity(self, pid):
         handle = self.open(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
         if not handle:
             raise _win_error()
@@ -162,7 +166,7 @@ class _Win32:
                 raise TaskError("window_changed", "process exited")
             check(stamp[0].value, "missing process creation time", "unavailable")
             check(self._session(pid) == self._session(os.getpid()), "session changed", "window_changed")
-            return Path(name.value).name, stamp[0].value
+            return name.value, stamp[0].value
         finally:
             self.close(handle)
 
@@ -197,6 +201,10 @@ class _Win32:
                 if pid in pids or hwnd in ids:
                     check(hwnd not in result, "duplicate HWND", "ambiguous")
                     result[hwnd] = (pid, tid)
+                if task is not None and task._document_tracks:
+                    # Negative evidence belongs to the pending document, not
+                    # to the caller's result filter. Keep it even on abort.
+                    task._note_windows(((f"w-{hwnd}", pid),))
                 return True
             except BaseException as error:
                 errors.append(error)  # Exceptions cannot unwind through ctypes.
@@ -489,7 +497,8 @@ def inventory(task, app, pid, tray, titles, timeout_ms):
                   if r["pid"] in processes or selected(r["app"], r["pid"])}
         budget()
         exact = {}
-        for r in task.backend.native.windows(app, exact=True):
+        native_rows = task._adapter.windows(app, exact=True)
+        for r in native_rows:
             if selected(r["app"], r["pid"]):
                 hwnd = int(r["window_id"][2:])
                 check(hwnd not in exact, "duplicate window", "ambiguous")
@@ -498,6 +507,7 @@ def inventory(task, app, pid, tray, titles, timeout_ms):
         budget()
         pairs = _handles(task, source, processes, set(exact) | set(watched), budget)
         budget()
+        task._note_windows((f"w-{hwnd}", pair[0]) for hwnd, pair in pairs.items())
         for hwnd, scope in watched.items():
             owner = scope[2]
             if ((hwnd in pairs and pairs[hwnd] != (owner, scope[4]))
