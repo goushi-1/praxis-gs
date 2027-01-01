@@ -59,8 +59,9 @@ class Queries(unittest.TestCase):
         self.assertEqual(len(self.backend.observations), 6)
 
     def test_value_is_fresh_and_no_implicit_trim(self):
-        for self.backend.values[0] in ("", "  ", "第二行\n三"):
-            self.assertEqual(self.read()["value"], self.backend.values[0])
+        for value in ("", "  ", "第二行\n三"):
+            self.backend.values[0] = value
+            self.assertEqual(self.read()["value"], value)
 
     def test_unsupported_and_absent(self):
         self.change(lambda row, _: row.pop("value"))
@@ -124,6 +125,18 @@ class Queries(unittest.TestCase):
         self.assertNotIn("observation", page)
         self.assertNotIn("ref_id", json.dumps(page))
         self.refuse(command="snapshot", key=None, limit=201)
+
+    def test_malformed_target_not_forwarded_to_ffi(self):
+        with patch.object(self.backend, "windows", side_effect=AssertionError):
+            for key, value in (("pid",True), ("app","other.exe\0demo.exe"), ("window_id","w-0"),
+                               ("app","../demo.exe"), ("window_id","w-4294967296"),
+                               ("process_instance","bad stamp"), ("title","safe\0rest")):
+                with patch.dict(self.target,{key:value}):
+                    self.refuse()
+
+    def test_complex_value_not_returned_as_text(self):
+        self.change(lambda row,_:row.update(value={"foreign":"sensitive"}))
+        self.assertNotIn("sensitive", str(self.refuse("unavailable")))
 
     def test_stale_target(self):
         for key, changed in (("title","second"),("pid",200),("inventory_class","other"),

@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import math
+import re
 import time
 
-from desktop_task import DEFAULT_FIELDS, EXPECT_FIELDS, TaskError, View, _timeout, check
+from desktop_task import DEFAULT_FIELDS, EXPECT_FIELDS, TaskError, View, _creation_stamp, _timeout, check
 
 
 PROPERTIES = ("role", "title", "value", "text", "states", "bounds")
@@ -59,6 +60,10 @@ def _property(view, where, key, predicate):
     else:
         value = row[key]
     check(value is not None, "property unavailable", "unavailable")
+    if key in ("role", "title", "value", "text"):
+        check(type(value) is str, "not a text property", "unavailable")
+    if key == "states":
+        check(all(type(v) is str for v in value), "invalid state", "unavailable")
     result = dict(property=key, value=value, source="snapshot")
     if key == "bounds":
         result["live"] = False
@@ -80,6 +85,12 @@ def observe(task, command, target, *, where=None, key=None, fields=DEFAULT_FIELD
                                       for k in ("app", "title", "inventory_class", "window_id", "process_instance"))
           and all(type(target.get(k)) is int and 0 < target[k] <= 0xffffffff for k in ("pid","thread_id")),
           "require an exact inventory record")
+    check(re.fullmatch(r"w-[1-9][0-9]{0,9}", target["window_id"])
+          and int(target["window_id"][2:]) <= 0xffffffff
+          and re.fullmatch(r'[^/\\:*?"<>|\x00-\x1f]+\.exe', target["app"], re.I)
+          and _creation_stamp(target["process_instance"]) is not None
+          and not any("\0" in target[k] for k in ("inventory_class", "title")),
+          "invalid inventory identity")
     check(type(depth) is int and 1 <= depth <= 64 and type(limit) is int and 1 <= limit <= 200,
           "invalid depth or limit")
     query = {} if where is None else where
