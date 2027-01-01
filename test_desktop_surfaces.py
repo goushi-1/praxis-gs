@@ -107,6 +107,53 @@ class Ownership(unittest.TestCase):
         row.update(pid=100,parent_id="w-88")
         self.reject("window_changed",children=True)
 
+    def test_known_top_level_reused_in_child_listing(self):
+        row = dict(pid=100, thread_id=91, class_name="Fixture", enabled=True, visible=True,
+                   window_id="w-12", parent_id="w-9")
+        self.b.descendants.side_effect = lambda hwnd,*_: [row] if hwnd==9 else []
+        self.reject("window_changed", children=True)
+        self.assertIn("w-12",self.task._retired)
+        self.assertNotIn("w-9",self.task._retired)
+        self.w.verify()
+
+    def _partial_child(self, first, second, name, parent):
+        # Exercise the low-level callback even on simulation-only hosts.
+        provider = object.__new__(desktop_surfaces._Win32)
+        provider.owner_thread = Mock(side_effect=[first,second])
+        provider.callback = lambda f: f
+        provider.enabled = provider.visible = lambda hwnd: True
+        def read_class(hwnd, dest, size):
+            dest.value = name
+            return len(name)
+        provider.class_name = read_class
+        def bind(lib, fn, *args):
+            if fn == "GetAncestor":
+                return lambda hwnd, flag: parent
+            self.assertEqual(fn, "EnumChildWindows")
+            return lambda hwnd, cb, data: cb(12, data)
+        with patch.object(desktop_surfaces.C, "WinDLL", create=True), \
+                patch.object(desktop_surfaces,"_function",side_effect=bind):
+            with self.assertRaises((d.TaskError,PermissionError)):
+                desktop_surfaces._children(self.task, provider, 9, 100, lambda: 50, 10)
+        self.assertNotIn("w-9", self.task._retired)
+        self.w.verify()
+
+    def test_first_child_owner_change_survives_parent_failure(self):
+        self._partial_child((222,8), (100,8), "Fixture", None)
+        self.assertIn("w-12",self.task._retired)
+
+    def test_child_class_change_survives_parent_failure(self):
+        self._partial_child((100,8), (100,8), "NewFrame", None)
+        self.assertIn("w-12",self.task._retired)
+
+    def test_final_child_thread_change_cannot_restore_old_window(self):
+        self._partial_child((100,8), (100,91), "Fixture", 9)
+        self.assertIn("w-12",self.task._retired)
+
+    def test_temporarily_unreadable_child_is_not_replacement(self):
+        self._partial_child((100,8), PermissionError(), "Fixture", 9)
+        self.assertNotIn("w-12",self.task._retired)
+
     def test_conflict_invalidates_view(self):
         self.b._surfaces.side_effect=lambda _: setattr(self.b,"tick",33) or self.labels
         self.reject("input_conflict")

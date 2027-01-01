@@ -2,12 +2,12 @@
 import ctypes as C
 from collections import defaultdict
 
-from desktop_inventory import _Win32, _function, _provider
+from desktop_inventory import _Win32, _function, _note_owner, _provider, _read_owner
 from desktop_lifecycle import _Watch
 from desktop_task import TaskError, _native_error, check
 
 
-def _children(source, root, pid, remaining, limit):
+def _children(task, source, root, pid, remaining, limit):
     if not isinstance(source, _Win32):
         return source.descendants(root, pid, remaining, limit)
     user = C.WinDLL("user32", winmode=0x800, use_last_error=True)
@@ -20,16 +20,21 @@ def _children(source, root, pid, remaining, limit):
         try:
             remaining()
             check(len(result) < limit, "too many child windows", "unavailable")
-            owner, thread = source.owner_thread(hwnd)
+            (owner, thread), _ = _read_owner(task, source, hwnd)
             check(owner == pid, "cross-process child", "unavailable")
             direct = parent(hwnd, 1)  # GA_PARENT, never GW_OWNER
             name = C.create_unicode_buffer(256)
-            check(direct and source.class_name(hwnd, name, len(name)),
-                  "cannot verify child window", "unavailable")
+            length = source.class_name(hwnd, name, len(name))
+            if not (0 < length < len(name)-1 and name.value):
+                task._invalidate_observations(hwnd)
+                raise TaskError("unavailable", "cannot verify child class")
+            check(not _note_owner(task, hwnd, (owner, thread), name.value),
+                  "bound window replaced by a child", "window_changed")
+            check(direct, "cannot verify child parent", "unavailable")
             result.append(dict(window_id=f"w-{hwnd}", parent_id=f"w-{direct}", pid=owner,
                                thread_id=thread, class_name=name.value, visible=bool(source.visible(hwnd)),
                                enabled=bool(source.enabled(hwnd))))
-            check(source.owner_thread(hwnd) == (owner, thread) and parent(hwnd, 1) == direct,
+            check(_read_owner(task, source, hwnd)[0] == (owner, thread) and parent(hwnd, 1) == direct,
                   "child changed during walk", "window_changed")
             return True
         except BaseException as exc:
@@ -84,7 +89,14 @@ def _sample(w, watch, children, limit):
         items[wid] = _row(row,pid,"root" if wid == root else "owned")
         check(len(items) <= limit, "too many related windows", "unavailable")
         if children:
-            rows = _children(source, int(wid[2:]), pid, watch.remaining, limit-len(items))
+            rows = _children(w.task, source, int(wid[2:]), pid, watch.remaining, limit-len(items))
+            # Even a failed walk must retain positive replacement evidence for
+            # a former top-level window. Never infer identity from parentage.
+            for r in rows:
+                child = r["window_id"]
+                if child in w.task.instances:
+                    check(not _note_owner(w.task, int(child[2:]), (r["pid"], r["thread_id"]),
+                                          r["class_name"]), "child ownership changed", "window_changed")
             descendants = {r["window_id"]:r for r in rows}
             check(len(descendants) == len(rows), "duplicate child HWND", "ambiguous")
             for key,node in descendants.items():
