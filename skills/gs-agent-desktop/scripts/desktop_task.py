@@ -729,6 +729,7 @@ class DesktopTask:
         self._foreground_limits = {}
         self._last_launch = None
         self._launch_pending = False
+        self._placement_pending = False
         self._paused = False
         self._unconfirmed_dispatch = False
         self._receipt_scope = token_hex(16)
@@ -1241,7 +1242,8 @@ class DesktopTask:
 
     def _needs_reconciliation(self):
         active = self._interruption
-        return self._launch_pending or (active is not None and active.started and active.goal is not None)
+        return (self._launch_pending or self._placement_pending
+                or (active is not None and active.started and active.goal is not None))
 
     def last_receipt(self):
         """Detached at the return of the last non-read perform, not an ongoing authorization."""
@@ -1303,6 +1305,17 @@ class Window:
         self._subroots = {}
         self._editor_sample = None
         self._coverage_context = None
+
+    def placement(self, *, timeout_ms=3000):
+        """Query the current physical outer frame of an inventory-bound main window."""
+        from desktop_placement import placement
+        return placement(self, None, "read", None, None, None, None, timeout_ms)
+
+    def window_op(self, operation, *, mode="read", x=None, y=None, width=None, height=None, timeout_ms=3000):
+        """Preview a move/resize, or request one verified background placement."""
+        from desktop_placement import placement
+        check(operation is not None, "missing window operation")
+        return placement(self, operation, mode, x, y, width, height, timeout_ms)
 
     def track_document(self, where, *, expected, field="value", timeout_ms=5000):
         """Arm a one-use relocation check with an independently known document identifier."""
