@@ -198,12 +198,13 @@ class _Win32:
                     raise
                 # A later callback, budget check or EnumWindows itself can fail.
                 _note_owner(task, hwnd, (pid, tid))
+                if task is not None and task._document_tracks:
+                    # Negative evidence belongs to the pending document, not
+                    # to the caller's result filter. Keep it even on abort.
+                    task._note_windows(((f"w-{hwnd}", pid),))
                 if pid in pids or hwnd in ids:
                     check(hwnd not in result, "duplicate HWND", "ambiguous")
                     result[hwnd] = (pid, tid)
-                    if task is not None:
-                        # Negative evidence only, even if EnumWindows later fails.
-                        task._note_windows(((f"w-{hwnd}", pid),))
                 return True
             except BaseException as error:
                 errors.append(error)  # Exceptions cannot unwind through ctypes.

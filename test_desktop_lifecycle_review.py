@@ -358,6 +358,82 @@ class LifecycleReview(unittest.TestCase):
         w.verify()
         self.assertEqual(self.attach().scope,w.scope)
 
+
+    def _filtered_walk(self, *, other_pid=False, interrupted=False, reverse=False, replacement=False):
+        w, ticket = self.record()
+        self.backend.add(10)
+        # A hidden peer has no DLL list row. The OS still visits both HWNDs.
+        del self.backend.dll[10]
+        source = object.__new__(suite.inv._Win32)
+        source.callback = getattr(suite.C, "WINFUNCTYPE", suite.C.CFUNCTYPE)(
+            suite.C.c_int, suite.C.c_void_p, suite.C.c_ssize_t)
+        source.owner_thread = self.backend.owner_thread
+        def enumerate_all(visit, arg):
+            for hwnd in ((10,9) if reverse else (9,10)):
+                if not visit(hwnd,0):
+                    return 0
+            if interrupted:
+                raise TimeoutError("cancelled after both windows")
+            return 1
+        source.enumerate = enumerate_all
+        def filtered():
+            if other_pid:
+                return self.task.inventory("demo.exe",pid=1234)
+            return self.task.inventory("other.exe")
+        with patch.object(self.backend,"handles",source.handles):
+            if interrupted:
+                self.refuse("timeout",filtered)
+            else:
+                result=filtered()
+                self.assertEqual((result["apps"],result["windows"],result["candidate_ids"]),([],[],[]))
+        self.backend.add(10)
+        if not replacement:
+            self.exclude(w,ticket)
+            return
+        self.backend.remove(9)
+        self.backend.add(11)
+        calls = []
+        original = self.backend.snapshot
+        def sample(hwnd,*args,**kw):
+            calls.append(hwnd)
+            return original(hwnd,*args,**kw)
+        with patch.object(self.backend,"snapshot",side_effect=sample):
+            current=ticket.relocate()
+        self.assertEqual((current.hwnd,calls),(11,[11,11]))
+        self.refuse("permission",lambda:current._approved("activate"))
+        self.assertFalse(self.backend.invocations)
+
+    def test_partial_os_walk_unrelated_app_excludes_hidden_peer(self):
+        self._filtered_walk()
+
+    def test_partial_os_walk_unrelated_pid_excludes_hidden_peer(self):
+        self._filtered_walk(other_pid=True)
+
+    def test_partial_os_walk_filter_does_not_erase_peer_before_timeout(self):
+        self._filtered_walk(interrupted=True,reverse=True)
+
+    def test_partial_os_walk_filter_still_allows_new_window(self):
+        self._filtered_walk(other_pid=True,reverse=True,replacement=True)
+
+    def test_filtered_sibling_with_missing_existence(self):
+        w, ticket = self.record()
+        self.backend.add(10)
+        del self.backend.dll[9]  # original exists but the native list omitted it
+        with patch.object(self.backend,"exists",side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                self.task.native.windows("demo.exe")
+        self.assertNotIn("w-9", self.task._retired)
+        self.exclude(w,ticket)
+
+    def test_filtered_list_detects_loss_before_reference_reuse(self):
+        w, ticket = self.record()
+        self.backend.remove(9)
+        self.backend.add(11)
+        self.task.native.windows("demo.exe")
+        self.assertIn("w-9",self.task._retired)
+        self.assertEqual(ticket.relocate().hwnd,11)
+        self.refuse("window_changed",w.verify)
+
     def test_hidden_sibling_seen_only_in_win32_census(self):
         w, ticket = self.record()
         self.backend.add(10)

@@ -11,7 +11,7 @@ import threading
 import time
 
 import native_controls as nc
-from desktop_inventory import _Win32, _function, _note_process, _provider, _query, _retire, _same_token, _token
+from desktop_inventory import _Win32, _exists, _function, _note_process, _provider, _query, _retire, _same_token, _token
 from desktop_task import TaskError, _conflict, _exclusive, _native_error, _timeout, check, digest
 
 
@@ -427,14 +427,28 @@ class _Siblings:
     def __init__(self, window, source):
         self.hwnd, self.pid = window.hwnd, window.scope[2]
         self.source = source
+        self.task = window.task
         self.known = {window.scope[0]}
         window.task._document_tracks.add(self)
 
     def observe(self, ids):
-        # A list may be filtered or omit a hidden original. A successful
-        # direct binding can likewise observe just the sibling.
-        if ids - self.known and (f"w-{self.hwnd}" in ids or self.source.exists(self.hwnd)):
+        # A filtered list can omit a hidden original. Never promote a
+        # previously observed sibling after an inconclusive existence probe.
+        if not ids - self.known:
+            return
+        if f"w-{self.hwnd}" in ids:
             self.known.update(ids)
+            return
+        try:
+            present = _exists(self.source, self.hwnd)
+        except BaseException:
+            self.known.update(ids)
+            self.task._invalidate_observations(self.hwnd)
+            raise
+        if present:
+            self.known.update(ids)
+        else:
+            _retire(self.task, self.hwnd)
 
 
 def track_document(window, where, expected, field, timeout):
@@ -502,7 +516,7 @@ class _Document:
         wid, _, pid, stamp, _ = old.scope
         # Loss from a filtered list alone is not destruction. A hidden, minimized
         # or recycled HWND must not be followed to a second document.
-        check(not source.exists(old.hwnd), "original HWND still exists", "unavailable")
+        check(not _exists(source, old.hwnd), "original HWND still exists", "unavailable")
         _retire(task, old.hwnd)
         keep = {other for other, scope in task.instances.items()
                 if scope[2] != pid or (other in self._siblings.known and other != wid)}
@@ -514,7 +528,7 @@ class _Document:
             watch.remaining()
             _process(watch.task, source, path, pid, _token(stamp))
             data = _inventory(watch, path, pid)
-            check(len(data["apps"]) == 1 and not source.exists(old.hwnd),
+            check(len(data["apps"]) == 1 and not _exists(source, old.hwnd),
                   "original instance lost or handle reused", "window_changed")
             matches = [r["exact"] for r in data["windows"]
                        if r["window_id"] not in self._siblings.known and "exact" in r and r["title"] == old.title]
