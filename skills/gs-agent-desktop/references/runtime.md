@@ -21,3 +21,23 @@ python -I -B -X utf8 scripts/check_desktop.py --status
 ## 构建依据与区别
 
 沿用[原有 ABI 7 构建及许可证](window-build.md)。读取[版本回执](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/ffi/src/commands/version.rs)后释放原生字符串，包括失败时返回的字符串。使用[原生权限探测](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/ffi/src/adapter.rs)与[Windows 平台报告](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/windows/src/system/permissions.rs)的显示器条件。未实现上游 `--request` 或 `--guide`，不尝试提权。为隔离调用方的会话目录，未调用会读取持久化引用的[原版 status](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/core/src/commands/status.rs)。
+
+## 命令与指南查询
+
+在当前 Skill 目录下执行。以下请求均为只读，无需外部 CLI 或联网。
+
+```powershell
+python -I -B -X utf8 scripts/gs_desktop.py skills list
+python -I -B -X utf8 scripts/gs_desktop.py skills path
+python -I -B -X utf8 scripts/gs_desktop.py skills get desktop --full
+python -I -B -X utf8 scripts/gs_desktop.py skills get platform --reference window-inventory
+python -I -B -X utf8 scripts/gs_desktop.py version --json
+python -I -B -X utf8 scripts/gs_desktop.py status --json
+python -I -B -X utf8 scripts/gs_desktop.py permissions --json
+```
+
+`skills get` 输出 Markdown。加 `--json` 后和其他命令一样返回 `ok` 和 `data`，退出码为 0。错误退出码为 2，返回 `ok=false`、`error.code` 和 `error.delivery=not_sent`。未知参数或指南为 `invalid_input`。随包文件缺失或读取不完整为 `guide_unavailable`，不返回半份指南。已有 `check_desktop.py` 继续使用原报告格式。
+
+Python 从 `desktop_guides` 导入 `skills`，例如 `skills("get", "windows", reference="runtime")`。查找接受 `desktop`、`windows`、`platform`、`ffi` 和列表给出的别名。参考页只接受该指南列出的相对名称、文件名或不含扩展名的短名。`--ref` 与 `--reference` 等价，不能和 `--full` 同用。指南读取不启动桌面适配器，也不读取其他 Skill 或会话资料。
+
+与上游的差异包括 `skills path` 报告 `location=skill`，内容来自本次 GS 安装。通用与 Windows 指南包含 GS 入口和使用边界。FFI 指南仅涉及随包 DLL 的实际构建和接入。此处没有嵌入原版完整文档，也不提供其他操作系统指南。
