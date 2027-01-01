@@ -77,6 +77,44 @@ def _displays(w):
     return sorted((item["id"], _rect(item["bounds"]), item["scale"]) for item in items)
 
 
+def _window_dpi(source, hwnd):
+    if not isinstance(source, _Win32):
+        return source.window_dpi(hwnd)
+    user = C.WinDLL("user32", winmode=0x800, use_last_error=True)
+    context = _function(user, "GetWindowDpiAwarenessContext", C.c_void_p, C.c_void_p)
+    awareness = _function(user, "GetAwarenessFromDpiAwarenessContext", C.c_int, C.c_void_p)
+    dpi = _function(user, "GetDpiForWindow", C.c_uint, C.c_void_p)
+    return awareness(context(hwnd)), dpi(hwnd)
+
+
+def _roundtrip(value, native, physical):
+    """Test integer virtualization in monitor-relative physical pixels."""
+    logical = (2 * value * native + physical) // (2 * physical)
+    return (2 * logical * physical + native) // (2 * native) == value
+
+
+def _grid(source, hwnd, op, before, goal, screens):
+    """Do not ask a scaled, legacy HWND for a known inexact coordinate."""
+    kind, native = _window_dpi(source, hwnd)
+    check(type(kind) is int and kind in (0, 1, 2) and type(native) is int and native > 0,
+          "missing target DPI evidence", "unavailable")
+    if kind == 2 or goal == before:
+        return kind, native
+    left, top, width, height = goal
+    matches = [(x, y, scale) for _, (x, y, dx, dy), scale in screens
+               if x <= left and y <= top and left+width <= x+dx and top+height <= y+dy]
+    check(len(matches) == 1, "require one display for a scaled target", "unavailable")
+    x, y, scale = matches[0]
+    check(type(scale) in (float, int) and 0 < scale <= 64, "missing display scale", "unavailable")
+    physical = round(96 * scale)
+    check(physical and abs(96 * scale - physical) < .001,
+          "inexact display DPI", "unavailable")
+    values = (left-x, top-y) if op == "move" else (width, height)
+    check(all(_roundtrip(v, native, physical) for v in values),
+          "target DPI cannot preserve these physical pixels", "policy_denied", evidence="dpi_roundtrip")
+    return kind, native
+
+
 def _target(op, frame, x, y, width, height, displays):
     if op == "move":
         check(width is height is None and all(type(v) is int and abs(v) <= 1_000_000 for v in (x,y)),
@@ -158,6 +196,8 @@ def placement(w, op, mode, x, y, width, height, timeout_ms):
                 if op is None:
                     return report
                 goal = _target(op, before, x, y, width, height, screens)
+                grid = _grid(source, w.hwnd, op, before, goal, screens)
+                watch.remaining()
                 report.update(target=goal, status="planned")
                 if not writing:
                     return report
@@ -169,6 +209,8 @@ def placement(w, op, mode, x, y, width, height, timeout_ms):
                 task._invalidate_observations()
                 watch.stage = "placement_dispatch"
                 check(_displays(w) == screens, "display layout changed", "window_changed")
+                check(_grid(source, w.hwnd, op, before, goal, screens) == grid,
+                      "target DPI changed before dispatch", "window_changed")
                 _, current = _evidence(w, source, watch)
                 check(current == before, "placement changed before dispatch", "window_changed")
                 watch.remaining()

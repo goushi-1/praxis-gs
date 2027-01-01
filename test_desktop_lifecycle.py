@@ -34,12 +34,22 @@ def _assert_events(case, folder, phases):
                      "opt-in disposable lifecycle windows")
 class LiveLifecycle(unittest.TestCase):
     @contextmanager
-    def fixture(self, kind, *, running=True, write=True, rebuild=False):
+    def fixture(self, kind, *, running=True, write=True, rebuild=False, per_monitor=False):
         compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
         src = Path(__file__).resolve().parent / "tests/desktop/LifecycleWindows.cs"
         with tempfile.TemporaryDirectory(prefix="GS lifecycle ") as temp:
             folder = Path(temp)
             exe = folder / ("GsLife"+folder.name.split()[-1]+".exe")
+            if per_monitor:
+                # Only the disposable fixture opts in. Never change the caller's process or display.
+                self.assertEqual(kind, "pair")
+                text = src.read_text("utf8")
+                entry = '    static int Main() {'
+                self.assertEqual(text.count(entry), 1)
+                src = folder/"PhysicalViews.cs"
+                src.write_text(text.replace(entry,
+                    '    [DllImport(U)] static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);\n'
+                    + entry + '\n        if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) return 11;'),"utf8")
             if kind == "cancel":
                 # Add a third view only to this disposable copy. All three
                 # share the PID, class, caption and document marker.

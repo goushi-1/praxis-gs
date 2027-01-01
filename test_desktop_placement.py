@@ -27,6 +27,10 @@ class Frames(Catalog):
                          dict(id="right", bounds=[200, 0, 800, 600], scale=1.0, primary=True)]
         self.is_normal = True
 
+    def window_dpi(self, hwnd):
+        assert hwnd == 9
+        return 2, 120
+
     def displays(self):
         return self.monitors
 
@@ -98,6 +102,41 @@ class Placement(unittest.TestCase):
                        ("resize", dict(width=4.5,height=5)), ("close", {})]:
             with self.subTest(op=op, args=kw):
                 self.refused("not_sent", lambda: self.w.window_op(op, mode="background", **kw))
+
+    def test_reject_unrepresentable_physical_frame_before_dispatch(self):
+        # A 96 DPI process on a 120 DPI monitor has no logical Y for 112.
+        with patch.object(place, "_window_dpi", return_value=(0,96), create=True):
+            for mode in ("read","background"):
+                for op,kw in (("move", dict(x=-696,y=112)),("resize",dict(width=402,height=130))):
+                    with self.subTest(mode=mode, op=op):
+                        err = self.refused("policy_denied", lambda: self.w.window_op(op,mode=mode,**kw))
+                        self.assertEqual(err.info["evidence"],"dpi_roundtrip")
+        self.assertFalse(self.t.paused or self.t._placement_pending)
+
+    def test_exact_legacy_and_per_monitor_positions(self):
+        with patch.object(place, "_window_dpi", return_value=(0,96), create=True):
+            result = self.w.window_op("move",x=-696,y=113,mode="background")
+            self.assertEqual(result["after"],(-696,113,280,130))
+        with patch.object(place, "_window_dpi", return_value=(2,120), create=True):
+            result = self.w.window_op("move",x=-696,y=112,mode="background")
+            self.assertEqual(result["after"],(-696,112,280,130))
+        self.assertEqual(len(self.sends),2)
+
+    def test_system_dpi_and_fractional_scale(self):
+        self.b.monitors[0]["scale"] = 1.5
+        with patch.object(place,"_window_dpi",return_value=(1,96),create=True):
+            self.refused("policy_denied",lambda:self.w.window_op("move",x=-695,y=121,mode="background"))
+            self.assertEqual(self.w.window_op("move",x=-695,y=120,mode="background")["after"],
+                             (-695,120,280,130))
+        self.assertEqual(len(self.sends),1)
+
+    def test_late_dpi_recheck_before_invocation(self):
+        with patch.object(place,"_window_dpi",side_effect=[(2,120),(1,120)],create=True):
+            self.refused("window_changed",self.move)
+
+    def test_unreadable_target_dpi_stops_before_invocation(self):
+        with patch.object(place,"_window_dpi",return_value=(0,0),create=True):
+            self.refused("unavailable",self.move)
 
     def test_gap_between_displays_and_overflow(self):
         for x in (-30, 855):
@@ -281,8 +320,8 @@ _actual_prepare = place._prepare
 class LivePlacement(unittest.TestCase):
     fixture = fixtures.LiveLifecycle.fixture
 
-    def exercise(self, op):
-        with self.fixture("pair") as (task, exe, _, proc, _):
+    def exercise(self, op, *, legacy=False):
+        with self.fixture("pair", per_monitor=not legacy) as (task, exe, _, proc, _):
             a,b = _windows(task, exe.name)
             self.assertEqual((a.scope[2],b.scope[2]),(proc.pid,proc.pid))
             self.assertNotEqual(a.hwnd,b.hwnd)
@@ -290,6 +329,11 @@ class LivePlacement(unittest.TestCase):
             original = a.placement()["before"]
             x,y,width,height = original
             options = dict(x=x+16,y=y+12) if op=="move" else dict(width=width+40,height=height+30)
+            if legacy:
+                # A separate, exactly representable displacement on the legacy grid.
+                scale, = [m["scale"] for m in task.displays() if m["primary"]]
+                options = dict(x=x+round(16*scale), y=y+round(12*scale)) if op=="move" else dict(
+                    width=width+round(32*scale), height=height+round(24*scale))
             first = a.window_op(op, **options)
             self.assertFalse(first["dispatch_started"])
             calls = []
@@ -344,6 +388,37 @@ class LivePlacement(unittest.TestCase):
 
     def test_move_same_title_pair(self):
         self.exercise("move")
+
+    def test_legacy_move_and_resize(self):
+        self.exercise("move",legacy=True)
+        self.exercise("resize",legacy=True)
+
+    def test_unscaled_process_physical_request(self):
+        # Repeat the original request on unaware windows. On a 125% screen
+        # Y=112 is between representable rows 111 and 113. No pixel tolerance.
+        with self.fixture("pair") as (task, exe, _, proc, _):
+            a,b = _windows(task, exe.name)
+            self.assertEqual(a.scope[2],proc.pid)
+            before,other = (v.placement()["before"] for v in (a,b))
+            x,y = before[0]+16, before[1]+12
+            scale, = [m["scale"] for m in task.displays() if m["primary"]]
+            reachable = {int(v*scale + .5) for v in range(2048)}
+            with patch.object(place,"_prepare",wraps=place._prepare) as calls:
+                if x in reachable and y in reachable:
+                    r=a.window_op("move",x=x,y=y,mode="background")
+                    self.assertEqual((calls.call_count,r["delivery"],r["after"]), (1,"confirmed",(x,y,*before[2:])))
+                else:
+                    for mode in ("read","background"):
+                        with self.assertRaises(d.TaskError) as refusal:
+                            a.window_op("move",x=x,y=y,mode=mode)
+                        err=refusal.exception
+                        self.assertEqual((err.code,err.info["delivery"],err.info["evidence"]),
+                                         ("policy_denied","not_sent","dpi_roundtrip"))
+                        self.assertFalse(err.info["dispatch_started"])
+                    calls.assert_not_called()
+                    self.assertEqual(a.placement()["before"],before)
+            self.assertEqual(b.placement()["before"],other)
+            self.assertFalse(task.paused or task._unconfirmed_dispatch)
 
     def test_resize_same_title_pair(self):
         self.exercise("resize")
