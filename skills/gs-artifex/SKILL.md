@@ -1,6 +1,6 @@
 ---
 name: gs-artifex
-description: gs-Artifex。面向数字艺术与视觉创作的通用制作技能。涵盖二维设计、三维建模、环境构建、动画、动态影像、程序化生成、着色器与交互体验。根据创作目标灵活选择工具和技术路线，支持多元艺术风格。可分析三维搭建过程片，编排装配与分解动画。 Use for creating, critiquing or refining 2D and 3D art, motion graphics, generative visuals, shaders and interactive experiences.
+description: gs-Artifex。面向数字艺术与视觉创作，按目标和风格选择工具与技法。涵盖二维设计、三维建模、环境构建、动画、动态影像、程序化生成、着色器与交互体验。可评审和改进网页、应用与插件面板的界面设计，分析三维搭建过程片，编排装配与分解动画。 Use for creating, critiquing or refining 2D and 3D art, motion graphics, generative visuals, shaders, UI design and interactive experiences.
 ---
 
 # gs-Artifex
@@ -20,7 +20,8 @@ description: gs-Artifex。面向数字艺术与视觉创作的通用制作技能
 | 生成艺术、交互装置 | 区分作者控制、随机变化和观众输入。按需要保留种子和可调参数。 | 比较不同种子、静止和连续输入下的画面，检查极值、响应延迟和状态恢复。 |
 | 可编辑资产、静帧、离线镜头或 Blender 内实时预览 | **Blender 直接制作**。保留可调的几何节点、修改器、材质与相机。按光传输和交付时间选择 Cycles 或 EEVEE。 | 用指定渲染器检查材质、细线与运动，保存后按需复开核对外部依赖。 |
 | 可探索世界、引擎内摄影或独立运行包 | **Blender + UE**。在源端维护可编辑资产，在 UE 负责世界装配、运行时材质和交互。已有 UE 任务可只操作 UE。 | 先核一个代表构件在两端的尺度、光照与绑定，按需求在游戏世界或独立包验收。 |
-| 浏览器原生 3D、交互网页或可运行的场景代码 | **Three.js 独立制作**。读 [Three.js 制作与验收](references/threejs.md)。可直接用代码生成完整环境，按需使用现有资产。 | 在目标浏览器实际加载、移动观察、检查画面和报错。无需 Blender、UE 或两者的 MCP。 |
+| 网页、应用或插件面板的界面设计 | 沿用目标平台的控件与项目样式。评审或改版时读[界面设计与评审](references/interface.md)。 | 从主要任务检查视觉层级、操作反馈和可访问性，说明静态稿能验证的范围。 |
+| 浏览器中的三维交互体验或可运行的三维场景代码 | **Three.js 独立制作**。读 [Three.js 制作与验收](references/threejs.md)。可直接用代码生成完整环境，按需使用现有资产。 | 在目标浏览器实际加载、移动观察、检查画面和报错。无需 Blender、UE 或两者的 MCP。 |
 
 实际编辑 Blender 或 UE 时读[现场制作与 MCP](references/live.md)，默认使用对应 MCP。遇到 Blender 中修改器效果丢失、材质变灰或导出混入其他对象时，按[源对象、求值与导出检查](references/live.md#blender)定位。只连接本次工作涉及的宿主。纯讨论或研究无需启动编辑器。
 

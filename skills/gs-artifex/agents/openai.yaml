@@ -1,4 +1,4 @@
 interface:
   display_name: "gs-Artifex"
-  short_description: "按创作意图选择工具，制作和改进二维、三维、动态影像与交互艺术"
+  short_description: "按创作意图选择工具，制作二维、三维、动态影像与交互艺术，评审和改进界面"
   default_prompt: "用 $gs-artifex 按我的创作意图选择媒介与工具，保留原有风格，制作或改进作品并检查最终呈现。"
