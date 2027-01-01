@@ -292,6 +292,25 @@ else:
 - 整次操作共用一个高精度单调期限，涵盖预检、单次派发、读取和自动复核。需要至少两次不同的新整窗观察，首次命中后满 130 毫秒再取样，期间观测到回滚就停止。派发前若连稳定确认所需的时间都没有，直接报 `timeout / not_sent`。原生同步调用可能晚归，迟到结果不能按期成功。
 - 发送时出现输入时间变化或丢失原生回执等情况，若尚未取到后置样本、仍有时间且身份和监测条件允许，会自动只读核对一次，期间可以分次取样。观察到前台切换、目标线程变化或监测失败会停止，不追随新焦点。复核也监测新输入并清除临时观察。系统可能把自身动作计入最后输入时间，此时 `input_source="unknown"`。即使预期结果已出现，仍然保留原错误和暂停。
 
+**普通文本框的清空入口**
+
+先用独立方式核对窗口、文档和当前纯文本。选择器需要唯一的控件 ID 和角色，可带名称。请勿将原文持久化到日志或追踪记录。预检可显式选择只读模式，预检结果不授予写入权限。
+
+```python
+def preview_clear(win, field, old):
+    request = dict(where=field, verb="clear", expected=old, plain=True, mode="read")
+    return win.capabilities([request])
+
+
+def clear_authorized_field(win, field, old):
+    return win.clear(field, plain=True, expected=old, mode="background")
+```
+
+- `win.clear(field, plain=True, expected=old)` 默认只读。执行需要明确的后台写任务。也可用 `win.perform(field, "clear", plain=True, expected=old, mode="background")`。单项和批量入口都核对原值及可编辑性。若所选字段缩小了范围，而另一个角色的控件也使用同一 ID，仍然拒绝。
+- Windows 上游 1.4.1 的 [clear_steps](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/windows/src/actions/value_write.rs) 最终用空字符串调用写值操作。这里复用已有 `set_value` 和原生回执协议，回执中的 `verb` 仍是 `set_value`，不改变 DLL、构建或许可。只发一次，按原预算至少两次独立稳定读回。不会通过剪贴板、模拟按键、切前台或自动重试补救。
+- 已准确观察到空字符串时返回 `already / not_sent`。旧值缺失时拒绝，不根据缺失推断空串。无法绑定标题、仅见虚拟列表的一部分、含附加对象、受保护或不可编辑时停止。清空不接受替换值、回调和自定义验收。需要局部编辑、业务身份或保存验证时使用相应专用入口。送达未知必须保持暂停，明确交还控制权也不能代替缺失的送达证据。
+- 本次仅交付 Python 普通文本入口。未验收通用富文本、嵌入对象、前台清空、CLI 或 MCP。
+
 **清空后的精确读回**
 
 上游整窗快照会省略空字符串。整窗里的 `value` 缺失或为 `None` 时，单凭快照无法确认清空。不要把未读到的旧值当成 `""` 传给 `expected`。
