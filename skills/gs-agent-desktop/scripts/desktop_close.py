@@ -7,6 +7,10 @@ from desktop_lifecycle import _Watch, _state
 from desktop_task import TaskError, _exclusive, _native_error, check
 
 
+class _ProcessGone(TaskError):
+    """Positive process evidence, distinct from temporary loss of access."""
+
+
 @contextmanager
 def _pin_process(source, scope):
     """The original process object is the only evidence that can confirm exit."""
@@ -21,8 +25,9 @@ def _pin_process(source, scope):
         stamps = [C.c_uint64() for _ in range(4)]
         if not source.times(handle, *(C.byref(x) for x in stamps)):
             raise _win_error()
-        check(stamps[0].value == scope[3] and not stamps[1].value,
-              "bound process has exited", "window_changed")
+        check(stamps[0].value, "missing process creation time", "unavailable")
+        if stamps[0].value != scope[3] or stamps[1].value:
+            raise _ProcessGone("window_changed", "bound process has exited")
 
         def exited():
             code = wait(handle, 0)
@@ -57,6 +62,10 @@ def _single(w, watch):
     wid, app, pid, stamp, thread = w.scope
     task = w.task
     info = task.inventory(app, pid=pid, timeout_ms=watch.remaining())
+    for row in (*info["apps"], *info["windows"]):
+        if (row.get("window_id", wid) == wid and row.get("pid") == pid
+                and row.get("status") in ("window_changed", "permission")):
+            raise TaskError(row["status"], "cannot reverify bound application")
     check(info["complete"] and len(info["apps"]) == 1, "incomplete application inventory", "unavailable")
     check(len(info["windows"]) == 1, "require one window and no other documents or dialogs", "ambiguous")
     row, = info["windows"]
@@ -104,9 +113,14 @@ def close_app(w, mode, authorized, document_state, timeout_ms):
             source = _provider(task)
             w.verify()
             check(w.backend.window_title(w.hwnd) == w.title, "document changed", "window_changed")
-            check(source.handles({w.scope[2]}, {w.hwnd}, watch.remaining)
-                  == {w.hwnd: (w.scope[2], w.scope[4])}, "application window set changed", "window_changed")
-            check(not exited(), "original process exited", "window_changed")
+            owners = source.handles({w.scope[2]}, {w.hwnd}, watch.remaining)
+            pair = owners.get(w.hwnd)
+            if type(pair) is tuple and len(pair) == 2:
+                task._check_snapshot_owner(w.scope[0], dict(id=w.scope[0], pid=pair[0], thread_id=pair[1]))
+            check(owners == {w.hwnd: (w.scope[2], w.scope[4])},
+                  "application window set changed", "window_changed")
+            if exited():
+                raise _ProcessGone("window_changed", "original process exited")
             watch.remaining()
             if not writing:
                 return dict(status="planned", window_id=w.scope[0], delivery="not_sent", dispatch_started=False)
@@ -126,6 +140,8 @@ def close_app(w, mode, authorized, document_state, timeout_ms):
         return dict(status="exited", window_id=w.scope[0], dispatch_started=True,
                     delivery="acknowledged", process_exit="verified")
     except BaseException as exc:
+        if isinstance(exc, _ProcessGone):
+            _retire(task, w.hwnd)
         pending = started and not rejected
         if pending:
             task._close_pending = task._unconfirmed_dispatch = True

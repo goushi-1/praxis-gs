@@ -101,6 +101,49 @@ class CleanClose(unittest.TestCase):
             return CLEAN
         self.reject("window_changed", change)
 
+    def _last_owner_check(self, pair):
+        def document():
+            nonlocal count
+            count += 1
+            if count == 3:
+                self.b.handles = Mock(return_value={9:pair})
+            return CLEAN
+        count = 0
+        alias = self.t.attach_exact(self.t.inventory("demo.exe")["windows"][0]["exact"], depth=24)
+        self.t.allow_foreground(alias, actions=["activate"], authorized=True)
+        self.reject("window_changed", document)
+        self.assertFalse(self.t.grants)
+        self.t.resume(inspected=True)
+        with self.assertRaises(d.TaskError) as retired:
+            alias.verify()
+        self.assertEqual(retired.exception.code, "window_changed")
+
+    def test_last_owner_change_retires_alias_even_after_recovery(self):
+        self._last_owner_check((222, 91))
+
+    def test_last_thread_change_retires_alias_even_after_recovery(self):
+        self._last_owner_check((100, 91))
+
+    def test_last_missing_owner_stops_close_without_replacement_proof(self):
+        count = 0
+        def document():
+            nonlocal count
+            count += 1
+            if count == 3:
+                self.b.handles = Mock(return_value={})
+            return CLEAN
+        self.reject("window_changed", document)
+        self.t.resume(inspected=True)
+        self.w.verify()
+
+    def test_process_handle_already_signaled_invalidates_alias(self):
+        self.finished = True
+        self.reject("window_changed")
+        self.t.resume(inspected=True)
+        with self.assertRaises(d.TaskError) as retired:
+            self.w.verify()
+        self.assertEqual(retired.exception.code, "window_changed")
+
     def test_no_implicit_close_permission(self):
         self.reject("permission", authorized=False)
 
