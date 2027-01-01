@@ -287,6 +287,154 @@ class LifecycleReview(unittest.TestCase):
                 self.fail("missing native adapter")
         self.assertTrue(provider.closed)
 
+    def _two_tickets(self, *, path, replacement=False, unavailable=False, reverse=False):
+        w, first = self.record()
+        alias = self.task.attach_exact(self.task.exact_windows("demo.exe")[0], depth=21)
+        self.assertIsNot(w, alias)
+        self.assertEqual(w.scope, alias.scope)
+        tokens = [first, alias.track_document(DOC, expected="old-1")]
+        self.backend.add(10)
+        del self.backend.dll[9]  # The original is still present on the OS side.
+        seen = []
+
+        def exists(hwnd):
+            self.assertEqual(hwnd, 9)
+            seen.append(hwnd)
+            present = hwnd in self.backend.hosts
+            self.backend.remove(hwnd)
+            if unavailable:
+                raise PermissionError()
+            return present
+
+        if path == "callback":
+            source = object.__new__(suite.inv._Win32)
+            source.callback = getattr(suite.C, "WINFUNCTYPE", suite.C.CFUNCTYPE)(
+                suite.C.c_int, suite.C.c_void_p, suite.C.c_ssize_t)
+            source.owner_thread = self.backend.owner_thread
+            source.enumerate = lambda visit, arg: visit(10, 0)
+            invoke = lambda:suite.inv._query(self.task, source.handles, set(), set(), lambda:None)
+        else:
+            held = self.task.native.windows
+            invoke = lambda:held("demo.exe", exact=path == "exact")
+        with patch.object(self.backend, "exists", side_effect=exists):
+            if unavailable:
+                with self.assertRaises(PermissionError):
+                    invoke()
+            else:
+                invoke()
+        if replacement:
+            self.backend.add(11)
+        if reverse:
+            tokens.reverse()
+        with patch.object(self.backend, "snapshot", wraps=self.backend.snapshot) as read:
+            for ticket in tokens:
+                if replacement:
+                    current = ticket.relocate()
+                    self.assertEqual(current.hwnd, 11)
+                    self.refuse("permission", lambda:current._approved("activate"))
+                else:
+                    self.refuse("timeout", lambda:ticket.relocate(timeout_ms=350))
+                self.refuse("permission", ticket.relocate)
+        self.assertEqual([c.args[0] for c in read.call_args_list], [11]*4 if replacement else [])
+        self.assertEqual(seen, [9])
+        self.assertFalse(self.backend.invocations)
+
+    def test_same_original_hidden_during_ordinary_list(self):
+        self._two_tickets(path="ordinary")
+
+    def test_same_original_across_aliases_in_exact_list(self):
+        self._two_tickets(path="exact", reverse=True)
+
+    def test_filtered_visit_two_active_tickets(self):
+        self._two_tickets(path="callback")
+
+    def test_two_active_tickets_inconclusive_existence(self):
+        self._two_tickets(path="callback", unavailable=True, reverse=True)
+
+    def test_two_active_tickets_and_matching_new_window(self):
+        self._two_tickets(path="ordinary", replacement=True)
+
+    def test_failed_probe_preserves_evidence_for_other_originals(self):
+        # Both documents share a process. Whichever WeakSet entry runs
+        # first fails. The other must still receive the same enumeration.
+        _, a = self.record()
+        self.backend.add(20, title="other")
+        other = self.task.attach_running(IMAGE, title="other")
+        b = other.track_document(DOC, expected="old-1")
+        self.backend.add(10)
+        self.backend.add(21, title="other")
+        for hwnd in (9, 20):
+            del self.backend.dll[hwnd]
+        with patch.object(self.backend, "exists", side_effect=[PermissionError("first"), True]) as probe:
+            with self.assertRaisesRegex(PermissionError, "first"):
+                self.task.native.windows("demo.exe")
+        self.assertCountEqual([c.args[0] for c in probe.call_args_list], [9, 20])
+        self.backend.remove(9)
+        self.backend.remove(20)
+        with patch.object(self.backend, "snapshot", wraps=self.backend.snapshot) as read:
+            for ticket in (a, b):
+                self.refuse("timeout", lambda:ticket.relocate(timeout_ms=350))
+                self.refuse("permission", ticket.relocate)
+            read.assert_not_called()
+
+    def test_two_originals_same_process_have_different_replacements(self):
+        _, a = self.record()
+        self.backend.add(20, title="other")
+        b = self.task.attach_running(IMAGE, title="other").track_document(DOC, expected="old-1")
+        self.backend.remove(9)
+        self.backend.add(11)
+        self.task.native.windows("demo.exe")
+        self.backend.remove(20)
+        self.backend.add(21, title="other")
+        with patch.object(self.backend, "snapshot", wraps=self.backend.snapshot) as read:
+            self.assertEqual(a.relocate().hwnd, 11)
+            self.assertEqual(b.relocate().hwnd, 21)
+        self.assertEqual([c.args[0] for c in read.call_args_list], [11, 11, 21, 21])
+
+    def test_consuming_one_ticket_does_not_detach_the_other(self):
+        w, a = self.record()
+        b = w.track_document(DOC, expected="old-1")
+        self.refuse("unavailable", a.relocate)
+        self.backend.add(10)
+        self.task.native.windows(None)
+        self.exclude(w, b)
+        self.refuse("permission", a.relocate)
+
+    def test_close_after_enumeration_needs_one_probe_per_original(self):
+        w, a = self.record()
+        b = w.track_document(DOC, expected="old-1")
+        self.backend.add(10)
+        del self.backend.dll[9]
+        with patch.object(self.backend, "exists", wraps=self.backend.exists) as probe:
+            self.task.native.windows(None, exact=True)
+            probe.assert_called_once_with(9)
+        self.exclude(w, b)
+        self.exclude(w, a)
+
+    def test_same_original_keeps_separate_document_proofs(self):
+        w, a = self.record()
+        self.backend.values[0] = "second-document"
+        b = w.track_document(DOC, expected="second-document")
+        self.backend.remove(9)
+        self.backend.add(11)
+        self.refuse("window_changed", a.relocate)
+        self.assertEqual(b.relocate().hwnd, 11)
+        for ticket in (a, b):
+            self.refuse("permission", ticket.relocate)
+
+    def test_unrelated_pid_then_new_window_same_number_for_two_tickets(self):
+        w, a = self.record()
+        b = w.track_document(DOC, expected="old-1")
+        self.backend.add(11, pid=200)
+        with patch.object(self.backend, "exists", side_effect=AssertionError):
+            self.task.native.windows(None, exact=True)
+        self.backend.remove(11)
+        self.backend.remove(9)
+        self.backend.add(11)
+        for ticket in (b, a):
+            self.assertEqual(ticket.relocate().hwnd, 11)
+            self.refuse("permission", ticket.relocate)
+
     def test_sibling_seen_while_reading_marker(self):
         original = self.backend.snapshot
         def concurrent(*args):

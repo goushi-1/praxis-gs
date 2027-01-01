@@ -423,13 +423,18 @@ def _document(watch, window, selector, field, expected):
 
 
 class _Siblings:
-    """Negative evidence for one pending ticket. Never store other documents' content."""
+    """Each ticket owns its registration, but coexisting HWNDs belong to the original instance."""
     def __init__(self, window, source):
         self.hwnd, self.pid = window.hwnd, window.scope[2]
         self.source = source
         self.task = window.task
-        self.known = {window.scope[0]}
-        window.task._document_tracks.add(self)
+        # Depth, title and document selector are not part of OS coexistence.
+        # Share only exclusions, never document proof, use state or grants.
+        self.scope = window.scope
+        self.known = next((track.known for track in self.task._document_tracks
+                           if isinstance(track, _Siblings) and track.scope == self.scope),
+                          {self.scope[0]})
+        self.task._document_tracks.add(self)
 
     def observe(self, ids):
         # A filtered list can omit a hidden original. Never promote a

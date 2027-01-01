@@ -900,9 +900,25 @@ class DesktopTask:
         grouped = {}
         for wid, pid in pairs:
             grouped.setdefault(pid, set()).add(wid)
-        for siblings in tuple(self._document_tracks):
-            if siblings.pid in grouped:
-                siblings.observe(grouped[siblings.pid])
+        # A second existence read can straddle destruction of the original.
+        # One notification per bound instance updates its shared exclusions.
+        seen, error = set(), None
+        for track in tuple(self._document_tracks):
+            if track.pid not in grouped:
+                continue
+            scope = getattr(track, "scope", track)
+            if scope in seen:
+                continue
+            seen.add(scope)
+            try:
+                track.observe(grouped[track.pid])
+            except Exception as exc:
+                # The failing probe already excluded its candidates. Finish
+                # recording the same list for other originals before failing.
+                if error is None:
+                    error = exc
+        if error is not None:
+            raise error
 
     def _window_rows(self, app, *, exact=False):
         # Only a successful list is evidence of disappearance. Include direct

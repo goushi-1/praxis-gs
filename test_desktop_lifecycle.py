@@ -164,6 +164,28 @@ class LiveLifecycle(unittest.TestCase):
             self.assertEqual(t.counts["launch_calls"], 0)
             self.assertEqual(len(list(root.glob("*.started"))), 1)
 
+    def test_two_tickets_verify_real_rebuild_independently(self):
+        with self.fixture("normal", rebuild=True) as (task, exe, root, proc, wait):
+            original = task.attach_running(exe, title=TITLE)
+            task.allow_foreground(original, actions=["activate"], scope="task", authorized=True)
+            marker = {"id":"171", "role":"textfield"}
+            tickets = [original.track_document(marker, expected="doc-001") for _ in range(2)]
+            (root/"rebuild").touch()
+            wait("rebuilt")
+            current = []
+            for ticket in tickets:
+                with patch.object(task.backend, "snapshot", wraps=task.backend.snapshot) as snap:
+                    new = ticket.relocate()
+                self.assertEqual([c.args[0] for c in snap.call_args_list], [new.hwnd, new.hwnd])
+                self.assertNotEqual(new.hwnd, original.hwnd)
+                self.assertEqual(new.scope[2], proc.pid)
+                current.append(new.scope)
+                for operation in (ticket.relocate, lambda:new._approved("activate")):
+                    with self.assertRaises(d.TaskError) as err:
+                        operation()
+                    self.assertEqual(err.exception.code, "permission")
+            self.assertEqual(current[0], current[1])
+
     def _rebuild(self, wrong):
         with self.fixture("wrong" if wrong else "normal", rebuild=True) as (t, exe, root, proc, wait):
             w = t.attach_running(exe, title=TITLE)
