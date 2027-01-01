@@ -8,7 +8,7 @@ import os
 import re
 import time
 
-from desktop_task import TaskError, Windows, _creation_stamp, _native_error, _timeout, check
+from desktop_task import TaskError, Windows, _creation_stamp, _native_error, _process_exited, _timeout, check
 
 
 class _ProcessEntry(C.Structure):
@@ -89,6 +89,7 @@ class _Win32:
         self.next = _function(kernel, "Process32NextW", i, p, C.POINTER(_ProcessEntry))
         self.session = _function(kernel, "ProcessIdToSessionId", i, u, C.POINTER(u))
         self.open = _function(kernel, "OpenProcess", p, u, i, u)
+        self.exit_code = _function(kernel, "GetExitCodeProcess", i, p, C.POINTER(u))
         self.times = _function(kernel, "GetProcessTimes", i, p, *([C.POINTER(C.c_uint64)] * 4))
         self.image = _function(kernel, "QueryFullProcessImageNameW", i, p, u, C.c_wchar_p, C.POINTER(u))
         self.close = _function(kernel, "CloseHandle", i, p)
@@ -158,8 +159,12 @@ class _Win32:
             if not self.times(handle, *(C.byref(x) for x in stamp)):
                 raise _win_error()
             _note_process(_reader.get(), pid, exe, stamp[0].value)
+            if _process_exited(getattr(self, "exit_code", None), pid, handle, stamp[1].value):
+                task = _reader.get()
+                if task is not None:
+                    task._retire_process(pid)
+                raise TaskError("window_changed", "process exited")
             check(stamp[0].value, "missing process creation time", "unavailable")
-            check(not stamp[1].value, "process exited", "window_changed")
             check(self._session(pid) == self._session(os.getpid()), "session changed", "window_changed")
             return name.value, stamp[0].value
         finally:
@@ -172,7 +177,7 @@ class _Win32:
         if not tid or not pid.value:
             # IsWindow can disturb last-error. No resampling of a failed owner.
             error = C.get_last_error()
-            check(self.exists(hwnd), "window disappeared", "window_changed")
+            check(_exists(self, hwnd), "window disappeared", "window_changed")
             if error == 5:  # ERROR_ACCESS_DENIED
                 raise PermissionError("window owner access denied")
             raise TaskError("unavailable", "window owner unavailable")
@@ -186,7 +191,11 @@ class _Win32:
         def visit(hwnd, _):
             try:
                 budget()
-                pid, tid = self.owner_thread(hwnd)
+                try:
+                    pid, tid = self.owner_thread(hwnd)
+                except (TaskError, OSError, C.ArgumentError) as exc:
+                    _failed_owner(task, hwnd, exc)
+                    raise
                 # A later callback, budget check or EnumWindows itself can fail.
                 _note_owner(task, hwnd, (pid, tid))
                 if pid in pids or hwnd in ids:
@@ -283,9 +292,23 @@ def _retire(task, hwnd):
     task._retire_window(hwnd)
 
 
+def _exists(source, hwnd):
+    value = source.exists(hwnd)
+    check(type(value) in (bool, int), "cannot verify window existence", "unavailable")
+    return bool(value)
+
+
+def _failed_owner(task, hwnd, exc):
+    """Apply to the actual HWND visited, including callbacks outside the result filter."""
+    if task is not None and f"w-{hwnd}" in task.instances:
+        if _native_error(exc) == "window_changed":
+            _retire(task, hwnd)
+        else:
+            task._invalidate_observations(hwnd)
+
+
 def _read_owner(task, source, hwnd, *, details=False):
     """Compare live evidence to task history, never to a caller's guessed PID or class."""
-    bound = task.instances.get(f"w-{hwnd}")
     try:
         if details:
             pair, facts = _query(task, source.window, hwnd)
@@ -297,10 +320,7 @@ def _read_owner(task, source, hwnd, *, details=False):
             check(type(name) is str and name, "window class unavailable", "unavailable")
         return pair, facts
     except (TaskError, OSError, C.ArgumentError) as exc:
-        if bound and _native_error(exc) == "window_changed":
-            _retire(task, hwnd)
-        elif bound:
-            task._invalidate_observations(hwnd)
+        _failed_owner(task, hwnd, exc)
         raise
 
 
@@ -491,7 +511,7 @@ def inventory(task, app, pid, tray, titles, timeout_ms):
             owner = scope[2]
             if ((hwnd in pairs and pairs[hwnd] != (owner, scope[4]))
                     or (owner in stamps and stamps[owner] != scope[3])
-                    or (hwnd not in pairs and not source.exists(hwnd))):
+                    or (hwnd not in pairs and not _exists(source, hwnd))):
                 _retire(task, hwnd)
             elif hwnd not in pairs or owner not in stamps:
                 task._invalidate_observations(hwnd)

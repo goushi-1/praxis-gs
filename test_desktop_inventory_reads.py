@@ -1,8 +1,11 @@
 """Positive evidence from a Win32 query must survive a later failed field."""
 import ctypes as C
+import os
+import sys
 import unittest
 from unittest.mock import Mock, patch
 
+import test_desktop_inventory as fixtures
 from test_desktop_inventory import Catalog, d, inv
 
 
@@ -331,3 +334,240 @@ class PartialIdentity(unittest.TestCase):
             self.assertIn(self.grant,self.t.grants)
             self.w.verify()
         self.assertFalse(self.b.log or other.log)
+
+    def _callback_unreadable(self, exists, app="demo.exe", *, hwnd=9):
+        src = self.raw(exists=exists)
+        src.callback = C.WINFUNCTYPE(C.c_int,C.c_void_p,C.c_ssize_t)
+        src.enumerate = lambda visit, _: visit(hwnd,0)
+        with patch.object(self.b,"handles",src.handles):
+            with self.assertRaises(d.TaskError) as cm:
+                self.t.inventory(app)
+        self.assertEqual(cm.exception.code,"permission" if exists else "window_changed")
+        self.assertEqual(cm.exception.info["delivery"],"not_sent")
+        self.assertNotIn("windows",cm.exception.info)
+
+    def test_disappeared_in_enum_callback(self):
+        self._callback_unreadable(False)
+        self.stale()
+
+    def test_unselected_disappeared_in_enum_callback(self):
+        self._callback_unreadable(False, "other.exe")
+        self.stale()
+
+    def test_unselected_present_but_inaccessible(self):
+        self._callback_unreadable(True, "other.exe")
+        self.unchanged()
+
+    def test_missing_existence_evidence_preserves_binding(self):
+        self.raw_failure("unavailable", exists=None)
+        self.unchanged()
+
+    def test_denied_in_enum_callback(self):
+        self._callback_unreadable(True)
+        self.unchanged()
+
+    def test_unrelated_disappearance_does_not_destroy_binding(self):
+        self._callback_unreadable(False, "other.exe", hwnd=50)
+        self.assertTrue(self.view._current())
+        self.assertIn(self.grant, self.t.grants)
+        self.w.verify()
+
+    def _sample_exit(self, status, *, when=0, created=200, abort=True, signal=None):
+        src = object.__new__(inv._Win32)
+        src.open = Mock(return_value=73)
+        src.close = Mock()
+        src._session = Mock(return_value=4)
+        def image(handle, flags, buf, size):
+            buf.value = "demo.exe"
+            return 1
+        def times(handle, born, end, *_):
+            C.cast(born,C.POINTER(C.c_uint64))[0] = created
+            C.cast(end,C.POINTER(C.c_uint64))[0] = when
+            return 1
+        def query(handle, out):
+            self.assertEqual(handle, 73)
+            if status is None:
+                raise PermissionError()
+            C.cast(out,C.POINTER(C.c_uint32))[0] = status
+            return 1
+        src.image,src.times,src.exit_code = image,times,query
+        def signaled(pid,h):
+            self.assertEqual((pid,h),(100,73))
+            if signal is None:
+                raise d.TaskError("unavailable","no matching synchronization handle")
+            return signal
+        with patch.object(self.b,"process",src.process), \
+                patch.object(d,"_process_signaled",signaled,create=True):
+            if abort:
+                with patch.object(self.b,"apps",side_effect=TimeoutError()), \
+                        self.assertRaises(d.TaskError) as cm:
+                    self.t.inventory("demo.exe")
+                self.assertEqual(cm.exception.code,"timeout")
+                self.assertNotIn("windows", cm.exception.info)
+            else:
+                result = self.t.inventory("demo.exe")
+                self.assertFalse(result["complete"] or result["candidate_ids"])
+                self.assertNotIn("exact",result["windows"][0])
+        src.close.assert_called_once_with(73)
+
+    def test_exit_zero_survives_aborted_list(self):
+        self._sample_exit(0, when=301)
+        self.stale()
+
+    def test_exit_nonzero_survives_aborted_list(self):
+        self._sample_exit(37)
+        self.stale()
+
+    def test_exit_before_missing_stamp(self):
+        self._sample_exit(0, created=0)
+        self.stale()
+
+    def test_process_access_lost_after_stamp_change(self):
+        self._sample_exit(None, created=201)
+        self.stale()
+
+    def test_exit_query_denied_rejects_current_listing(self):
+        self._sample_exit(None, abort=False)
+        self.unchanged()
+
+    def test_exit_time_without_status_is_inconclusive(self):
+        self._sample_exit(None, when=301, abort=False)
+        self.unchanged()
+
+    def test_still_active_with_undefined_exit_field(self):
+        self._sample_exit(259, when=301, abort=False)
+        self.unchanged()
+
+    def test_application_exited_with_code_still_active(self):
+        self._sample_exit(259, when=301, signal=True)
+        self.stale()
+
+    def test_unsignaled_process_survives_undefined_field(self):
+        self._sample_exit(259, when=301, signal=False)
+        self.unchanged()
+
+    def test_abort_on_same_live_owner(self):
+        self._sample_exit(259)
+        self.unchanged()
+
+    def _native_status(self, status, when=0, stamp=200):
+        kernel = Mock()
+        kernel.OpenProcess.return_value = 47
+        def owner(hwnd, out):
+            C.cast(out,C.POINTER(C.c_uint32))[0]=100
+            return 8
+        def image(handle, flags, output, size):
+            output.value="demo.exe"
+            return 1
+        def times(handle, start, end, *_):
+            C.cast(start,C.POINTER(C.c_uint64))[0]=stamp
+            C.cast(end,C.POINTER(C.c_uint64))[0]=when
+            return 1
+        def query(handle, out):
+            self.assertEqual(handle,47)
+            if status is None:
+                return 0
+            C.cast(out,C.POINTER(C.c_uint32))[0]=status
+            return 1
+        kernel.GetProcessTimes.side_effect = times
+        kernel.QueryFullProcessImageNameW.side_effect = image
+        kernel.GetExitCodeProcess.side_effect = query
+        with patch.object(self.b,"_ready",create=True), \
+                patch.object(self.b,"identity",d.Windows.identity.__get__(self.b)), \
+                patch.object(self.b,"kernel",kernel,create=True), \
+                patch.object(d,"_process_signaled",create=True,
+                             side_effect=d.TaskError("unavailable","ambiguous process")), \
+                patch.object(d.nc,"_owner_query",return_value=owner), \
+                self.assertRaises(d.TaskError) as cm:
+            self.alias.verify()
+        kernel.CloseHandle.assert_called_once_with(47)
+        self.assertEqual(cm.exception.info["delivery"],"not_sent")
+        return cm.exception.code
+
+    def test_second_check_reads_same_handle_exit_code(self):
+        self.assertEqual(self._native_status(0),"window_changed")
+        self.stale()
+
+    def test_second_check_exit_status_unavailable(self):
+        self.assertEqual(self._native_status(None),"permission")
+        self.unchanged()
+
+    def test_second_check_conflicting_time_is_not_termination(self):
+        self.assertEqual(self._native_status(259,when=301),"unavailable")
+        self.unchanged()
+
+    def test_new_instance_precedes_failed_status(self):
+        self.assertEqual(self._native_status(None,stamp=201),"window_changed")
+        self.stale()
+
+
+class ProcessSignal(unittest.TestCase):
+    def sample(self, result=258, *, opened=True, same=True):
+        kernel,base = Mock(),Mock()
+        kernel.OpenProcess.return_value=15 if opened else 0
+        kernel.WaitForSingleObject.return_value=result
+        base.CompareObjectHandles.return_value=int(same)
+        with patch.object(C,"WinDLL",side_effect=[kernel,base],create=True):
+            if opened and same and result in (258,0):
+                self.assertIs(d._process_signaled(100,73),result==0)
+            else:
+                with self.assertRaises(d.TaskError) as exc:
+                    d._process_signaled(100,73)
+                self.assertEqual(exc.exception.code,"unavailable" if opened else "permission")
+        kernel.OpenProcess.assert_called_once_with(0x100000,False,100)
+        if opened:
+            base.CompareObjectHandles.assert_called_once_with(73,15)
+            kernel.CloseHandle.assert_called_once_with(15)
+        else:
+            base.CompareObjectHandles.assert_not_called()
+            kernel.CloseHandle.assert_not_called()
+        if opened and same:
+            kernel.WaitForSingleObject.assert_called_once_with(15,0)
+        else:
+            kernel.WaitForSingleObject.assert_not_called()
+
+    def test_only_query_signal_when_same_object(self):
+        self.sample(same=False)
+
+    def test_no_elevation_if_synchronize_denied(self):
+        self.sample(opened=False)
+
+    def test_failed_wait_is_inconclusive(self):
+        self.sample(0xffffffff)
+
+    def test_unsignaled_is_not_exit(self):
+        self.sample(258)
+
+    def test_signaled_on_same_object(self):
+        self.sample(0)
+
+
+@unittest.skipUnless(sys.platform == "win32" and os.getenv("GS_DESKTOP_LIVE_TEST") == "1",
+                     "opt-in disposable Windows inventory")
+class ExitWindow(unittest.TestCase):
+    programs = fixtures.LiveInventory.programs
+
+    def test_real_exit_seen_before_interrupted_census(self):
+        with self.programs("pair") as (task, app, instances, _):
+            folder, proc = instances[0]
+            data = task.inventory(app, pid=proc.pid)
+            ids = set(data["candidate_ids"])
+            self.assertEqual(len(ids),2)
+            windows = [task.attach_exact(r["exact"]) for r in data["windows"] if "exact" in r]
+            source = inv._provider(task)
+            original = source.times
+            def after_image(*args):
+                # Same real Windows handle on both sides of fixture shutdown.
+                (folder/"done").touch()
+                self.assertEqual(proc.wait(timeout=8),0)
+                return original(*args)
+            with patch.object(source,"times",side_effect=after_image) as probe, \
+                    patch.object(task.backend.native,"apps",side_effect=TimeoutError()), \
+                    self.assertRaises(d.TaskError) as caught:
+                task.inventory(app,pid=proc.pid,timeout_ms=12000)
+            probe.assert_called_once()
+            self.assertEqual(caught.exception.code,"timeout")
+            self.assertTrue(ids <= task._retired)
+            for w in windows:
+                with self.assertRaises(d.TaskError):
+                    w.verify()
