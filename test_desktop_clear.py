@@ -69,6 +69,8 @@ class Clear(unittest.TestCase):
         self.b.values[0] = "   "
         result = self.w.perform(FIELD,"clear",expected="   ",plain=True,mode="background")
         self.assertEqual((result["status"],self.b.values[0],len(self.b.log)),("verified","",1))
+        self.assertEqual(result["receipt"], self.t.last_receipt())
+        self.assertEqual(result["receipt"]["verb"], "set_value")
 
     def test_already_exactly_empty_never_sends(self):
         self.b.values[0] = ""

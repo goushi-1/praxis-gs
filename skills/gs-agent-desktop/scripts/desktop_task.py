@@ -1752,7 +1752,8 @@ class Window:
                 # after a fresh readback. This is not an acknowledged write.
                 t.paused = True
             t._last_receipt = record.report(continued=_saving is None)
-            if expect is not None:
+            # A built-in action can declare its own goal inside _perform.
+            if record.goal is not None:
                 result["receipt"] = t.last_receipt()
         return result
 
