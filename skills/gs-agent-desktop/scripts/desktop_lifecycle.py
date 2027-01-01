@@ -192,10 +192,19 @@ def _choose(data, title, wid=None):
     return hits[0]
 
 
-def _bind_window(watch, source, path, record, verify, depth=16):
+def _bind_window(watch, source, path, record, verify, depth=16, *, unique=False, pid=None, single_app=False):
     _process(source, path, record["pid"], record["process_instance"])
     watch.remaining()
-    w = watch.task.attach_exact(record, depth=depth)
+    if unique or single_app:
+        # The provisional HWND is not a caller-selected constraint. Repeat
+        # the original search, then also require the *same* exact identity.
+        current = _inventory(watch, path, pid)
+        if single_app:
+            check(len(current["apps"]) == 1, "startup owner is ambiguous", "ambiguous")
+        selected = _choose(current, record["title"])
+        w = watch.task._bind_exact(record, [selected], depth)
+    else:
+        w = watch.task.attach_exact(record, depth=depth)
     verify()
     _process(source, path, w.scope[2], record["process_instance"])
     watch.remaining()
@@ -229,7 +238,7 @@ def attach_running(task, executable, title, pid, instance, wid, timeout):
                 record = _choose(data, title, wid)
                 check(instance is None or instance == record["process_instance"],
                       "requested instance changed", "window_changed")
-                return _bind_window(watch, source, path, record, verify)
+                return _bind_window(watch, source, path, record, verify, unique=wid is None, pid=pid)
     except (OSError, C.ArgumentError) as exc:
         raise TaskError(_native_error(exc), "cannot verify running application") from None
 
@@ -271,7 +280,7 @@ def _arrived(watch, path, source, verify, before, resident, answer, title):
                   "existing window cannot prove arrival", "window_changed")
         if first:
             check(first.scope[-1] == record["thread_id"], "target thread changed", "window_changed")
-        window = _bind_window(watch, source, path, record, verify)
+        window = _bind_window(watch, source, path, record, verify, single_app=True)
         if first is None:
             first = window
             watch.wait(.13)
@@ -296,7 +305,7 @@ def launch(task, executable, title, authorized, handoff, timeout):
                 if before["apps"] and not resident:
                     # Even an invisible instance blocks an implicit second launch.
                     record = _choose(before, title)
-                    window = _bind_window(watch, source, path, record, verify)
+                    window = _bind_window(watch, source, path, record, verify, single_app=True)
                     arrival = "existing"
                 else:
                     invoke = _launcher(task.backend.native)
@@ -304,8 +313,12 @@ def launch(task, executable, title, authorized, handoff, timeout):
 
                     def enter():
                         nonlocal before
-                        # Bind the symbols first, then repeat live scope and permission
-                        # checks inside both GS guards, just before the one FFI call.
+                        # Revoking old grants/views can take time. Complete it under
+                        # both guards *before* collecting the final launch evidence.
+                        task._limit_foreground(path.name, set())
+                        task._invalidate_observations()
+                        watch.remaining()
+                        _state(task)
                         before = _inventory(watch, path)
                         if resident:
                             _resident(before, resident)
@@ -313,12 +326,8 @@ def launch(task, executable, title, authorized, handoff, timeout):
                         else:
                             check(not before["apps"], "application appeared during preflight", "window_changed")
                         verify()
-                        _state(task)
-                        watch.remaining()
-                        task._limit_foreground(path.name, set())
-                        task._invalidate_observations()
-                        # Invalidating many aliases can itself take time.
                         budget = watch.remaining()
+                        _state(task)
                         task.counts["launch_calls"] += 1
                         result.update(dispatch_started=True, delivery="unknown", recheck_before_retry=True)
                         watch.stage = "native_launch"
@@ -390,6 +399,21 @@ def _document(watch, window, selector, field, expected):
     check(digest(observed) == expected, "document identifier changed", "window_changed")
 
 
+class _Siblings:
+    """Negative evidence for one pending ticket. Never store other documents' content."""
+    def __init__(self, window, source):
+        self.hwnd, self.pid = window.hwnd, window.scope[2]
+        self.source = source
+        self.known = {window.scope[0]}
+        window.task._document_tracks.add(self)
+
+    def observe(self, ids):
+        # A list may be filtered or omit a hidden original. A successful
+        # direct binding can likewise observe just the sibling.
+        if ids - self.known and (f"w-{self.hwnd}" in ids or self.source.exists(self.hwnd)):
+            self.known.update(ids)
+
+
 def track_document(window, where, expected, field, timeout):
     task = window.task
     _relocation_ready(task)
@@ -401,6 +425,7 @@ def track_document(window, where, expected, field, timeout):
     try:
         with _exclusive(), _Watch(task, timeout) as watch:
             source = _provider(task)
+            siblings = _Siblings(window, source)
             window._dispatch_identity()
             name, stamp = source.image_identity(window.scope[2])
             path = _path(name)
@@ -413,21 +438,20 @@ def track_document(window, where, expected, field, timeout):
                 _document(watch, window, selector, field, fingerprint)
                 window._dispatch_identity()
                 watch.remaining()
-                known = {r["window_id"] for r in data["windows"]}
                 # A newly attached alias must not inherit broad task/app permissions
                 # even if discovered before the caller asks to relocate.
                 task._limit_foreground(path.name, _sibling_keys(task, set(task.instances)))
-                return _Document(window, path, known, row["inventory_class"], selector, field, fingerprint)
+                return _Document(window, path, siblings, row["inventory_class"], selector, field, fingerprint)
     except (OSError, C.ArgumentError) as exc:
         raise TaskError(_native_error(exc), "cannot establish original document") from None
 
 
 class _Document:
     """One task-local proof, consumed even on failure. No write, retry or grant transfer."""
-    def __init__(self, original, path, known, category, where, field, fingerprint):
+    def __init__(self, original, path, siblings, category, where, field, fingerprint):
         self._original = original
         self._path = path
-        self._known = known
+        self._siblings = siblings
         self._class = category
         self._selector = where
         self._field = field
@@ -440,6 +464,7 @@ class _Document:
         _relocation_ready(task)
         check(not self._used, "document check already consumed", "permission")
         self._used = True
+        task._document_tracks.discard(self._siblings)
         try:
             with task.timed("relocate"), _exclusive(), _Watch(task, timeout_ms) as watch:
                 source = _provider(task)
@@ -457,7 +482,7 @@ class _Document:
         check(not source.exists(old.hwnd), "original HWND still exists", "unavailable")
         _retire(task, old.hwnd)
         keep = {other for other, scope in task.instances.items()
-                if scope[2] != pid or (other in self._known and other != wid)}
+                if scope[2] != pid or (other in self._siblings.known and other != wid)}
         task._limit_foreground(path.name, _sibling_keys(task, keep))
         watch.stage = "relocate"
         first = None
@@ -469,7 +494,7 @@ class _Document:
             check(len(data["apps"]) == 1 and not source.exists(old.hwnd),
                   "original instance lost or handle reused", "window_changed")
             matches = [r["exact"] for r in data["windows"]
-                       if r["window_id"] not in self._known and "exact" in r and r["title"] == old.title]
+                       if r["window_id"] not in self._siblings.known and "exact" in r and r["title"] == old.title]
             check(len(matches) <= 1, "ambiguous replacement", "ambiguous")
             return matches
 

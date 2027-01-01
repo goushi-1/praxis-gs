@@ -393,13 +393,16 @@ def inventory(task, app, pid, tray, titles, timeout_ms):
                   if r["pid"] in processes or selected(r["app"], r["pid"])}
         budget()
         exact = {}
-        for r in task.backend.native.windows(app, exact=True):
+        native_rows = task.backend.native.windows(app, exact=True)
+        task._note_windows((r["window_id"], r["pid"]) for r in native_rows)
+        for r in native_rows:
             if selected(r["app"], r["pid"]):
                 hwnd = int(r["window_id"][2:])
                 check(hwnd not in exact, "duplicate window", "ambiguous")
                 exact[hwnd] = r
         budget()
         pairs = source.handles(processes, set(exact) | set(watched), budget)
+        task._note_windows((f"w-{hwnd}", pair[0]) for hwnd, pair in pairs.items())
         budget()
         for hwnd, scope in watched.items():
             owner = scope[2]

@@ -1,0 +1,258 @@
+"""Regressions for changes between lookup, final binding and startup."""
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import test_desktop_lifecycle as suite
+from test_desktop_lifecycle import Application, d, DOC, IMAGE, life
+
+
+class LifecycleReview(unittest.TestCase):
+    def setUp(self):
+        self.backend = Application()
+        self.task = self.enterContext(d.DesktopTask(write=True, backend=self.backend))
+        self.enterContext(patch.object(life, "_launcher", return_value=self.backend.launch))
+
+    def tearDown(self):
+        self.backend.activate.assert_not_called()
+        self.assertEqual(self.backend.log, [])
+        self.assertEqual(self.backend.phases.count("pin"), self.backend.phases.count("unpin"))
+
+    def attach(self, **scope):
+        return self.task.attach_running(IMAGE, title="fixture", **scope)
+
+    def launch(self, handoff=None):
+        return self.task.launch(IMAGE, title="fixture", authorized=True, handoff=handoff)
+
+    def refuse(self, code, operation, delivery="not_sent"):
+        with self.assertRaises(d.TaskError) as exc:
+            operation()
+        self.assertEqual((exc.exception.code, exc.exception.info["delivery"]), (code, delivery))
+
+    def during_cleanup(self, change, code, handoff=None):
+        clean = self.task._invalidate_observations
+        pending = [change]
+
+        def changed(*args):
+            clean(*args)
+            if pending and not args:
+                pending.pop()()
+        with patch.object(self.task, "_invalidate_observations", side_effect=changed):
+            self.refuse(code, lambda:self.launch(handoff))
+        self.assertFalse(pending)
+        self.assertEqual(self.task.counts["launch_calls"], 0)
+        self.assertFalse(self.backend.invocations)
+        receipt = self.task.last_launch()
+        self.assertEqual((receipt["dispatch_started"], receipt["delivery"]), (False, "not_sent"))
+
+    def test_paused_during_cleanup(self):
+        self.backend.empty()
+        self.during_cleanup(lambda:setattr(self.task,"paused",True), "permission")
+        self.assertTrue(self.task.paused)
+
+    def test_read_only_during_cleanup(self):
+        self.backend.empty()
+        self.during_cleanup(lambda:setattr(self.task,"write",False), "permission")
+        self.assertFalse(self.task.write)
+
+    def test_save_wait_started_during_cleanup(self):
+        self.backend.empty()
+        self.during_cleanup(lambda:self.task.counts.update(save_pending=1), "permission")
+        self.assertEqual(self.task.counts["save_pending"], 1)
+
+    def test_pending_during_cleanup(self):
+        self.backend.empty()
+        self.during_cleanup(lambda:setattr(self.task,"_unconfirmed_dispatch",True), "permission")
+        self.assertTrue(self.task._unconfirmed_dispatch)
+
+    def test_an_unlisted_process_arrives_during_cleanup(self):
+        self.backend.empty()
+        def appeared():
+            self.backend.add(33)
+            self.backend.dll.clear()
+            self.backend.listed.clear()
+            self.backend.states[33]["visible"] = False
+        self.during_cleanup(appeared, "window_changed")
+        self.assertEqual(self.task.inventory("demo.exe")["status"], "hidden")
+
+    def test_resident_replaced_during_cleanup(self):
+        self.backend.empty(hidden=True)
+        resident, = self.task.inventory("demo.exe")["apps"]
+        self.during_cleanup(lambda:setattr(self.backend,"instance",1111), "window_changed",resident)
+
+    def test_resident_already_visible_during_cleanup(self):
+        self.backend.empty(hidden=True)
+        resident, = self.task.inventory("demo.exe")["apps"]
+        self.during_cleanup(lambda:self.backend.add(9), "unavailable",resident)
+        self.assertEqual(self.attach().hwnd, 9)
+
+    def final_binding(self, call, add):
+        # Change only inside the late list, not before the initial selection.
+        native = self.backend.windows
+        seen = []
+        def concurrent(*args, **kw):
+            if len(seen)+1 == call:
+                add()
+            rows = native(*args, **kw)
+            seen.append([r["window_id"] for r in rows])
+            return rows
+        self.backend.windows = concurrent
+        self.addCleanup(lambda:self.assertIn("w-15", seen[call-1]))
+
+    def test_late_duplicate_in_original_pid_scope(self):
+        self.final_binding(2, lambda:self.backend.add(15))
+        self.refuse("ambiguous",lambda:self.attach(pid=100))
+        self.assertFalse(self.backend.invocations)
+
+    def test_existing_launch_only_attaches_when_still_unique(self):
+        self.final_binding(2, lambda:self.backend.add(15))
+        self.refuse("ambiguous",self.launch)
+        self.assertFalse(self.backend.invocations or self.task.paused)
+        self.assertFalse(self.task.last_launch()["window_verified"])
+
+    def test_late_duplicate_on_arrival_pauses_without_replay(self):
+        self.backend.empty()
+        self.final_binding(6, lambda:self.backend.add(15))
+        self.refuse("ambiguous",self.launch,"unknown")
+        self.assertEqual(len(self.backend.invocations),1)
+        self.assertTrue(self.task.last_launch()["recheck_before_retry"])
+        self.task.resume(inspected=True)
+        self.assertTrue(self.task.paused)
+        self.refuse("permission",self.launch)
+        self.assertEqual(len(self.backend.invocations),1)
+
+    def test_late_duplicate_does_not_broaden_explicit_handle(self):
+        self.final_binding(2, lambda:self.backend.add(15))
+        self.assertEqual(self.attach(window_id="w-9").hwnd,9)
+
+    def test_unrelated_process_does_not_block_pid_scoped_attach(self):
+        self.final_binding(2, lambda:self.backend.add(15,pid=500))
+        self.assertEqual(self.attach(pid=100).hwnd,9)
+
+    def test_late_tool_window_is_not_a_main_candidate(self):
+        def auxiliary():
+            self.backend.add(15)
+            self.backend.states[15]["tool"] = True
+        self.final_binding(2, auxiliary)
+        self.assertEqual(self.attach().hwnd,9)
+
+    def test_late_replacement_is_never_selected_in_place_of_original(self):
+        def replace():
+            self.backend.remove(9)
+            self.backend.add(15)
+        self.final_binding(2, replace)
+        self.refuse("window_changed",self.attach)
+
+    def record(self):
+        w = self.attach()
+        self.task.allow_foreground(w, actions=["activate"],scope="task",authorized=True)
+        return w, w.track_document(DOC, expected="old-1")
+
+    def exclude(self, w, ticket):
+        self.backend.remove(9)
+        with patch.object(self.backend,"snapshot",wraps=self.backend.snapshot) as read:
+            self.refuse("timeout",lambda:ticket.relocate(timeout_ms=350))
+            read.assert_not_called()
+        self.refuse("permission",ticket.relocate)
+        self.refuse("window_changed",w.verify)
+        self.assertFalse(self.backend.invocations)
+
+    def test_sibling_seen_while_reading_marker(self):
+        original = self.backend.snapshot
+        def concurrent(*args):
+            data = original(*args)
+            self.backend.add(10)
+            return data
+        with patch.object(self.backend, "snapshot", side_effect=concurrent):
+            self.exclude(*self.record())
+
+    def test_sibling_seen_later_in_census(self):
+        w, ticket = self.record()
+        self.backend.add(10)
+        self.task.inventory(pid=100)
+        self.exclude(w, ticket)
+
+    def test_sibling_seen_later_only_in_exact_list(self):
+        w, ticket = self.record()
+        self.backend.add(10)
+        self.task.exact_windows("demo.exe")
+        self.exclude(w, ticket)
+
+    def test_sibling_seen_later_in_ordinary_list(self):
+        w, ticket = self.record()
+        self.backend.add(10)
+        self.task.windows("demo.exe")
+        self.exclude(w, ticket)
+
+    def test_hidden_sibling_seen_only_in_win32_census(self):
+        w, ticket = self.record()
+        self.backend.add(10)
+        del self.backend.dll[10]
+        self.backend.states[10]["visible"] = False
+        self.task.inventory("demo.exe")
+        self.backend.add(10)
+        self.exclude(w, ticket)
+
+    def test_directly_bound_sibling_excluded(self):
+        w, ticket = self.record()
+        self.backend.add(10)
+        self.task.window("w-10","demo.exe",100)
+        self.exclude(w,ticket)
+
+    def test_sibling_does_not_block_genuinely_new_document_window(self):
+        w, ticket = self.record()
+        self.backend.add(10)
+        self.task.inventory("demo.exe")
+        self.backend.remove(9)
+        self.backend.add(11)
+        # Discovered after destruction, before relocate was requested.
+        self.task.inventory("demo.exe")
+        new = ticket.relocate()
+        self.assertEqual(new.hwnd,11)
+        self.refuse("permission",lambda:new._approved("activate"))
+        self.refuse("window_changed",w.verify)
+        self.refuse("permission",ticket.relocate)
+        self.assertFalse(self.backend.invocations)
+
+
+class LifecycleEvents(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.command = self.folder/"command"
+        self.initial = "init 171 1024\ninit 171 768\n"
+        self.command.write_text(self.initial, "ascii")
+
+    def test_creation_pairs_in_phase_order(self):
+        for stage in ("sibling", "handoff", "rebuild"):
+            with self.subTest(stage=stage):
+                self.command.write_text(self.initial+self.initial.replace("init",stage), "ascii")
+                suite._assert_events(self, self.folder, ["init",stage])
+
+    def test_empty_windowless_log(self):
+        self.command.unlink()
+        suite._assert_events(self, self.folder, [])
+
+    def test_unexpected_activation_even_if_focus_returns(self):
+        (self.folder/"activation").write_text("active\n", "ascii")
+        with self.assertRaisesRegex(AssertionError, "activation"):
+            suite._assert_events(self, self.folder, ["init"])
+
+    def test_extra_commands_including_same_control(self):
+        for more in ("runtime 171 768\n", "runtime 200 0\n", self.initial):
+            with self.subTest(extra=more):
+                self.command.write_text(self.initial+more, "ascii")
+                with self.assertRaises(AssertionError):
+                    suite._assert_events(self, self.folder, ["init"])
+
+    def test_wrong_phase_control_or_order(self):
+        for change in (self.initial.replace("init","runtime"), self.initial.replace("171","172"),
+                       "init 171 768\ninit 171 1024\n", "init 171 1024\n", ""):
+            with self.subTest(stream=change):
+                self.command.write_text(change, "ascii")
+                with self.assertRaises(AssertionError):
+                    suite._assert_events(self, self.folder, ["init"])
+
+    def test_missing_rebuild_notifications(self):
+        with self.assertRaises(AssertionError):
+            suite._assert_events(self, self.folder, ["init","rebuild"])

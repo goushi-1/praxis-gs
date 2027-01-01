@@ -20,11 +20,21 @@ with patch.object(sys, "path", [str(Path(d.__file__).parent), *sys.path]):
 TITLE = "Lifecycle fixture"
 
 
+def _assert_events(case, folder, phases):
+    activation, command = folder/"activation", folder/"command"
+    events = command.read_text("utf-8-sig").splitlines() if command.exists() else []
+    # EN_UPDATE and EN_CHANGE are emitted even with no GS client attached.
+    expected = [f"{stage} 171 {code}" for stage in phases for code in (1024, 768)]
+    case.assertFalse(activation.exists(), "unexpected window activation")
+    case.assertEqual(events, expected)
+    return events
+
+
 @unittest.skipUnless(sys.platform == "win32" and os.getenv("GS_DESKTOP_LIVE_TEST") == "1",
                      "opt-in disposable lifecycle windows")
 class LiveLifecycle(unittest.TestCase):
     @contextmanager
-    def fixture(self, kind, *, running=True, write=True):
+    def fixture(self, kind, *, running=True, write=True, rebuild=False):
         compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
         src = Path(__file__).resolve().parent / "tests/desktop/LifecycleWindows.cs"
         with tempfile.TemporaryDirectory(prefix="GS lifecycle ") as temp:
@@ -70,10 +80,25 @@ class LiveLifecycle(unittest.TestCase):
                     while t.inventory(exe.name)["apps"]:
                         self.assertLess(time.perf_counter(), end, "fixture did not exit")
                         time.sleep(.02)
-                    self.assertFalse((folder/"events").exists(), "unexpected activation or command")
+                    phases = [] if kind == "windowless" else ["init"]
+                    if kind == "resident":
+                        phases.append("handoff")
+                    if kind == "pair":
+                        phases.append("sibling")
+                    if rebuild:
+                        phases.append("rebuild")
+                    if sys.exc_info()[0] is None:
+                        events = _assert_events(self, folder, phases)
+                        print("Lifecycle log", kind, events, "activations 0")
+                    else:
+                        # Preserve the original failure and the actual partial event stream.
+                        for name in ("activation", "command"):
+                            path = folder/name
+                            print("Interrupted fixture", name,
+                                  path.read_text("utf-8-sig").splitlines() if path.exists() else [])
 
     def test_fixture_rebuild_retires_original(self):
-        with self.fixture("normal", write=False) as (t, exe, root, proc, wait):
+        with self.fixture("normal", write=False, rebuild=True) as (t, exe, root, proc, wait):
             first, = [r for r in t.inventory(exe.name)["windows"] if "exact" in r]
             w = t.attach_exact(first["exact"])
             view = w.inspect()
@@ -140,7 +165,7 @@ class LiveLifecycle(unittest.TestCase):
             self.assertEqual(len(list(root.glob("*.started"))), 1)
 
     def _rebuild(self, wrong):
-        with self.fixture("wrong" if wrong else "normal") as (t, exe, root, proc, wait):
+        with self.fixture("wrong" if wrong else "normal", rebuild=True) as (t, exe, root, proc, wait):
             w = t.attach_running(exe, title=TITLE)
             t.allow_foreground(w, actions=["activate"], scope="task", authorized=True)
             ticket = w.track_document({"id":"171", "role":"textfield"}, expected="doc-001")

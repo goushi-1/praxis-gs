@@ -14,6 +14,7 @@ from copy import deepcopy
 from contextlib import contextmanager
 from pathlib import Path
 from secrets import token_hex
+from weakref import WeakSet
 
 import native_controls as nc
 from background_controls import is_virtualized, omitted_children
@@ -624,6 +625,7 @@ class DesktopTask:
         self._retired = set()
         self._listed = {}
         self._inventory_classes = {}
+        self._document_tracks = WeakSet()
         self._windows = {}
         self._observations = {}
         self._observation_contexts = {}
@@ -699,6 +701,7 @@ class DesktopTask:
         self._last_receipt = None
         self.grants.clear()
         self._foreground_limits.clear()
+        self._document_tracks.clear()
         self._last_launch = None
         self._invalidate_observations()
         self._windows.clear()
@@ -768,6 +771,17 @@ class DesktopTask:
         with self.timed("lookup"):
             return self._window_rows(app)
 
+    def _note_windows(self, pairs):
+        """Give live document tickets coexisting HWNDs before selection narrows a list."""
+        if not self._document_tracks:
+            return
+        grouped = {}
+        for wid, pid in pairs:
+            grouped.setdefault(pid, set()).add(wid)
+        for siblings in tuple(self._document_tracks):
+            if siblings.pid in grouped:
+                siblings.observe(grouped[siblings.pid])
+
     def _window_rows(self, app, *, exact=False):
         # Only a successful list is evidence of disappearance. Include direct
         # bindings that have never been through exact_windows().
@@ -777,6 +791,7 @@ class DesktopTask:
                 watched.add(receipt.identity[0][0])
         try:
             rows = self.backend.native.windows(app, exact=True) if exact else self.backend.native.windows(app)
+            self._note_windows((r["window_id"], r["pid"]) for r in rows)
             listed = {r["window_id"] for r in rows}
             check(len(listed) == len(rows), "duplicate exact window", "ambiguous")
         except (ValueError, OSError):
@@ -908,8 +923,12 @@ class DesktopTask:
         """Re-enumerate the chosen instance. Metadata is evidence, never a writable handle."""
         self.ready()
         check(type(record) is dict and type(record.get("app")) is str, "expected an exact window record")
-        keys = ("window_id", "app", "pid", "thread_id", "process_instance", "title")
         rows = self._exact_rows(record["app"], record.get("window_id"))
+        return self._bind_exact(record, rows, depth)
+
+    def _bind_exact(self, record, rows, depth):
+        """Compare a fresh exact list or inventory selection with the original instance."""
+        keys = ("window_id", "app", "pid", "thread_id", "process_instance", "title")
         matches = [r for r in rows if all(r[k] == record.get(k) for k in keys)]
         check(len(matches)==1, "exact window changed", "window_changed")
         row, = matches
@@ -931,6 +950,7 @@ class DesktopTask:
             scope = self._verified_scope(window, app, pid)
             check(window not in self._retired and self.instances.setdefault(window,scope)==scope,
                   "window identity changed","window_changed")
+        self._note_windows(((window, pid),))
         key = (scope, depth, title)
         if key not in self._windows:
             self._windows[key] = Window(self,scope,depth,title)
