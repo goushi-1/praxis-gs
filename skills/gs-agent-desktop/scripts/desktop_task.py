@@ -112,7 +112,9 @@ def _native_error(exc):
         return "permission"
     if isinstance(exc, TimeoutError):
         return "timeout"
-    message = str(exc).upper()
+    message = getattr(exc, "symbol", None) if isinstance(exc, nc.NativeFailure) else None
+    if not message:
+        message = str(exc).upper()
     for fragment, code in (("POLICY_DENIED", "policy_denied"), ("PERM_DENIED", "permission"),
                            ("PERMISSION", "permission"), ("ACCESS_DENIED", "permission"),
                            ("DELIVERY_UNCERTAIN", "unknown"), ("DELIVERY_UNKNOWN", "unknown"),

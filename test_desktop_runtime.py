@@ -89,6 +89,24 @@ class Runtime(unittest.TestCase):
         self.monitors.return_value=0
         self.assertEqual(self.t.permissions()["screen_recording"],"unknown")
 
+    def test_error_code_cannot_be_shadowed_by_permission_probe_name(self):
+        for rc, code in ((-5,"unsupported"),(-6,"window_changed"),(-9,"timeout"),(-14,"policy_denied"),
+                         (-15,"ambiguous"),(-16,"unavailable"),(-999,"unavailable")):
+            for query in (self.t.permissions,self.t.status):
+                with self.subTest(rc=rc,query=query.__name__):
+                    self.api._lib.ad_check_permissions.return_value=rc
+                    with self.assertRaises(d.TaskError) as err:
+                        query()
+                    self.assertEqual(err.exception.code,code)
+                    self.assertEqual(err.exception.info["delivery"],"not_sent")
+        self.assertFalse(self.t.write or self.t.paused)
+
+    def test_uncertain_disposition_still_precedes_symbol(self):
+        error=d.nc.NativeFailure("check_permissions",-9,self.api._lib)
+        self.assertIn("check_permissions",str(error))
+        error.disposition=(3,0)
+        self.assertEqual(d._native_error(error),"unknown")
+
     def test_timeout_not_granted(self):
         self.api._lib.ad_check_permissions.return_value=-9
         with self.assertRaises(d.TaskError) as e:

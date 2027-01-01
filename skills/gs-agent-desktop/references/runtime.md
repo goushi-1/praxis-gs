@@ -8,6 +8,8 @@ python -I -B -X utf8 scripts/check_desktop.py --permissions
 python -I -B -X utf8 scripts/check_desktop.py --status
 ```
 
+诊断错误按随包 DLL 的错误码报告。权限检查本身超时返回 `timeout`，无法判定的错误返回 `unavailable`，均不表示已获取授权或用户拒绝。原生回执若明确显示送达不确定，仍以未决保护为先。
+
 | Python 任务入口 | 检查内容 | 使用限制 |
 |---|---|---|
 | `task.version()` | 实际加载的随包 Windows x64 DLL 输出的产品版本、目标和协议。另列 Python、ABI 和已验证的 DLL 摘要 | `version` 表示上游构建版本，不表示已实现所有操作 |
