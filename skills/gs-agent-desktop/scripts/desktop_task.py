@@ -534,6 +534,14 @@ def _require_route(node, verb, mode, value):
                         "reference route refused before dispatch", evidence=route["code"], route=route)
 
 
+_NAVIGATION = {"pageup", "pagedown", *(f"f{i}" for i in range(1,13) if i != 2)}
+
+
+def _navigation(verb, value):
+    return (verb == "key" and type(value) is str
+            and value.lower().rsplit("+",1)[-1] in _NAVIGATION)
+
+
 def _make_action(verb, value):
     check(verb in KINDS, "unsupported verb", "unsupported")
     a = _Action(kind=KINDS[verb])
@@ -548,10 +556,12 @@ def _make_action(verb, value):
     elif verb == "key":
         check(type(value) is str, "use a single key combination")
         *mods, key = value.lower().split("+")
-        check(not (key == "escape" and {"ctrl", "shift"}.issubset(mods)),
+        check(not (key == "escape" and {"ctrl", "shift"}.issubset(mods))
+              and not (key == "f4" and {"alt","ctrl"}.intersection(mods)),
               "system shortcut", "policy_denied", evidence="blocked_shortcut")
         check(len(mods)==len(set(mods)) and set(mods) <= {"ctrl","shift","alt"}
-              and re.fullmatch(r"[a-z0-9]|enter|escape|space|tab|up|down|left|right|home|end|f2", key)
+              and (key in _NAVIGATION or
+                   re.fullmatch(r"[a-z0-9]|enter|escape|space|tab|up|down|left|right|home|end|f2", key))
               and not ("alt" in mods and key in {"tab","escape","space"}), "invalid application key")
         a.key = key.encode()
         a.modifiers = (C.c_int32*len(mods))(*(MODS.index(m) for m in mods))
@@ -631,6 +641,27 @@ class Windows:
         tick = _LastInput(C.sizeof(_LastInput), 0)
         check(self.user.GetLastInputInfo(C.byref(tick)), "cannot monitor input", "permission")
         return tick.tick
+
+    def keyboard_focus(self, scope):
+        """Check this foreground GUI thread, not an arbitrary global input target."""
+        from background_controls import _GuiThreadInfo
+        hwnd = int(scope[0][2:])
+        state = _GuiThreadInfo(C.sizeof(_GuiThreadInfo))
+        query = self.user.GetGUIThreadInfo
+        query.argtypes = (C.c_uint32, C.POINTER(_GuiThreadInfo))
+        key = self.user.GetAsyncKeyState
+        key.argtypes, key.restype = (C.c_int,), C.c_int16
+        owner = self.user.GetAncestor
+        owner.argtypes, owner.restype = (C.c_void_p, C.c_uint32), C.c_void_p
+        check(query(scope[-1], C.byref(state)) and state.focus, "keyboard focus unavailable", "unavailable")
+        check(state.active == hwnd and owner(state.focus, 2) == hwnd
+              and not (state.flags & 0x1e or state.menu or state.capture or state.move)
+              and not any(key(vk) & 0x8000 for vk in (1,2,4,5,6,16,17,18,91,92)),
+              "keyboard interaction in progress", "input_conflict", conflict_reason="keyboard_busy")
+        pid = C.c_uint32()
+        tid = nc._owner_query()(state.focus, C.byref(pid))
+        check((pid.value,tid) == (scope[2],scope[-1]), "foreign keyboard focus", "unavailable")
+        return state.focus
 
     def activate(self, hwnd):
         return bool(self.user.SetForegroundWindow(hwnd))
@@ -1572,6 +1603,26 @@ class Window:
         except (ValueError, OSError, C.ArgumentError) as exc:
             raise TaskError(_native_error(exc),"capability batch could not be verified") from exc
 
+    def _key_target(self, where):
+        View._validate(where)
+        check(self.title and set(where) in ({"id","role"}, {"id","role","name"})
+              and where["id"] and where["role"], "bind the document and focused control",
+              "unavailable", evidence="keyboard_target")
+        check(callable(getattr(self.backend,"keyboard_focus",None))
+              and callable(getattr(self.backend,"control_identity",None)),
+              "need independent focus evidence", "unavailable", evidence="keyboard_focus")
+
+    def _key_proof(self, view, path, record, guard):
+        guard()
+        record.remaining(for_dispatch=True)
+        chain = self._callback_identity(view, path, record.remaining)
+        focus = self.backend.keyboard_focus(self.scope)
+        check(type(focus) is int and focus > 0 and view._current(),
+              "missing target identity", "unavailable")
+        guard()
+        record.remaining(for_dispatch=True)
+        return chain,focus
+
     def _clear_request(self, where, mode, value, expected, plain, panel):
         """The same exact target and policy for individual, batched and actual clears."""
         check(mode in ("read","background") and panel is None and value is None,
@@ -1626,6 +1677,9 @@ class Window:
                 verb, value = "set_value", ""
             if type(verb) is not str or verb not in KINDS:
                 return result("unsupported", "verb", adapter_supported=False)
+            if _navigation(verb, value):
+                _make_action(verb, value)
+                self._key_target(where)
             if mode == "foreground":
                 self._approved(verb)
                 if field_panel is not None:
@@ -1711,6 +1765,10 @@ class Window:
             check("value" not in where, "use a stable selector independent of the old value")
         if verb=="key":
             check(node["focused"], "keys require the exact focused item", "unavailable")
+            if _navigation(verb, value):
+                check(node["id_kind"] and view._one({"id":node["id"]}, full=True)==path
+                      and view._find({"focused":True}) == (path,),
+                      "require one stable focus ID", "unavailable")
         if verb=="select":
             check(bool(value) and ("Select" in node["actions"] or node["role"] in
                   {"list_item","listitem","combobox","combo_box","list","option","tab"}),
@@ -1805,6 +1863,13 @@ class Window:
                     record.plan_toggle(where, expected, timeout_ms)
                 else:
                     record.plan(where, observe, expect, value, timeout_ms)
+            navigation = _navigation(verb, value)
+            if navigation:
+                _make_action(verb, value)
+                self._key_target(where)
+                check(mode!="background", "foreground only", "unsupported")
+                check(mode=="read" or expect is not None,
+                      "declare the keyboard effect", "policy_denied")
             headed = mode=="foreground"
             if headed:
                 self._approved(verb)
@@ -1886,6 +1951,8 @@ class Window:
                         return dict(status="planned", delivery="not_sent", node={k:node[k] for k in DEFAULT_FIELDS})
                     if expect is not None:
                         record.before(view, where, guard)
+                        if navigation:
+                            key_proof = self._key_proof(view, path, record, guard)
                     elif verify is None:
                         check(verb in {"set_value","select","check","uncheck","expand","collapse","focus"},
                               "supply an independent result check")
@@ -1952,8 +2019,26 @@ class Window:
                         check(_fields(self, [proof_row], before_read=remaining)[0] == local_before,
                               "field changed in callback", "window_changed")
                     guard()
+                if navigation:
+                    # The focused selection can change without a foreground
+                    # switch. Re-read it and the unsatisfied effect using a
+                    # new qualified reference under the original deadline.
+                    guard()
+                    fresh = self.inspect(timeout_ms=record.remaining(for_dispatch=True))
+                    new_path, current, ref = self._resolve(fresh, where, verb, value, expected, plain)
+                    _require_route(current, verb, mode, value)
+                    check(new_path == path and all(
+                        view._values(path[:i], EXPECT_FIELDS) == fresh._values(path[:i], EXPECT_FIELDS)
+                        for i in range(len(path)+1)), "keyboard target changed", "window_changed")
+                    record.before(fresh, where, guard)
+                    view = fresh
                 if expect is not None:
                     record._current()
+                    if navigation:
+                        check(key_proof == self._key_proof(view, path, record, guard),
+                              "keyboard focus or ancestor changed", "window_changed")
+                        check(not t.counts["save_pending"] and not t._pending_recovery
+                              and not t._unconfirmed_dispatch, "pending operation", "permission")
                 else:
                     self._dispatch_identity()
                 # An identical editor slot can switch records during the new
@@ -2065,6 +2150,12 @@ class Window:
             if error is exc:
                 raise
             raise error from exc
+
+    def press(self, where, combo, *, mode="read", observe=None, expect=None, timeout_ms=3000):
+        """Press one named application shortcut. A write needs a positive postcondition."""
+        check(mode == "read" or expect is not None, "declare the keyboard effect", "policy_denied")
+        return self.perform(where, "key", mode=mode, value=combo, observe=observe, expect=expect,
+                            timeout_ms=timeout_ms)
 
     def toggle(self, where, *, expected, mode="read", timeout_ms=3000):
         """Invert one proven native binary checkbox. Never infer off from a missing state."""

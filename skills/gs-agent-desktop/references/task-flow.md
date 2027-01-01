@@ -433,3 +433,22 @@ result = win.toggle(box, expected=old_checked, mode="background")
 - 执行时重新检查全局唯一的十进制自动化 ID、真实子窗口、父链、类型、所属进程和窗口标题。缺少 `checked` 标记本身不能证明未勾选。验证原生 `BM_GETCHECK`、UIA 状态和整窗投影一致后，复用随包 ABI 7 的单项面板操作。派发前最后一次比较完整控件证据，接管或条件改变时停止。
 - 回执中 `verb` 表示明确的 `check` 或 `uncheck`。原生必须确认一次写入且返回对应的新状态。之后在原预算内重新取证至少两次，稳定间隔至少 130 毫秒。已通知但回执不明时，即使看到目标状态也不自动重发或解锁。已确认通知后如遇接管，须独立核实、明确交还并通过 `resume_verified` 重新验收。
 - [上游 1.4.1 的状态切换](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/windows/src/actions/toggle_state.rs) 还覆盖其他 UIA 提供程序。这里仅覆盖可独立验证的原生二态框。三态、开关、虚拟化列表和手绘控件不走此入口。未更换 DLL、构建来源或许可证。
+
+### 应用内翻页与功能键
+
+在绑定标题的窗口内，用角色和稳定 ID 指定已聚焦的控件。可附加名称。先预览操作。只有任务已获授权、目标窗口已在前台，且已确认该应用对指定按键的解释时，才可请求实际输入。不要通过尝试一组快捷键来发现效果。
+
+```python
+field = {"role": "textfield", "id": "pages"}
+page = {"role": "tab", "id": "next"}
+preview = win.press(field, "ctrl+pagedown")
+# 已获本次切换页面授权，且下一页原本未选中时
+result = win.press(field, "ctrl+pagedown", mode="foreground",
+                   observe=page, expect={"selected": True})
+```
+
+`press` 复用 `perform(..., "key")`。只接受单个组合，默认只读。执行必须声明可观察的效果，沿用独立稳定回读和未决回执保护。应用行为和命令名称没有固定对应关系，示例的页面切换条件需按目标软件实际界面提供。预检成功不等于已核实原生键盘焦点。
+
+新增 PageUp、PageDown 和 F1 至 F12 中原先缺少的功能键。F2 保留原有路径。新增键在发送前复查整窗、唯一焦点节点、控件及祖先、GUI 线程输入状态和效果前提。目标消失、身份不明、用户接管、已有菜单或拖拽时停止。拒绝 Alt+F4、Ctrl+F4 及其修饰键扩展。Delete、Backspace、持续按下、全局快捷键和任意按键序列不在本入口的支持范围。超时或送达不明先核实，禁止重放。
+
+键名按 [上游 Windows 键位映射](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/windows/src/input/keyboard/keyboard_map.rs) 对照。继续使用随包 ABI 7，未新增外部依赖。本次键盘发送仅用模拟后端验证，实机物理输入和各应用快捷键的效果尚待验证。
