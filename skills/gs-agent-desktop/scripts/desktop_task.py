@@ -897,26 +897,33 @@ class DesktopTask:
         """Give live document tickets coexisting HWNDs before selection narrows a list."""
         if not self._document_tracks:
             return
-        grouped = {}
-        for wid, pid in pairs:
-            grouped.setdefault(pid, set()).add(wid)
-        # A second existence read can straddle destruction of the original.
-        # One notification per bound instance updates its shared exclusions.
-        seen, error = set(), None
+        # Keep strong references until every original has either consumed
+        # this observation or conservatively excluded its unresolved rows.
+        pending = {}
         for track in tuple(self._document_tracks):
-            if track.pid not in grouped:
-                continue
-            scope = getattr(track, "scope", track)
-            if scope in seen:
-                continue
-            seen.add(scope)
-            try:
-                track.observe(grouped[track.pid])
-            except Exception as exc:
-                # The failing probe already excluded its candidates. Finish
-                # recording the same list for other originals before failing.
-                if error is None:
-                    error = exc
+            pending.setdefault(getattr(track, "scope", track), track)
+        grouped, error = {}, None
+        try:
+            for wid, pid in pairs:
+                grouped.setdefault(pid, set()).add(wid)
+            # Probing twice for one original could straddle its destruction.
+            for scope, track in tuple(pending.items()):
+                if track.pid in grouped:
+                    try:
+                        track.observe(grouped[track.pid])
+                    except Exception as exc:
+                        # A local read failure has already recorded exclusions.
+                        # Other originals can still collect independent evidence.
+                        if error is None:
+                            error = exc
+                del pending[scope]
+        except BaseException:
+            # A caller may catch cancellation and keep using this task. Do
+            # not start more OS probes or lose the remaining exclusion sets.
+            for track in pending.values():
+                if track.pid in grouped:
+                    track.exclude_unverified(grouped[track.pid])
+            raise
         if error is not None:
             raise error
 

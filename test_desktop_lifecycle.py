@@ -40,6 +40,31 @@ class LiveLifecycle(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="GS lifecycle ") as temp:
             folder = Path(temp)
             exe = folder / ("GsLife"+folder.name.split()[-1]+".exe")
+            if kind == "cancel":
+                # Add a third view only to this disposable copy. All three
+                # share the PID, class, caption and document marker.
+                text = src.read_text("utf8")
+                anchor = '        File.WriteAllText("ready",pid);'
+                loop = '            Thread.Sleep(5);'
+                self.assertEqual((text.count(anchor), text.count(loop)), (1, 1))
+                text = text.replace(anchor, '''
+        other=Window("doc-001",true,"sibling");
+        IntPtr peer=Z;
+''' + anchor).replace(loop, '''
+            if (peer==Z && File.Exists("peer")) {
+                peer=Window("doc-001",true,"peer");
+                File.WriteAllText("pending",peer.ToInt64().ToString());
+                File.Move("pending","arrived");
+            }
+            if (other!=Z && peer!=Z && File.Exists("drop")) {
+                if (!DestroyWindow(main) || !DestroyWindow(other)) return 4;
+                main=peer;
+                other=Z;
+                File.WriteAllText("dropped",pid);
+            }
+''' + loop)
+                src = folder/"CancelViews.cs"
+                src.write_text(text, "utf8")
             subprocess.run([compiler, "/nologo", "/target:winexe", "/platform:x64", f"/out:{exe}", src],
                            cwd=folder, timeout=30, check=True)
             (folder/"config").write_text(f"{os.getpid()}\n{kind}\n", "ascii")
@@ -85,6 +110,8 @@ class LiveLifecycle(unittest.TestCase):
                         phases.append("handoff")
                     if kind == "pair":
                         phases.append("sibling")
+                    if kind == "cancel":
+                        phases.extend(["sibling", "peer"])
                     if rebuild:
                         phases.append("rebuild")
                     if sys.exc_info()[0] is None:
@@ -163,6 +190,48 @@ class LiveLifecycle(unittest.TestCase):
             self.assertEqual({w.inspect().one(dict(id="171"))["value"] for w in windows}, {"doc-001","doc-002"})
             self.assertEqual(t.counts["launch_calls"], 0)
             self.assertEqual(len(list(root.glob("*.started"))), 1)
+
+    def test_interrupt_during_filtered_visit_excludes_real_peer_for_both_originals(self):
+        with self.fixture("cancel") as (task, exe, root, proc, wait):
+            rows = task.inventory(exe.name, pid=proc.pid)["windows"]
+            originals = [task.attach_exact(row["exact"]) for row in rows if "exact" in row]
+            self.assertEqual(len(originals), 2)
+            marker = {"id":"171", "role":"textfield"}
+            tickets = [w.track_document(marker, expected="doc-001") for w in originals]
+            (root/"peer").touch()
+            wait("arrived")
+            peer = int((root/"arrived").read_text("utf-8-sig"))
+            source = task.backend.inventory_source
+            exists = source.exists
+            owner = source.owner_thread(peer)
+            self.assertEqual(owner[0], proc.pid)
+            self.assertNotIn(peer, [w.hwnd for w in originals])
+            observed = []
+            cancel = KeyboardInterrupt("fixture cancellation")
+
+            def interrupted(hwnd):
+                present = exists(hwnd)
+                if hwnd in (w.hwnd for w in originals):
+                    observed.append((present, exists(peer), source.owner_thread(peer)))
+                    raise cancel
+                return present
+
+            with patch.object(source, "exists", side_effect=interrupted):
+                with self.assertRaises(KeyboardInterrupt) as interrupted_query:
+                    task.inventory("Absent" + exe.name)
+            self.assertIs(interrupted_query.exception, cancel)
+            self.assertEqual(observed, [(True, True, owner)])
+            (root/"drop").touch()
+            wait("dropped")
+            self.assertTrue(all(not exists(w.hwnd) for w in originals))
+            self.assertEqual(source.owner_thread(peer), owner)
+            with patch.object(task.backend, "snapshot", wraps=task.backend.snapshot) as read:
+                for ticket in tickets:
+                    with self.assertRaises(d.TaskError) as err:
+                        ticket.relocate()
+                    self.assertEqual(err.exception.code, "timeout")
+                read.assert_not_called()
+            self.assertEqual(source.owner_thread(peer), owner)
 
     def test_two_tickets_verify_real_rebuild_independently(self):
         with self.fixture("normal", rebuild=True) as (task, exe, root, proc, wait):

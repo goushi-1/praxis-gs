@@ -377,6 +377,107 @@ class LifecycleReview(unittest.TestCase):
                 self.refuse("permission", ticket.relocate)
             read.assert_not_called()
 
+    def _cancelled_list(self, *, callback=False, exact=False, fresh=False, after_error=False):
+        # Same document in two originals. The first existence probe can
+        # interrupt either one. Never depend on WeakSet traversal order.
+        held = self.task.native.windows
+        wa, a = self.record()
+        self.backend.add(20)
+        wb = self.attach(window_id="w-20")
+        b = wb.track_document(DOC, expected="old-1")
+        self.backend.add(10)
+        views = [w.inspect() for w in (wa, wb)]
+        for hwnd in (9, 20):
+            del self.backend.dll[hwnd]
+        if callback:
+            source = object.__new__(suite.inv._Win32)
+            source.callback = getattr(suite.C, "WINFUNCTYPE", suite.C.CFUNCTYPE)(
+                suite.C.c_int, suite.C.c_void_p, suite.C.c_ssize_t)
+            source.owner_thread = self.backend.owner_thread
+            source.enumerate = lambda visit, arg: visit(10, 0)
+            invoke = lambda:suite.inv._query(self.task, source.handles, set(), set(), lambda:None)
+        else:
+            invoke = lambda:held("demo.exe", exact=exact)
+        cancel = KeyboardInterrupt("interrupted")
+        failures = [PermissionError(), cancel] if after_error else [cancel]
+        with patch.object(self.backend, "exists", side_effect=failures) as probe:
+            with self.assertRaises(KeyboardInterrupt) as exc:
+                invoke()
+        self.assertIs(exc.exception, cancel)
+        self.assertEqual(probe.call_count, len(failures))
+        expired = [not view._current() for view in views]
+        self.backend.remove(9)
+        self.backend.remove(20)
+        if fresh:
+            self.backend.add(11)
+        with patch.object(self.backend, "snapshot", wraps=self.backend.snapshot) as read:
+            for ticket in (a, b):
+                if fresh:
+                    current = ticket.relocate()
+                    self.assertEqual(current.hwnd, 11)
+                    self.refuse("permission", lambda:current._approved("activate"))
+                else:
+                    self.refuse("timeout", lambda:ticket.relocate(timeout_ms=350))
+                self.refuse("permission", ticket.relocate)
+        self.assertEqual([c.args[0] for c in read.call_args_list], [11]*4 if fresh else [])
+        self.assertEqual(expired, [True, True])
+        self.assertFalse(self.backend.invocations)
+
+    def test_two_originals_cancel_during_ordinary_list(self):
+        self._cancelled_list()
+
+    def test_two_originals_cancel_during_exact_list(self):
+        self._cancelled_list(exact=True, fresh=True)
+
+    def test_filtered_callback_cancel_does_not_lose_remaining_original(self):
+        self._cancelled_list(callback=True)
+
+    def test_cancellation_survives_an_earlier_read_error(self):
+        self._cancelled_list(after_error=True, fresh=True)
+
+    def test_cancelled_group_does_not_exclude_a_new_window_of_another_process(self):
+        # Original 30 is gone before 10 arrives. A list for PID 100 must
+        # neither query nor reject 10 as a replacement for PID 222.
+        _, a = self.record()
+        self.backend.add(30, pid=222)
+        w = self.attach(window_id="w-30", pid=222)
+        b = w.track_document(DOC, expected="old-1")
+        self.backend.remove(30)
+        self.backend.add(10)
+        del self.backend.dll[9]
+        with patch.object(self.backend, "exists", side_effect=KeyboardInterrupt()) as probe:
+            with self.assertRaises(KeyboardInterrupt):
+                self.task.native.windows("demo.exe")
+        probe.assert_called_once_with(9)
+        self.backend.remove(9)
+        self.backend.remove(10)
+        # PID 100 is still running but now owns no agent-visible windows.
+        self.backend.listed.pop(100)
+        self.backend.add(10, pid=222)
+        self.assertEqual(b.relocate().hwnd, 10)
+        self.refuse("permission", b.relocate)
+        self.refuse("timeout", lambda:a.relocate(timeout_ms=350))
+
+    def test_interruption_does_not_undo_another_originals_completed_check(self):
+        _, a = self.record()
+        self.backend.add(20)
+        b = self.attach(window_id="w-20").track_document(DOC, expected="old-1")
+        for hwnd in (9, 20):
+            self.backend.remove(hwnd)
+        self.backend.add(11)
+        tickets = {9:a, 20:b}
+        with patch.object(self.backend, "exists", side_effect=[False, KeyboardInterrupt()]) as probe:
+            with self.assertRaises(KeyboardInterrupt):
+                self.task.native.windows("demo.exe", exact=True)
+        first, interrupted = (tickets[c.args[0]] for c in probe.call_args_list)
+        with patch.object(self.backend, "snapshot", wraps=self.backend.snapshot) as read:
+            self.refuse("timeout", lambda:interrupted.relocate(timeout_ms=350))
+            read.assert_not_called()
+            current = first.relocate()
+            self.assertEqual(current.hwnd, 11)
+            self.assertEqual([c.args[0] for c in read.call_args_list], [11, 11])
+            self.refuse("permission", lambda:current._approved("activate"))
+
     def test_two_originals_same_process_have_different_replacements(self):
         _, a = self.record()
         self.backend.add(20, title="other")

@@ -436,6 +436,11 @@ class _Siblings:
                           {self.scope[0]})
         self.task._document_tracks.add(self)
 
+    def exclude_unverified(self, ids):
+        """Only keep negative evidence. Never probe a window while unwinding."""
+        self.known.update(ids)
+        self.task._invalidate_observations(self.hwnd)
+
     def observe(self, ids):
         # A filtered list can omit a hidden original. Never promote a
         # previously observed sibling after an inconclusive existence probe.
@@ -446,9 +451,8 @@ class _Siblings:
             return
         try:
             present = _exists(self.source, self.hwnd)
-        except BaseException:
-            self.known.update(ids)
-            self.task._invalidate_observations(self.hwnd)
+        except Exception:
+            self.exclude_unverified(ids)
             raise
         if present:
             self.known.update(ids)
