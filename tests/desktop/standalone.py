@@ -184,6 +184,11 @@ def exercise(root, scripts, dll, total):
         assert invoke("cli_"+cmd,"gs_desktop",[cmd,"--json"],0)["ok"]
     for cmd in ("list","path"):
         assert invoke("skills_"+cmd,"gs_desktop",["skills",cmd],0)["ok"]
+    for cmd, key in (("list-apps","apps"),("list-windows","windows")):
+        assert invoke("cli_"+cmd,"gs_desktop",[cmd,"--app",app],0)["data"][key] == []
+    with patch.object(sys, "stdin", io.StringIO('{"pid":5,"pid":8}')):
+        blocked = invoke("duplicate_record","gs_desktop",["snapshot","--target-stdin"],2)
+        assert blocked == {"ok":False,"error":{"code":"invalid_input","delivery":"not_sent"}}
     reply = invoke("skills_full","gs_desktop",["--json","skills","get","desktop","--full"],0)
     assert "references/task-flow.md" in reply["data"]["content"]
     assert not invoke("skills_bad","gs_desktop",["skills","get","platform","--ref","../SKILL.md"],2)["ok"]
