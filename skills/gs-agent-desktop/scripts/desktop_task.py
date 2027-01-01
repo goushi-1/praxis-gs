@@ -509,6 +509,21 @@ def _make_action(verb, value):
     return a
 
 
+class _IdentityFailure(TaskError):
+    """Keep positive native evidence private even if a later query fails."""
+    def __init__(self, error, thread, stamp, replaced):
+        code = "window_changed" if replaced else _native_error(error)
+        reason = error.info["reason"] if isinstance(error, TaskError) else "cannot verify window owner"
+        super().__init__(code, reason)
+        self.replaced = replaced
+        self.thread = thread
+        self.stamp = stamp
+
+    def contradicts(self, bound):
+        return (self.replaced or (self.thread is not None and self.thread != bound[4])
+                or (self.stamp is not None and self.stamp != bound[3]))
+
+
 class Windows:
     local_fields = True
     direct_fields = True
@@ -543,24 +558,37 @@ class Windows:
 
     def identity(self, window, app, pid):
         self.native._ready()
+        thread = stamp = None
+        replaced = False
         try:
-            hwnd = nc._check_owner(window, pid)
-        except (ValueError, OSError) as exc:
-            raise TaskError("window_changed", "closed window or wrong PID") from exc
-        handle = self.kernel.OpenProcess(0x1000, 0, pid)
-        check(handle, "cannot inspect process", "permission")
-        try:
-            buf = C.create_unicode_buffer(32768)
-            size = C.c_uint32(len(buf))
-            check(self.kernel.QueryFullProcessImageNameW(handle, 0, buf, C.byref(size)),
-                  "cannot verify executable", "permission")
-            check(Path(buf.value).name.casefold()==app.casefold(), "executable changed", "window_changed")
-            times = [C.c_uint64() for _ in range(4)]
-            check(self.kernel.GetProcessTimes(handle, *(C.byref(t) for t in times)),
-                  "cannot verify process instance", "permission")
-            return (window, app, pid, times[0].value, nc._owner_query()(hwnd, None))
-        finally:
-            self.kernel.CloseHandle(handle)
+            hwnd, thread = nc._check_owner(window, pid, with_thread=True)
+            handle = self.kernel.OpenProcess(0x1000, 0, pid)
+            check(handle, "cannot inspect process", "permission")
+            try:
+                buf = C.create_unicode_buffer(32768)
+                size = C.c_uint32(len(buf))
+                check(self.kernel.QueryFullProcessImageNameW(handle, 0, buf, C.byref(size)),
+                      "cannot verify executable", "permission")
+                image = Path(buf.value).name
+                check(image, "missing executable name", "unavailable")
+                replaced = image.casefold() != app.casefold()
+                check(not replaced, "executable changed", "window_changed")
+                times = [C.c_uint64() for _ in range(4)]
+                check(self.kernel.GetProcessTimes(handle, *(C.byref(t) for t in times)),
+                      "cannot verify process instance", "permission")
+                check(times[0].value, "missing process instance", "unavailable")
+                stamp = times[0].value
+                _, after = nc._check_owner(window, pid, with_thread=True)
+                replaced = after != thread or bool(times[1].value)
+                check(not replaced, "window thread or process changed", "window_changed")
+                return (window, app, pid, stamp, thread)
+            finally:
+                self.kernel.CloseHandle(handle)
+        except (OSError, ValueError) as exc:
+            # Permission, an empty result, or an arbitrary window_changed
+            # exception is not by itself proof that this handle was reused.
+            replaced = replaced or isinstance(exc, nc._OwnerMismatch)
+            raise _IdentityFailure(exc, thread, stamp, replaced) from exc
 
     def front(self):
         return self.user.GetForegroundWindow()
@@ -857,12 +885,23 @@ class DesktopTask:
         if tracked and bound:
             check(pid == bound[2] and app.casefold() == bound[1].casefold(),
                   "wrong requested application", "window_changed")
-        scope = self.backend.identity(wid, app, pid)
+        try:
+            scope = self.backend.identity(wid, app, pid)
+        except _IdentityFailure as exc:
+            if tracked and bound and exc.contradicts(bound):
+                self._retire_window(hwnd)
+                if exc.code != "window_changed":
+                    raise TaskError("window_changed", "owner changed before identity check completed") from exc
+            raise
         if tracked and bound:
-            check(all(type(x) is int and x > 0 for x in scope[2:]),
+            check(type(scope) is tuple and len(scope) == 5 and scope[0] == wid
+                  and type(scope[1]) is str and scope[1].strip()
+                  and all(type(x) is int and 0 < x <= limit
+                          for x, limit in zip(scope[2:], (0xffffffff, 0xffffffffffffffff, 0xffffffff))),
                   "missing window owner evidence", "unavailable")
-            if scope[2:] != bound[2:]:
-                self._owner_changed(hwnd)
+            if scope[2:] != bound[2:] or scope[1].casefold() != bound[1].casefold():
+                self._retire_window(hwnd)
+                raise TaskError("window_changed", mismatch)
         check(scope[-1] and (not bound or bound == scope), mismatch, "window_changed")
         return scope
 

@@ -1,6 +1,7 @@
 """Inventory identity must survive the gap between locating a window and using it."""
+import ctypes as C
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from test_desktop_inventory import Catalog, d
 
@@ -199,3 +200,132 @@ class FirstOwnerEvidence(unittest.TestCase):
             self.assertEqual(err.exception.code, "unavailable")
         self.t.attach_exact(self.record).verify()
         self.assertIn(self.grant, self.t.grants)
+
+    def native_read(self, *, queries=((100, 8), (100, 8)), app="demo.exe", stamp=200, denied=False,
+                    attach=False, wrong_request=False):
+        # Exercise the actual production identity and PID check. Only the OS
+        # result changes after the independent inventory read has succeeded.
+        samples = iter(queries)
+        reads = []
+
+        def owner(hwnd, out):
+            self.assertEqual(hwnd, 9)
+            pid, tid = next(samples, queries[-1])
+            reads.append((pid, tid))
+            if out is not None:
+                C.cast(out, C.POINTER(C.c_uint32))[0] = pid
+            return tid
+
+        def image(handle, flags, buf, size):
+            buf.value = app
+            return 1
+
+        def created(handle, start, end, kernel, user):
+            C.cast(start, C.POINTER(C.c_uint64))[0] = stamp
+            return 1
+
+        kernel = Mock()
+        kernel.OpenProcess.return_value = 0 if denied else 12
+        kernel.QueryFullProcessImageNameW.side_effect = image
+        kernel.GetProcessTimes.side_effect = created
+        with patch.object(self.b, "_ready", create=True), \
+                patch.object(self.b, "identity", d.Windows.identity.__get__(self.b)), \
+                patch.object(self.b, "kernel", kernel, create=True), \
+                patch.object(d.nc, "_owner_query", return_value=owner), \
+                self.assertRaises(d.TaskError) as err:
+            if wrong_request:
+                self.t.window("w-9", "demo.exe", 222)
+            elif attach:
+                self.t.attach_exact(self.record)
+            else:
+                self.alias.verify()
+        self.assertEqual(reads, [] if wrong_request else list(queries))
+        if denied or not reads or reads[0][0] != 100 or not reads[0][1]:
+            kernel.CloseHandle.assert_not_called()
+        else:
+            kernel.CloseHandle.assert_called_once_with(12)
+        self.assertFalse(self.old._current() or self.b.log)
+        return err.exception.code
+
+    def test_native_pid_changed_after_inventory(self):
+        self.assertEqual(self.native_read(queries=[(222, 8)]), "window_changed")
+        self.check_revoked()
+
+    def test_reattach_sees_new_pid_after_inventory(self):
+        self.assertEqual(self.native_read(queries=[(222, 91)], attach=True), "window_changed")
+        self.check_revoked()
+
+    def test_native_image_changed_after_inventory(self):
+        self.assertEqual(self.native_read(queries=[(100, 8)], app="other.exe"), "window_changed")
+        self.check_revoked()
+
+    def test_original_pid_reappears_with_a_new_process_stamp(self):
+        self.assertEqual(self.native_read(stamp=201), "window_changed")
+        self.check_revoked()
+
+    def test_thread_back_to_normal_during_image_query(self):
+        self.assertEqual(self.native_read(queries=[(100, 91), (100, 8)]), "window_changed")
+        self.check_revoked()
+
+    def test_second_native_read_includes_pid(self):
+        self.assertEqual(self.native_read(queries=[(100, 8), (222, 8)]), "window_changed")
+        self.check_revoked()
+
+    def test_thread_changed_at_end_of_native_read(self):
+        self.assertEqual(self.native_read(queries=[(100, 8), (100, 91)]), "window_changed")
+        self.check_revoked()
+
+    def test_proven_new_thread_before_access_denied(self):
+        self.assertEqual(self.native_read(queries=[(100, 91)], denied=True), "window_changed")
+        self.check_revoked()
+
+    def test_proven_new_instance_before_incomplete_ending_sample(self):
+        self.assertEqual(self.native_read(queries=[(100, 8), (0, 0)], stamp=201), "window_changed")
+        self.check_revoked()
+
+    def confirmed_after_temporary_error(self):
+        self.assertIn(self.grant, self.t.grants)
+        self.t.attach_exact(self.record).verify()
+        result = self.alias.perform(**self.edit, expect={"value":"new"})
+        self.assertEqual((len(self.b.log), result["delivery"]), (1, "confirmed"))
+
+    def test_native_permission_failure_preserves_binding(self):
+        self.assertEqual(self.native_read(queries=[(100, 8)], denied=True), "permission")
+        self.confirmed_after_temporary_error()
+
+    def test_wrong_requested_pid_never_queries_the_wrong_instance(self):
+        self.assertEqual(self.native_read(wrong_request=True), "window_changed")
+        self.confirmed_after_temporary_error()
+
+    def test_no_positive_owner_evidence(self):
+        self.assertEqual(self.native_read(queries=[(0, 0)]), "unavailable")
+        self.confirmed_after_temporary_error()
+
+    def test_no_executable_evidence(self):
+        self.assertEqual(self.native_read(queries=[(100, 8)], app=""), "unavailable")
+        self.confirmed_after_temporary_error()
+
+    def test_missing_creation_time_is_not_a_new_instance(self):
+        self.assertEqual(self.native_read(queries=[(100, 8)], stamp=0), "unavailable")
+        self.confirmed_after_temporary_error()
+
+    def test_generic_window_error_has_no_positive_evidence(self):
+        with patch.object(self.b, "identity", side_effect=d.TaskError("window_changed", "unproven")), \
+                self.assertRaises(d.TaskError):
+            self.w.verify()
+        self.confirmed_after_temporary_error()
+
+    def test_incomplete_or_misattributed_result_is_not_proof_of_replacement(self):
+        for scope in (("w-9", "demo.exe", 100, 200), ("w-9", "", 100, 200, 9),
+                      ("w-9", "demo.exe", 100, 200, -1), ("w-8", "demo.exe", 100, 200, 9)):
+            with patch.object(self.b, "identity", return_value=scope), self.assertRaises(d.TaskError):
+                self.alias.verify()
+            self.assertIn(self.grant, self.t.grants)
+        self.confirmed_after_temporary_error()
+
+    def test_returned_image_is_checked_against_the_bound_instance(self):
+        with patch.object(self.b, "identity", return_value=("w-9", "other.exe", 100, 200, 8)), \
+                self.assertRaises(d.TaskError) as err:
+            self.alias.verify()
+        self.assertEqual(err.exception.code, "window_changed")
+        self.check_revoked()

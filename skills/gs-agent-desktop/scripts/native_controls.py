@@ -138,15 +138,22 @@ def _owner_query():
     return get_pid
 
 
-def _check_owner(window, expected_pid):
+class _OwnerMismatch(ValueError):
+    """GetWindowThreadProcessId positively reported another window owner."""
+
+
+def _check_owner(window, expected_pid, *, with_thread=False):
     # Windows w-N IDs are decimal HWNDs. Reject closed windows and wrong owners.
     hwnd = int(window[2:])
     require(type(expected_pid) is int and 0 < expected_pid <= 0xffffffff and hwnd <= 0xffffffff,
             "expected a valid window and process ID")
     owner = C.c_uint32()
-    require(_owner_query()(hwnd, C.byref(owner)) and owner.value == expected_pid,
-            "window closed or process mismatch")
-    return hwnd
+    tid = _owner_query()(hwnd, C.byref(owner))
+    require(type(tid) is int and 0 < tid <= 0xffffffff and owner.value,
+            "window closed or owner unavailable")
+    if owner.value != expected_pid:
+        raise _OwnerMismatch("window closed or process mismatch")
+    return (hwnd, tid) if with_thread else hwnd
 
 
 @cache
