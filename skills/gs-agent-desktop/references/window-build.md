@@ -18,6 +18,12 @@ CC Switch 安装整个技能目录。对 Windows x64 Python 3.11+，直接使用
 
 ## 能力边界
 
+在跨回调派发中，ABI 7 的[快照标识](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/core/src/tree/node_identity.rs)没有保留 Windows 遍历时的完整运行时身份链。[只读补充查询](../scripts/desktop_identity.py)使用系统 UI Automation 和 Windows SDK 的 UIAutomationClient.h 接口布局。仅查询已绑定窗口的子树，核对进程、目标及原始视图父链，释放接口、字符串及数组。沿用随包 DLL 的字段读取证明。DLL、ABI、构建来源和许可不变。
+
+2C.2 继续使用上表的 ABI 7 构建。对照 PE 的 95 个命名导出，技能脚本直接绑定 27 个，其中 6 个是 GS 扩展。见[命令映射](replacement.md)。没有新增二进制、依赖或授权条款。
+
+静态门槛依据上游 v1.4.1 的 [展开与折叠](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/windows/src/actions/disclosure.rs)、[选择](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/windows/src/actions/select.rs)、[滚动](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/windows/src/actions/scroll_into_view.rs)与[受限快捷键](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/windows/src/input/blocked_combo.rs)。GS 还参考了后续开发版的[前台副作用判断](https://github.com/vercel-labs/agent-desktop/blob/8b256fa03b012b605d99cb41831a88fcafebfe5f/crates/windows/src/actions/foreground_effect.rs)，用现有观察中的菜单、弹层与省略号信号提前拒绝部分请求。该规则由 Python 实现，随包 DLL 未升级，未引入新的 Rust 源文件。
+
 [上游 v1.4.1 快照入口](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/ffi/src/commands/snapshot.rs#L98-L110) 在构造 `SnapshotArgs` 时将 `window_id` 固定为空。[本地补丁](../scripts/window_snapshot.patch) 给同一实现增加两个独立的 Windows 导出，原有 `ad_snapshot` 和 ABI 7 的签名保持不变。
 
 ```c

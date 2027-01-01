@@ -89,6 +89,28 @@ def is_virtualized(record):
             or not {"virtualized","virtualizing"}.isdisjoint(record.get("states") or ()))
 
 
+def background_risk(role, name, states, actions, verb):
+    """Known foreground effects only. Never infer OS permissions from UIA."""
+    role = role.lower().replace("_", "")
+    # Windows disclosure.rs (1.4.1): only tree items expand inline.
+    # Collapse is not an expand. A named native combo selection can avoid
+    # opening the list, but the snapshot cannot prove that implementation.
+    if verb == "right_click" or (role in {"menu", "menubar", "menuitem"} and
+                                verb in {"click", "check", "uncheck", "expand", "select"}):
+        return "shows_menu"
+    if verb == "expand" and (role != "treeitem" or "haspopup" in states):
+        return "opens_popup"
+    if verb == "select" and "collapsed" in states and "haspopup" in states:
+        return "opens_popup"
+    # Also guard the popup and dialog indications used by upstream's newer
+    # foreground_effect.rs. They are positive vetoes, not proof of safety.
+    if verb == "click" and ("haspopup" in states or role in {"combobox", "menubutton", "splitbutton"}
+                            or (role != "treeitem" and "Expand" in actions)):
+        return "opens_popup"
+    if verb in {"click", "check", "uncheck", "mixed"} and name.rstrip().endswith(("...", "…")):
+        return "opens_dialog"
+
+
 def resolve_targets(snap, window, app, actions, *, native_tristate=False):
     """Validate the whole observation before preparing any action."""
     sid = snap["snapshot_id"]
@@ -118,6 +140,8 @@ def resolve_targets(snap, window, app, actions, *, native_tristate=False):
                 and (not {"mixed", "indeterminate"}.intersection(states)
                      or (native_tristate and role == "checkbox" and "checked" not in states)),
                 f"target {i}: unavailable or indeterminate")
+        risk = background_risk(role, name, states, available, cmd)
+        require(not risk, f"target {i}: policy_denied ({risk})")
         # An absent state list alone does not prove that a checkbox is clear.
         if cmd == "check" and "checked" in states:
             results.append("observed_checked")

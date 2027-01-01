@@ -37,7 +37,10 @@ class Panels(Fake):
         if mode == 0:
             return {"targets":tickets()}
         if mode == 3:
-            return {"fields":[dict(id=r["id"],proof=self.group,value=self.values[int(r["id"][-1])])
+            # Local UIA reads and full snapshots must describe the same
+            # fixture, including controls renamed between checkpoint attempts.
+            keys = [self.field_id(i) for i in range(len(self.values))]
+            return {"fields":[dict(id=r["id"],proof=self.group,value=self.values[keys.index(r["id"])])
                               for r in rows]}
         if mode == 1:
             assert [r["target"] for r in rows] == tickets()

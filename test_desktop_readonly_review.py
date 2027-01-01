@@ -25,7 +25,7 @@ SECOND = "GS second document"
                      "opt-in disposable Windows pair")
 class ExactTitleWindows(unittest.TestCase):
     @contextmanager
-    def pair(self, *, physical_pixels=False, plain_editor=False, nested_manual=False):
+    def pair(self, *, physical_pixels=False, plain_editor=False, nested_manual=False, popup=False):
         # The temporary process owns both windows. Always reap it, even on an assertion.
         source = Path(__file__).resolve().parent / "tests/desktop/InactiveWindows.cs"
         compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
@@ -42,6 +42,8 @@ class ExactTitleWindows(unittest.TestCase):
                     args.append("--plain-editor")
                 if nested_manual:
                     args.append("--nested-manual")
+                if popup:
+                    args.append("--popup")
                 proc = subprocess.Popen(args, cwd=root)
 
                 def wait_for(name):

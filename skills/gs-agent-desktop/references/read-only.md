@@ -63,6 +63,33 @@ def probe(win, field, old, new):
 
 `probe_delivery="not_sent"` 只描述本次查询。发生未知送达时 `delivery="unknown"` 并要求 `recheck_before_retry`。恢复检查点遇到身份不符时，请分别查看本次请求的 `request_delivery` 与历史操作的 `previous_delivery`。原生策略拒绝与技术不支持分别映射，不能通过权限或策略错误推导自动降级。此阶段不提供自动前台回退。
 
+## 预检与派发
+
+`capability`、`capabilities` 和 `perform` 使用同一套引用动作条件。查询不会调用执行接口来试探。默认只读任务可预览，预览不评价写入策略。检查写入路线时才需要可写任务和对应授权。
+
+| 字段 | 在当前观察上能够证明的内容 |
+| --- | --- |
+| `advertised` | 控件的动作列表包含该动作。列表缺失、无对应标记或尚未检查时为 `None`。 |
+| `adapter_supported` | GS 适配器是否有这条技术路径。无法判断或未检查为 `None`。 |
+| `window_ready` | 前台窗口与所选模式相符。未知或未检查为 `None`。系统权限和用户授权仍各自独立。 |
+| `policy_checked`、`policy_allowed` | GS 的静态策略已有结论时分别报告是否已判断和是否允许。无法判断时为 `False` 和 `None`。 |
+| `native_check_pending` | 仅 `available` 为真。实际写入仍要过实时身份、交互与 DLL 检查，查询不能预测原生最终结果。 |
+
+例如，在已授权的可写任务中检查一个已定位的组合框。两个查询都不会展开它。
+
+```python
+def probe_disclosure(win, selector):
+    req = dict(where=selector, verb="expand", mode="background")
+    one = win.capability(**req)
+    many = win.capabilities([req], view=win.latest)
+    return one, many["items"][0]
+```
+
+- 非树项的后台展开、带弹层证据的点击、菜单操作及带对话框提示的按钮会被拦截。查看 `policy_denied` 对应的 `opens_popup`、`shows_menu` 或 `opens_dialog`。省略号属于保守风险提示，不能证明一定会弹窗。名称匹配的旧按钮和复选框入口也使用这项风险检查。折叠单独判断。系统任务管理器快捷键返回 `blocked_shortcut`。
+- 折叠容器按名称选择时，若不能确定是否需要展开，返回 `selection_route_unverified`。树项滚动可能激活原生窗口，无法区分提供方时返回 `scroll_provider_unverified`。两者均为 `insufficient_evidence`。前台指针仍须独立命中证据。不可将任何拒绝解释成自动切换模式的许可。
+- 实际请求独立判断。引用动作跨越 `before_send` 时，先绑定目标与祖先的运行时身份，回调后在原时限内重读整窗，重新定位并检查身份、动作条件、文本旧值和授权。即使两次投影一致，运行时证据不足也会拒绝。普通预检和无回调的快速编辑不增加这次读取。见[回调和断点](task-flow.md#回调和断点)。
+- 派发前已确定的风险在回调前拒绝。回调后才出现的风险也必须在进入 DLL 前停止。异常的 `evidence` 给出原因，策略拒绝为 `policy_denied`，证据不足为 `unavailable`。本次均为 `dispatch_started=False`、`delivery="not_sent"`。进入派发后，单凭原生拒绝码不能证明没有送达。缺少可靠回执时按 `unknown` 暂停，禁止补发或切换路线。
+
 ## 同一观察批量预检
 
 同一窗口做多项判断时，使用 `win.capabilities(requests, view=None, timeout_ms=3000)`。已有整窗观察且正在分页时显式传入该对象。原单项 `capability` 对符合前置条件的请求仍会重新观察，可能令原游标失效。

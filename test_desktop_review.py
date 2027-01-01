@@ -155,12 +155,9 @@ class BatchQueue(Fixture):
         self.assertTrue(self.task.paused)
         self.assertEqual(json.loads(self.path.read_bytes())["steps"], {d.digest("1"):"done"})
         self.task.resume(inspected=True)
-        original = self.backend.snapshot
-        def restored(*args):
-            view = original(*args)
-            view["tree"]["children"][1]["children"][1]["native_id"]["value"] = "missing"
-            return view
-        self.backend.snapshot = restored
+        self.backend.field_ids[1] = "missing"
+        self.assertEqual(self.a.inspect().one({"id":"missing"})["value"], "old-2")
+        self.assertEqual(self.a.read_plain(dict(self.other,id="missing")), "old-2")
         resumed = f.batch(self.a, plan, self.path, apply=True)
         self.assertEqual((resumed["status"], resumed["writes"]), ("complete", 1))
         self.assertEqual(self.backend.values, ["new", "two"])

@@ -19,6 +19,8 @@ python -I -B scripts/native_controls.py --app Demo.exe --window-id w-123 --pid 4
 - `click` 点击按钮，`check` 勾选，`uncheck` 取消。仅在用户明确要求恢复或设置混合状态时，使用随包入口的 `mixed`。它适用于可验证的 Win32 自动或手动三态框。例如 `--action mixed "只读(R)"`。默认只预检，确有操作授权时在动作命令上加 `--apply`。点击返回 `verify_effect` 时另查实际结果。发生超时、窗口重建或不确定送达时先核实结果，禁止改用其他方式重放。
 - 只在排查安装问题时运行 `python -I -B scripts/native_controls.py --self-test`。会检查随包文件、ABI 和适配器，不发送输入。安装和导入都不会加载 DLL。该构建未签名，应从可信的 Praxis GS 仓库安装。缺失、摘要不匹配、加载被阻止时停止并报告，检查完整安装和系统策略。不要放宽系统保护。
 - 窗口重名、需要列全控件或判断某项操作是否可用时，先看[只读查询](references/read-only.md)。`planned` 只表示预览。策略拒绝、权限不足、证据不全、超时或送达未知都要停止，不自动切换方式。
+- 有发送前回调或批处理断点时，先看[回调和断点](references/task-flow.md#回调和断点)。控件、祖先或文本证据变化时停止，不向替换控件发送。
+- 查看[预检与派发](references/read-only.md#预检与派发)区分控件声明、静态策略和原生复核。非树项即使声明了 `Expand`，也不能在后台展开弹层。`available` 不授权操作。各命令的适用范围和未验部分见 [Windows x64 替代清单](references/replacement.md)。
 - 初次查询只见空壳、控件数偏少或同名按钮缺少上下文时，按[控件缺失排查](references/read-only.md#控件缺失排查)区分分页、深度、加载状态和界面归属。不要发送输入来探测。
 
 ## 多步任务与节点编辑

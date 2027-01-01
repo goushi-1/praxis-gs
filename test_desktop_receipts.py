@@ -14,7 +14,9 @@ with patch.object(sys, "path", [str(Path(d.__file__).parent), *sys.path]):
 
 FIELD = {"role":"textfield", "id":"field0"}
 EDITOR = {"role":"group", "id":"editor"}
-MENU = {"role":"button", "id":"menu"}
+# A tree item can expand in the background. Non-tree popups are refused
+# before dispatch and exercised independently by test_desktop_policy.
+MENU = {"role":"treeitem", "id":"menu"}
 ENTER = dict(value="enter", mode="foreground", observe=EDITOR, expect={"selected":True})
 CLEAR = dict(value="", expected="old-1", plain=True, mode="background", expect={"value":""})
 
@@ -40,8 +42,8 @@ class Client(Fake):
         snap = super().snapshot(hwnd,depth,root,ms)
         snap["window"]["title"] = self.title
         children = snap["tree"]["children"]
-        children.append(widget("button","Options","menu",states=["expanded"] if self.state else [],
-                               available_actions=["Expand"],ref_id="@"+snap["snapshot_id"]+":e3"))
+        children.append(widget("treeitem","Options","menu",states=["expanded"] if self.state else ["collapsed"],
+                               available_actions=["Expand", "Collapse"],ref_id="@"+snap["snapshot_id"]+":e3"))
         if self.state:
             children.append(widget("group","Opened","editor",states=["selected"]))
         if self.log:
