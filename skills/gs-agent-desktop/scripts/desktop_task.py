@@ -1350,6 +1350,11 @@ class Window:
             with self.task._identity_check(self.hwnd):
                 check(self.backend.window_title(self.hwnd) == self.title, "document changed", "window_changed")
 
+    def owned_surfaces(self, *, children=False, limit=256, timeout_ms=3000):
+        """Read only. Correlate native surfaces with independently verified HWND chains."""
+        from desktop_surfaces import owned_surfaces
+        return owned_surfaces(self, children, limit, timeout_ms)
+
     def process_surfaces(self):
         """Read PID-scoped candidates. This is not proof that a surface belongs to this window."""
         self.verify()

@@ -1,0 +1,134 @@
+"""Read-only attribution. A process, title, or a UIA kind alone does not prove ownership."""
+import ctypes as C
+from collections import defaultdict
+
+from desktop_inventory import _Win32, _function, _provider
+from desktop_lifecycle import _Watch
+from desktop_task import TaskError, _native_error, check
+
+
+def _children(source, root, pid, remaining, limit):
+    if not isinstance(source, _Win32):
+        return source.descendants(root, pid, remaining, limit)
+    user = C.WinDLL("user32", winmode=0x800, use_last_error=True)
+    parent = _function(user, "GetAncestor", C.c_void_p, C.c_void_p, C.c_uint32)
+    enum = _function(user, "EnumChildWindows", C.c_int, C.c_void_p, source.callback, C.c_ssize_t)
+    result, errors = [], []
+
+    @source.callback
+    def visit(hwnd, _):
+        try:
+            remaining()
+            check(len(result) < limit, "too many child windows", "unavailable")
+            owner, thread = source.owner_thread(hwnd)
+            check(owner == pid, "cross-process child", "unavailable")
+            direct = parent(hwnd, 1)  # GA_PARENT, never GW_OWNER
+            name = C.create_unicode_buffer(256)
+            check(direct and source.class_name(hwnd, name, len(name)),
+                  "cannot verify child window", "unavailable")
+            result.append(dict(window_id=f"w-{hwnd}", parent_id=f"w-{direct}", pid=owner,
+                               thread_id=thread, class_name=name.value, visible=bool(source.visible(hwnd)),
+                               enabled=bool(source.enabled(hwnd))))
+            check(source.owner_thread(hwnd) == (owner, thread) and parent(hwnd, 1) == direct,
+                  "child changed during walk", "window_changed")
+            return True
+        except BaseException as exc:
+            errors.append(exc)
+            return False
+
+    # EnumChildWindows includes descendants. It defines no success return value.
+    enum(root, visit, 0)
+    if errors:
+        raise errors[0]
+    return result
+
+
+def _belongs(start, root, nodes, link):
+    """Resolve the named edge only. Never marry an owner to a missing parent."""
+    seen = set()
+    while start != root:
+        if not start or start not in nodes:
+            return False
+        check(start not in seen, "invalid ownership cycle", "unavailable")
+        seen.add(start)
+        start = nodes[start].get(link)
+    return True
+
+
+def _row(raw, pid, relation):
+    check(raw["pid"] == pid and raw["class_name"] and raw["thread_id"],
+          "missing window owner evidence", "unavailable")
+    return dict(window_id=raw["window_id"], thread_id=raw["thread_id"], relation=relation,
+                parent_id=raw.get("parent_id"), owner_id=raw.get("owner_id"),
+                class_name=raw["class_name"], visible=raw["visible"], enabled=raw["enabled"])
+
+
+def _sample(w, watch, children, limit):
+    w._dispatch_identity()
+    root, app, pid = w.scope[:3]
+    info = w.task.inventory(app, pid=pid, timeout_ms=watch.remaining())
+    check(info["complete"], "incomplete process inventory", "unavailable")
+    top = {r["window_id"]:r for r in info["windows"]}
+    check(len(top) == len(info["windows"]), "duplicate top-level HWND", "ambiguous")
+    check(root in top and top[root]["pid"] == pid and top[root]["thread_id"] == w.scope[-1]
+          and top[root]["class_name"] == w.task._inventory_classes[w.hwnd]
+          and top[root].get("title") == w.title, "document changed", "window_changed")
+    check(top[root]["status"] in ("candidate", "disabled"),
+          "main window not observable", "unavailable")
+    source = _provider(w.task)
+    items = {}
+    for wid, row in top.items():
+        watch.remaining()
+        if not _belongs(wid, root, top, "owner_id"):
+            continue
+        items[wid] = _row(row,pid,"root" if wid == root else "owned")
+        check(len(items) <= limit, "too many related windows", "unavailable")
+        if children:
+            rows = _children(source, int(wid[2:]), pid, watch.remaining, limit-len(items))
+            descendants = {r["window_id"]:r for r in rows}
+            check(len(descendants) == len(rows), "duplicate child HWND", "ambiguous")
+            for key,node in descendants.items():
+                watch.remaining()
+                check(key not in items and key not in top and _belongs(key,wid,descendants,"parent_id"),
+                      "child parent chain missing or changed", "window_changed")
+                items[key] = _row(node,pid,"child")
+                check(len(items) <= limit, "too many child windows", "unavailable")
+
+    labels = defaultdict(set)
+    missing = defaultdict(set)
+    unattributed = 0
+    for surface in w.process_surfaces()["items"]:
+        watch.remaining()
+        check(surface["pid"] == pid, "incompatible surface scope", "unavailable")
+        key = surface["surface_id"]
+        if key not in items:
+            unattributed += 1
+            continue
+        labels[key].add(surface["kind"])
+        missing[key].update(surface["unclassified"])
+    w._dispatch_identity()
+    watch.remaining()
+    # No titles, text, action refs or inferred modal state in this projection.
+    return dict(window_id=root, pid=pid, delivery="not_sent", unattributed=unattributed,
+                items=[dict(items[k], kinds=sorted(labels[k]), unclassified=sorted(missing[k]))
+                       for k in sorted(items)])
+
+
+def owned_surfaces(w, children, limit, timeout_ms):
+    watch = _Watch(w.task, timeout_ms)
+    check(type(children) is bool and type(limit) is int and 1 <= limit <= 1024,
+          "expected children as bool and limit in 1..1024")
+    check(w._exact and w.title and w.hwnd in w.task._inventory_classes,
+          "attach an exact inventory candidate first", "unavailable")
+    try:
+        with watch:
+            first = _sample(w, watch, children, limit)
+            second = _sample(w, watch, children, limit)
+            check(first == second, "surface membership changed", "window_changed")
+            watch.remaining()
+        return second
+    except (OSError, ValueError, C.ArgumentError) as exc:
+        w.task._invalidate_observations(w.hwnd)
+        if isinstance(exc, TaskError):
+            raise
+        raise TaskError(_native_error(exc), "cannot verify surface ownership") from exc

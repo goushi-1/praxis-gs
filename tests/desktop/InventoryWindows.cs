@@ -69,6 +69,16 @@ class InventoryWindows {
                 main=Window("one",0,4,Z);
                 Window("two",0,4,Z);
                 Window("owned",0,4,main);
+            } else if (scenario=="family") {
+                main=Window("one",0,4,Z);
+                var peer=Window("two",0,4,Z);
+                var child=Window("owned",0,4,main);
+                Window("nested",0,4,child);
+                Window("unrelated",0,4,peer);
+                var control=CreateWindowEx(0,"STATIC","unused",0x50000000,
+                                           1,1,50,24,child,new IntPtr(33),module,Z);
+                if (control==Z) return 5;
+                File.WriteAllText("control", control.ToInt64().ToString());
             } else if (scenario=="helper") {
                 Window("tool",0x80,4,Z);
             } else if (scenario=="hidden" || scenario=="tray") {

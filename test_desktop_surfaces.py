@@ -1,0 +1,147 @@
+"""A surface label is not a window ownership edge."""
+import os
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import Mock, patch
+
+import test_desktop_inventory as fixtures
+from test_desktop_inventory import Catalog, d
+
+with patch.object(sys,"path",[str(Path(d.__file__).parent), *sys.path]):
+    import desktop_surfaces
+
+
+def surfaces(hwnd, label="window", missing=()):
+    return dict(pid=100, surface_id=f"w-{hwnd}", kind=label,
+                title="must not disclose", unclassified=list(missing))
+
+
+class Ownership(unittest.TestCase):
+    def setUp(self):
+        self.b = Catalog()
+        for hwnd, owner in ((10,"w-9"), (11,"w-10"), (12,None), (13,"w-12")):
+            self.b.states[hwnd] = dict(self.b.states[9], owner_id=owner)
+            self.b.hosts[hwnd] = (100,8)
+            self.b.names[hwnd] = "fixture"
+            self.b.dll[hwnd] = dict(self.b.dll[9],window_id=f"w-{hwnd}")
+        self.labels = [surfaces(9,missing=["menu"]), surfaces(10,"sheet"),surfaces(11,"menu"),
+                       surfaces(13,"menu"),surfaces(77,"popover")]
+        self.b._surfaces = Mock(return_value=self.labels)
+        self.b.descendants = Mock(return_value=[])
+        self.task = self.enterContext(d.DesktopTask(backend=self.b))
+        row = next(x for x in self.task.inventory("demo.exe")["windows"] if x["window_id"]=="w-9")
+        self.w = self.task.attach_exact(row["exact"])
+        self.old = self.w.inspect()
+
+    def tearDown(self):
+        self.b.activate.assert_not_called()
+        self.assertFalse(self.b.log or self.task.grants)
+
+    def reject(self,code,**kw):
+        with self.assertRaises(d.TaskError) as e:
+            self.w.owned_surfaces(**kw)
+        self.assertEqual((e.exception.code,e.exception.info["delivery"]), (code,"not_sent"))
+        self.assertNotIn("items", e.exception.info)
+
+    def test_exact_chains_only(self):
+        report = self.w.owned_surfaces()
+        rows = {i["window_id"]:i for i in report["items"]}
+        self.assertEqual(set(rows),{"w-9","w-10","w-11"})
+        self.assertEqual(rows["w-9"]["unclassified"],["menu"])
+        self.assertEqual(rows["w-10"]["kinds"],["sheet"])
+        self.assertEqual(rows["w-11"]["kinds"],["menu"])
+        self.assertEqual(rows["w-11"]["owner_id"],"w-10")
+        self.assertEqual(report["unattributed"],2)
+        self.assertNotIn("must not disclose",str(report))
+        self.assertNotIn("fixture",str(report))
+        self.assertTrue(self.old._current())
+        self.b.descendants.assert_not_called()
+
+    def test_owner_disabled_alone_does_not_prove_modal(self):
+        self.b.states[9]["enabled"] = False
+        self.labels.clear()
+        report = self.w.owned_surfaces()
+        self.assertTrue(all(not r["kinds"] for r in report["items"]))
+
+    def test_subtree_query_after_owner_swap(self):
+        def swap(_):
+            self.b.states[10]["owner_id"]="w-12"
+            return self.labels
+        self.b._surfaces.side_effect = swap
+        self.reject("window_changed")
+        self.assertFalse(self.old._current())
+
+    def test_no_inferred_links_with_missing_owner(self):
+        self.b.states[10]["owner_id"]="w-88"
+        result = self.w.owned_surfaces()
+        self.assertEqual([r["window_id"] for r in result["items"]],["w-9"])
+
+    def test_cycle_cannot_yield_partial_results(self):
+        self.b.states[10]["owner_id"]="w-11"
+        self.reject("unavailable")
+
+    def test_limit_and_deadline(self):
+        self.reject("unavailable",limit=2)
+        self.b._surfaces.side_effect=TimeoutError()
+        self.reject("timeout")
+
+    def test_children_have_independent_parent_edges(self):
+        def child(hwnd,pid,*args):
+            if hwnd!=10:
+                return []
+            return [dict(pid=pid,thread_id=8,class_name="STATIC",enabled=True,visible=True,
+                         window_id=f"w-{n}",parent_id=f"w-{p}") for n,p in [(20,10),(21,20)]]
+        self.b.descendants.side_effect = child
+        result = self.w.owned_surfaces(children=True)
+        rows = {i["window_id"]:i for i in result["items"]}
+        self.assertEqual((rows["w-21"]["relation"],rows["w-21"]["parent_id"]),("child","w-20"))
+        self.assertEqual(len(rows),5)
+        self.reject("unavailable",limit=4,children=True)
+
+    def test_reject_foreign_child_and_orphan(self):
+        row = dict(pid=123, thread_id=8,class_name="Edit",enabled=True,visible=True,
+                   window_id="w-20",parent_id="w-9")
+        self.b.descendants.side_effect=lambda hwnd,*_: [row] if hwnd==9 else []
+        self.reject("unavailable",children=True)
+        row.update(pid=100,parent_id="w-88")
+        self.reject("window_changed",children=True)
+
+    def test_conflict_invalidates_view(self):
+        self.b._surfaces.side_effect=lambda _: setattr(self.b,"tick",33) or self.labels
+        self.reject("input_conflict")
+        self.assertTrue(self.task.paused)
+        self.assertFalse(self.old._current())
+
+    def test_pid_only_api_keeps_its_original_scope(self):
+        before = self.w.process_surfaces()
+        self.assertIsNone(before["owner_window"])
+        self.assertEqual(before["items"],self.labels)
+        self.labels.append(dict(surfaces(9),pid=999))
+        self.reject("unavailable")
+
+
+@unittest.skipUnless(sys.platform=="win32" and os.getenv("GS_DESKTOP_LIVE_TEST")=="1",
+                     "opt-in Win32 ownership fixture")
+class LiveFamily(unittest.TestCase):
+    programs = fixtures.LiveInventory.programs
+    wid = staticmethod(fixtures.LiveInventory.wid)
+
+    def test_family_and_sibling_are_separate(self):
+        with self.programs("family") as (task, app, instances, _):
+            folder, proc = instances[0]
+            census = task.inventory(app, pid=proc.pid)
+            expected = {key:self.wid(folder,key) for key in ("one","two","owned","nested","unrelated","control")}
+            records = {r["window_id"]:r["exact"] for r in census["windows"] if "exact" in r}
+            self.assertEqual(set(records),{expected["one"],expected["two"]})
+            for key,members in [("one",("one","owned","nested","control")), ("two",("two","unrelated"))]:
+                win = task.attach_exact(records[expected[key]])
+                report = win.owned_surfaces(children=True, timeout_ms=6000)
+                items = {r["window_id"]:r for r in report["items"]}
+                self.assertEqual(set(items),{expected[name] for name in members})
+                self.assertEqual(report["delivery"],"not_sent")
+                self.assertIn("window",items[expected[key]]["kinds"])
+                if key=="one":
+                    self.assertEqual(items[expected["control"]]["parent_id"],expected["owned"])
+                    self.assertEqual(items[expected["nested"]]["owner_id"],expected["owned"])
+                print("Verified",key,"topology",sorted(row["relation"] for row in items.values()))

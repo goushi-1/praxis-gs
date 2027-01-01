@@ -204,6 +204,14 @@ def exercise(root, scripts, dll, total):
                 cases[key] = error.code
             else:
                 raise AssertionError(key)
+        family = d.Window(task, ("w-1", app, 1, 1, 1), 16, "test")
+        try:
+            family.owned_surfaces()
+        except d.TaskError as err:
+            assert err.code == "unavailable" and err.info["delivery"] == "not_sent"
+            cases["unbound_surfaces"] = err.code
+        else:
+            raise AssertionError("unbound window accepted")
         assert task.last_launch() is None and not task.counts["launch_calls"]
     assert not events and total() == 1, (events, total())
     print(json.dumps(dict(result, python=sys.version.split()[0], cli_found=False, child_processes=total()-1,
