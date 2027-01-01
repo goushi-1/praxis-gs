@@ -1,6 +1,7 @@
 """Read-only Windows application inventory. Never use a PID or caption as an attachment."""
 from __future__ import annotations
 
+from contextvars import ContextVar
 import ctypes as C
 from pathlib import Path
 import os
@@ -31,6 +32,46 @@ def _function(lib, name, result, *args):
     fn.argtypes = args
     fn.restype = result
     return fn
+
+
+# A synchronous provider can make several OS calls before returning one row.
+# Bind only this call, never the provider or an adapter shared by other tasks.
+_reader = ContextVar("desktop_inventory_reader", default=None)
+
+
+def _query(task, read, *args):
+    token = _reader.set(task)
+    try:
+        return read(*args)
+    finally:
+        _reader.reset(token)
+
+
+def _note_process(task, pid, name, stamp=None):
+    """Only complete positive image or creation evidence can retire an instance."""
+    if task is None:
+        return
+    for wid, bound in task.instances.items():
+        if bound[2] == pid and (
+                (type(name) is str and name and name.casefold() != bound[1].casefold())
+                or (type(stamp) is int and 0 < stamp <= 0xffffffffffffffff and stamp != bound[3])):
+            _retire(task, int(wid[2:]))
+
+
+def _note_owner(task, hwnd, pair, class_name=None):
+    """Record a contradiction for this HWND. A lack of evidence proves no replacement."""
+    bound = task.instances.get(f"w-{hwnd}") if task is not None else None
+    if not bound:
+        return False
+    check(type(pair) is tuple and len(pair) == 2
+          and all(type(x) is int and 0 < x <= 0xffffffff for x in pair),
+          "window owner unavailable", "unavailable")
+    previous = task._inventory_classes.get(hwnd)
+    if pair != (bound[2], bound[4]) or (
+            previous and type(class_name) is str and class_name and class_name != previous):
+        _retire(task, hwnd)
+        return True
+    return False
 
 
 class _Win32:
@@ -110,10 +151,15 @@ class _Win32:
             name = C.create_unicode_buffer(32768)
             length = C.c_uint32(len(name))
             stamp = [C.c_uint64() for _ in range(4)]
-            if (not self.image(handle, 0, name, C.byref(length))
-                    or not self.times(handle, *(C.byref(x) for x in stamp))):
+            if not self.image(handle, 0, name, C.byref(length)):
                 raise _win_error()
-            check(stamp[0].value and not stamp[1].value, "process exited", "window_changed")
+            exe = Path(name.value).name
+            _note_process(_reader.get(), pid, exe)
+            if not self.times(handle, *(C.byref(x) for x in stamp)):
+                raise _win_error()
+            _note_process(_reader.get(), pid, exe, stamp[0].value)
+            check(stamp[0].value, "missing process creation time", "unavailable")
+            check(not stamp[1].value, "process exited", "window_changed")
             check(self._session(pid) == self._session(os.getpid()), "session changed", "window_changed")
             return name.value, stamp[0].value
         finally:
@@ -121,21 +167,34 @@ class _Win32:
 
     def owner_thread(self, hwnd):
         pid = C.c_uint32()
+        C.set_last_error(0)
         tid = self.thread(hwnd, C.byref(pid))
-        check(tid and pid.value, "window no longer identified", "window_changed")
+        if not tid or not pid.value:
+            # IsWindow can disturb last-error. No resampling of a failed owner.
+            error = C.get_last_error()
+            check(self.exists(hwnd), "window disappeared", "window_changed")
+            if error == 5:  # ERROR_ACCESS_DENIED
+                raise PermissionError("window owner access denied")
+            raise TaskError("unavailable", "window owner unavailable")
         return pid.value, tid
 
     def handles(self, pids, ids, budget):
         result, errors = {}, []
+        task = _reader.get()  # Capture in the invoking thread, outside the native callback.
 
         @self.callback
         def visit(hwnd, _):
             try:
                 budget()
                 pid, tid = self.owner_thread(hwnd)
+                # A later callback, budget check or EnumWindows itself can fail.
+                _note_owner(task, hwnd, (pid, tid))
                 if pid in pids or hwnd in ids:
                     check(hwnd not in result, "duplicate HWND", "ambiguous")
                     result[hwnd] = (pid, tid)
+                    if task is not None:
+                        # Negative evidence only, even if EnumWindows later fails.
+                        task._note_windows(((f"w-{hwnd}", pid),))
                 return True
             except BaseException as error:
                 errors.append(error)  # Exceptions cannot unwind through ctypes.
@@ -150,9 +209,16 @@ class _Win32:
 
     def window(self, hwnd):
         owner = self.owner_thread(hwnd)
+        task = _reader.get()
+        check(not _note_owner(task, hwnd, owner), "window owner replaced", "window_changed")
         name = C.create_unicode_buffer(256)
         rect, cloak = (C.c_int32 * 4)(), C.c_uint32()
-        if not self.class_name(hwnd, name, len(name)) or not self.bounds(hwnd, rect):
+        size = self.class_name(hwnd, name, len(name))
+        if not size:
+            raise _win_error()
+        check(0 < size < len(name)-1 and name.value, "incomplete window class", "unavailable")
+        check(not _note_owner(task, hwnd, owner, name.value), "window class replaced", "window_changed")
+        if not self.bounds(hwnd, rect):
             raise _win_error()
         C.set_last_error(0)
         style = self.style(hwnd, -20)  # GWL_EXSTYLE
@@ -221,22 +287,36 @@ def _read_owner(task, source, hwnd, *, details=False):
     """Compare live evidence to task history, never to a caller's guessed PID or class."""
     bound = task.instances.get(f"w-{hwnd}")
     try:
-        pair, facts = source.window(hwnd) if details else (source.owner_thread(hwnd), None)
-        if bound:
-            check(type(pair) is tuple and len(pair) == 2
-                  and all(type(x) is int and 0 < x <= 0xffffffff for x in pair),
-                  "window owner unavailable", "unavailable")
-            check(pair == (bound[2], bound[4]), "window owner replaced", "window_changed")
-            previous = task._inventory_classes.get(hwnd)
-            if details and previous:
-                check(isinstance(facts, dict) and type(facts.get("class_name")) is str and facts["class_name"],
-                      "window class unavailable", "unavailable")
-                check(previous == facts["class_name"], "window class replaced", "window_changed")
+        if details:
+            pair, facts = _query(task, source.window, hwnd)
+        else:
+            pair, facts = source.owner_thread(hwnd), None
+        name = facts.get("class_name") if isinstance(facts, dict) else None
+        check(not _note_owner(task, hwnd, pair, name), "window identity replaced", "window_changed")
+        if details and hwnd in task._inventory_classes:
+            check(type(name) is str and name, "window class unavailable", "unavailable")
         return pair, facts
-    except (TaskError, OSError) as exc:
+    except (TaskError, OSError, C.ArgumentError) as exc:
         if bound and _native_error(exc) == "window_changed":
             _retire(task, hwnd)
+        elif bound:
+            task._invalidate_observations(hwnd)
         raise
+
+
+def _process(task, source, pid):
+    name, stamp = _query(task, source.process, pid)
+    _note_process(task, pid, name, stamp)
+    check(type(name) is str and name and type(stamp) is int and 0 < stamp <= 0xffffffffffffffff,
+          "incomplete process identity", "unavailable")
+    return name, stamp
+
+
+def _handles(task, source, pids, ids, budget):
+    pairs = _query(task, source.handles, pids, ids, budget)
+    for hwnd, pair in pairs.items():
+        _note_owner(task, hwnd, pair)
+    return pairs
 
 
 def _local_failure(exc):
@@ -385,7 +465,7 @@ def inventory(task, app, pid, tray, titles, timeout_ms):
         for owner, name in processes.items():
             budget()
             try:
-                exe, stamp = source.process(owner)
+                exe, stamp = _process(task, source, owner)
                 check(name.casefold() == exe.casefold(), "process changed", "window_changed")
                 stamps[owner] = stamp
             except (OSError, TaskError) as exc:
@@ -404,9 +484,9 @@ def inventory(task, app, pid, tray, titles, timeout_ms):
                 exact[hwnd] = r
             task._listed_owner(r)
         budget()
-        pairs = source.handles(processes, set(exact) | set(watched), budget)
-        task._note_windows((f"w-{hwnd}", pair[0]) for hwnd, pair in pairs.items())
+        pairs = _handles(task, source, processes, set(exact) | set(watched), budget)
         budget()
+        task._note_windows((f"w-{hwnd}", pair[0]) for hwnd, pair in pairs.items())
         for hwnd, scope in watched.items():
             owner = scope[2]
             if ((hwnd in pairs and pairs[hwnd] != (owner, scope[4]))
@@ -447,7 +527,7 @@ def inventory(task, app, pid, tray, titles, timeout_ms):
                 if tray is not None:
                     icon = _tray_state(task, source, owner, tray)
                 try:
-                    exe, final = source.process(owner)
+                    exe, final = _process(task, source, owner)
                     check(final == stamp and exe.casefold() == name.casefold(), "process changed", "window_changed")
                 except (OSError, TaskError) as exc:
                     failed[owner] = _local_failure(exc)
