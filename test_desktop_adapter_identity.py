@@ -246,3 +246,87 @@ class AdapterEvidence(unittest.TestCase):
         self.assertTrue(self.t.paused and self.t._unconfirmed_dispatch)
         self.assertTrue(all(call.args[-2] == 5 for call in self.api._read.call_args_list))
         self.assertFalse(self.b.log)
+
+    def window_listing(self, *, exact=True, pid=100, token=b"windows-proc-v1:0:200", wid=b"w-9"):
+        """Feed the bound adapter one well-formed result through its actual list decoder."""
+        row = nc._ExactWindow(version=2, size=C.sizeof(nc._ExactWindow), instance=token, accessible=True)
+        row.window = nc._Window(id=wid, pid=pid, app=b"demo.exe", title=b"fixture")
+        def fetch(handle, app, unused, result):
+            C.cast(result, C.POINTER(C.c_void_p))[0] = 123
+            return 0
+
+        free = Mock()
+        functions = dict(list_windows_exact=fetch, exact_window_list_count=lambda *_:1,
+                         exact_window_list_get=lambda *_:C.pointer(row), exact_window_list_free=free)
+        with patch.object(nc, "_bind", side_effect=lambda lib, name, *_:functions[name]), \
+                patch.object(self.api, "_lib", create=True):
+            rows = nc.NativeControls.windows(self.api, "demo.exe", exact=exact)
+        free.assert_called_once()
+        self.assertEqual([(r["window_id"],r["pid"]) for r in rows], [(wid.decode(),pid)])
+        return rows
+
+    def test_native_list_reports_changed_owner(self):
+        self.window_listing(exact=False, pid=222)
+        self.revoked()
+
+    def test_exact_native_list_reports_changed_instance(self):
+        self.window_listing(token=b"windows-proc-v1:0:201")
+        self.revoked()
+
+    def test_exact_task_list_reports_changed_instance(self):
+        with patch.dict(self.b.dll[9], process_instance="windows-proc-v1:0:201"), \
+                self.assertRaises(d.TaskError) as failure:
+            self.t.exact_windows("demo.exe")
+        self.assertEqual(failure.exception.code, "window_changed")
+        self.revoked()
+
+    def test_other_list_entry_preserves_grant(self):
+        self.window_listing(pid=222, wid=b"w-42")
+        self.window_listing()
+        self.intact()
+
+    def test_non_evidence_token_is_not_a_replacement(self):
+        with patch.dict(self.b.dll[9], process_instance="missing"), self.assertRaises(d.TaskError):
+            self.t.exact_windows("demo.exe")
+        self.intact()
+
+    def test_controls_detect_positive_snapshot_pid_even_between_stable_samples(self):
+        self.owners((100,8))
+        snap = self.b.snapshot(9,16,None,500)
+        snap["window"].update(pid=222)
+        self.api._read.return_value = snap
+        with self.assertRaises(ValueError):
+            self.saved_controls("w-9", "demo.exe", expected_pid=100)
+        self.revoked()
+
+    def test_controls_detect_positive_snapshot_thread_even_between_stable_samples(self):
+        self.owners((100,8))
+        snap = self.b.snapshot(9,16,None,500)
+        snap["window"].update(thread_id=91)
+        self.api._read.return_value = snap
+        with self.assertRaises(ValueError):
+            self.saved_controls("w-9", "demo.exe", expected_pid=100)
+        self.revoked()
+
+    def test_misdirected_snapshot_does_not_prove_replacement(self):
+        self.owners((100,8))
+        snap = self.b.snapshot(9,16,None,500)
+        snap["window"].update(id="w-10",thread_id=91,pid=222)
+        self.api._read.return_value = snap
+        with self.assertRaises(ValueError):
+            self.saved_controls("w-9", "demo.exe", expected_pid=100)
+        self.intact()
+
+    def test_inventory_new_native_creation_evidence(self):
+        with patch.dict(self.b.dll[9], process_instance="windows-proc-v1:0:204"):
+            self.assertFalse(self.t.inventory("demo.exe")["candidate_ids"])
+        self.revoked()
+
+    def test_snapshot_missing_owner_number_is_temporary(self):
+        self.owners((100,8))
+        snap = self.b.snapshot(9,16,None,500)
+        snap["window"].update(thread_id=0)
+        self.api._read.return_value = snap
+        with self.assertRaises(ValueError):
+            self.saved_controls("w-9", "demo.exe", expected_pid=100)
+        self.intact()

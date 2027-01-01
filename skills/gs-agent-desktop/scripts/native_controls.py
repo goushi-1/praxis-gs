@@ -387,8 +387,14 @@ class NativeControls:
         # Consult the live task even through a method obtained before attachment.
         # Report proof here, before a public operation can convert a failure into a dict.
         if self._task_owner is not None:
-            return self._task_owner(window, pid, dispatch)
+            return self._task_owner._control_owner(window, pid, dispatch)
         return _check_owner(window, pid)
+
+    def _control_snapshot(self, window, hwnd):
+        snap = self._read("snapshot", self._observe_window, hwnd)
+        if self._task_owner is not None:
+            self._task_owner._check_snapshot_owner(window, snap.get("window"))
+        return snap
 
     def _list(self, command, fetch, arguments, count, get, free, decode):
         """Convert borrowed list entries while their owning allocation is alive."""
@@ -408,10 +414,15 @@ class NativeControls:
                 row = decode(ptr.contents)
                 if row is not None:
                     items.append(row)
-            return items
         finally:
             if result.value:
                 free(result)
+        # Only successful, fully decoded lists are evidence. Never hold native
+        # allocations while notifying the owner of the adapter.
+        if command == "windows" and self._task_owner is not None:
+            for row in items:
+                self._task_owner._listed_owner(row)
+        return items
 
     def displays(self):
         self._ready()
@@ -497,14 +508,14 @@ class NativeControls:
         require(self._window_digest and re.fullmatch(r"w-[1-9][0-9]*", window),
                 "expected a window build and window ID")
         hwnd = self._checked_window(window, expected_pid)
-        snap = self._read("snapshot", self._observe_window, hwnd)
+        snap = self._control_snapshot(window, hwnd)
         self._checked_window(window, expected_pid)
         return [dict(role=node["role"], name=node["name"], states=node.get("states", []))
                 for node in scoped_nodes(snap, window, app)
                 if node.get("role") in ("button", "checkbox") and node.get("name")]
 
     def _snapshot_counts(self, window, app, pid, hwnd):
-        snap = self._read("snapshot", self._observe_window, hwnd)
+        snap = self._control_snapshot(window, hwnd)
         self._checked_window(window, pid)
         counts = {}
         for node in scoped_nodes(snap, window, app):
@@ -857,7 +868,7 @@ class NativeControls:
                 jobs, results = resolve_targets(snap, window, app, actions)
             else:
                 hwnd = self._checked_window(window, expected_pid)
-                snap = self._read("snapshot", self._observe_window, hwnd)
+                snap = self._control_snapshot(window, hwnd)
                 jobs, results = resolve_targets(snap, window, app, actions,
                                                 native_tristate=self._control is not None)
                 self._checked_window(window, expected_pid, dispatch=apply)
