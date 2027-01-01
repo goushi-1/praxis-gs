@@ -626,6 +626,7 @@ class DesktopTask:
         self._inventory_classes = {}
         self._windows = {}
         self._observations = {}
+        self._observation_contexts = {}
         self._observed_titles = {}
         self._virtualized = set()
         self._pending_recovery = None
@@ -645,8 +646,10 @@ class DesktopTask:
         # leave their cursors and references usable after a handoff.
         if hwnd is None:
             self._observations.clear()
+            self._observation_contexts.clear()
         else:
             self._observations.pop(hwnd, None)
+            self._observation_contexts.pop(hwnd, None)
         for win in self._windows.values():
             if hwnd is None or win.hwnd == hwnd:
                 win.latest = None
@@ -733,9 +736,9 @@ class DesktopTask:
                 # An inventory is not a UI observation. Revoke stale UI caches
                 # on a handoff, never refresh them or lift an existing pause.
                 for win in self._windows.values():
-                    if win.latest is not None and win.latest._current():
+                    if win.hwnd in self._observations:
                         context = win._interaction_context()
-                        if context is None or context != win.latest._context:
+                        if context is None or context != self._observation_contexts.get(win.hwnd):
                             self._invalidate_observations()
                             break
 
@@ -768,6 +771,8 @@ class DesktopTask:
             self._note_title(hwnd, row.get("title"))
             bound = self.instances.get(wid)
             if bound and (row["pid"] != bound[2] or row["app"].casefold() != bound[1].casefold()):
+                if hwnd in self._inventory_classes:
+                    self._retired.add(wid)
                 self._retire_action(hwnd)
         return rows
 
@@ -821,26 +826,56 @@ class DesktopTask:
 
     def exact_windows(self, app):
         """Cross-check DLL process creation tokens with independent Win32 identities."""
+        return self._exact_rows(app)
+
+    def _verified_scope(self, wid, app, pid, *, mismatch="stale window or process"):
+        """Recheck captured owner evidence on every alias, even without a caller-supplied class."""
+        hwnd = int(wid[2:])
+        check(wid not in self._retired, "window reappeared", "window_changed")
+        tracked = hwnd in self._inventory_classes
+        if tracked:
+            from desktop_inventory import _read_owner, _provider
+            try:
+                _read_owner(self, _provider(self), hwnd, details=True)
+            except OSError as exc:
+                raise TaskError(_native_error(exc), "cannot verify window class") from exc
+        bound = self.instances.get(wid)
+        if tracked and bound:
+            check(pid == bound[2] and app.casefold() == bound[1].casefold(),
+                  "wrong requested application", "window_changed")
+        scope = self.backend.identity(wid, app, pid)
+        if tracked and bound and scope[2:] != bound[2:] and all(scope[2:]):
+            self._retired.add(wid)
+        check(scope[-1] and (not bound or bound == scope), mismatch, "window_changed")
+        return scope
+
+    def _exact_rows(self, app, selected=None):
         self.ready()
         try:
             with self.timed("lookup"):
                 rows = self._window_rows(app, exact=True)
+                # Only a previously cross-checked inventory identity can
+                # narrow the second pass. Ordinary exact lists retain their
+                # full-scope checks, including during receipt reconciliation.
+                if (type(selected) is str and selected in self.instances
+                        and int(selected[2:]) in self._inventory_classes):
+                    rows = [row for row in rows if row["window_id"] == selected]
                 seen = {}
                 for row in rows:
                     wid = row["window_id"]
                     with self._identity_check(int(wid[2:])):
-                        check(wid not in self._retired, "window reappeared", "window_changed")
-                        scope = self.backend.identity(wid, row["app"], row["pid"])
+                        scope = self._verified_scope(wid, row["app"], row["pid"])
                         token = row.get("process_instance")
                         stamp = type(token) is str and re.fullmatch(r"windows-proc-v1:([0-9]{1,13}):([0-9]{1,7})", token)
-                        check(scope[-1] and self.instances.get(wid, scope) == scope,
-                              "stale window or process", "window_changed")
                         check(stamp, "incomplete process identity", "unavailable")
                         check(int(stamp[1])*10000000 + int(stamp[2]) == scope[3],
                               "stale window or process", "window_changed")
                     row["thread_id"] = scope[-1]
                     seen[wid] = scope
-                self._listed[app.casefold()] = set(seen)
+                if selected is None:
+                    self._listed[app.casefold()] = set(seen)
+                else:
+                    self._listed.setdefault(app.casefold(), set()).update(seen)
                 self.instances.update(seen)
                 return rows
         except (ValueError, OSError) as exc:
@@ -853,7 +888,8 @@ class DesktopTask:
         self.ready()
         check(type(record) is dict and type(record.get("app")) is str, "expected an exact window record")
         keys = ("window_id", "app", "pid", "thread_id", "process_instance", "title")
-        matches = [r for r in self.exact_windows(record["app"]) if all(r[k] == record.get(k) for k in keys)]
+        rows = self._exact_rows(record["app"], record.get("window_id"))
+        matches = [r for r in rows if all(r[k] == record.get(k) for k in keys)]
         check(len(matches)==1, "exact window changed", "window_changed")
         row, = matches
         check(row["accessible"], "no accessibility evidence", "unavailable")
@@ -871,7 +907,7 @@ class DesktopTask:
               and type(depth) is int and 1<=depth<=64, "need a window ID, EXE, PID and depth")
         check(title is None or type(title) is str, "invalid document title")
         with self._identity_check(int(window[2:])):
-            scope = self.backend.identity(window, app, pid)
+            scope = self._verified_scope(window, app, pid)
             check(window not in self._retired and self.instances.setdefault(window,scope)==scope,
                   "window identity changed","window_changed")
         key = (scope, depth, title)
@@ -981,8 +1017,9 @@ class Window:
     def verify(self):
         self.task.ready()
         with self.task._identity_check(self.hwnd):
-            check(self.scope[0] not in self.task._retired and self.backend.identity(*self.scope[:3])==self.scope,
-                  "window or process changed", "window_changed")
+            reason = "window or process changed"
+            current = self.task._verified_scope(*self.scope[:3], mismatch=reason)
+            check(current == self.scope, reason, "window_changed")
 
     def _dispatch_identity(self):
         """Recheck the bound document outside the DLL's non-reentrant action lease."""
@@ -991,7 +1028,7 @@ class Window:
             return
         try:
             wid, app, pid = self.scope[:3]
-            rows = self.task.exact_windows(app) if self._exact else self.task.windows(app)
+            rows = self.task._exact_rows(app, wid) if self._exact else self.task.windows(app)
             match = [r for r in rows if r["window_id"] == wid]
             check(len(match) == 1 and match[0]["pid"] == pid and match[0]["app"] == app
                   and match[0].get("title") == self.title, "document changed", "window_changed")
@@ -1006,6 +1043,8 @@ class Window:
         """Final veto inside an adapter callback. No adapter calls here."""
         check(not self.task.paused and (view is None or view._current()),
               "preflight superseded", "window_changed")
+        if self.hwnd in self.task._inventory_classes:
+            self.verify()
         if self.title is not None:
             with self.task._identity_check(self.hwnd):
                 check(self.backend.window_title(self.hwnd) == self.title, "document changed", "window_changed")
@@ -1051,8 +1090,13 @@ class Window:
         check(type(depth) is int and 1<=depth<=64, "depth must be 1..64")
         root = key = None
         observations = self.task._observations
+        context = self._interaction_context()
         if subtree is not None:
             check(self.latest is not None and self.latest.root is None, "first observe the full window")
+            if self.hwnd in observations and (context is None or
+                                              context != self.task._observation_contexts.get(self.hwnd)):
+                self.task._invalidate_observations()
+                raise TaskError("input_conflict", "refresh the window anchor after handoff")
             View._validate(subtree)
             key = digest(subtree)
             cached = self._subroots.get(key)
@@ -1070,7 +1114,7 @@ class Window:
         observations.pop(self.hwnd, None)
         # Anchor even read-only previews before the snapshot, so a handoff
         # during the read cannot be mistaken for a fresh observation.
-        context = self._interaction_context() if root is None else None
+        self.task._observation_contexts.pop(self.hwnd, None)
         with self.task.timed("snapshot"), self.task._identity_check(self.hwnd):
             try:
                 data = self.backend.snapshot(self.hwnd, depth, root, _timeout(timeout_ms))
@@ -1107,6 +1151,7 @@ class Window:
         view = View(data, self.scope, depth, self.generation, key,
                     live=lambda token: observations.get(hwnd) == token)
         observations[hwnd] = view.observation
+        self.task._observation_contexts[hwnd] = context
         self.task._observed_titles[hwnd] = self.title
         if view.virtualized:
             self.task._virtualized.add(hwnd)
