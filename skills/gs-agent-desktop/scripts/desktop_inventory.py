@@ -99,6 +99,10 @@ class _Win32:
         return rows, skipped
 
     def process(self, pid):
+        path, stamp = self.image_identity(pid)
+        return Path(path).name, stamp
+
+    def image_identity(self, pid):
         handle = self.open(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
         if not handle:
             raise _win_error()
@@ -111,7 +115,7 @@ class _Win32:
                 raise _win_error()
             check(stamp[0].value and not stamp[1].value, "process exited", "window_changed")
             check(self._session(pid) == self._session(os.getpid()), "session changed", "window_changed")
-            return Path(name.value).name, stamp[0].value
+            return name.value, stamp[0].value
         finally:
             self.close(handle)
 

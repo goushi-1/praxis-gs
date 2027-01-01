@@ -143,7 +143,7 @@ def exposed(view, root):
 | `ad_drag` | 否 | 否 | 未验证 |
 | `ad_screenshot` | 否 | 否 | 未验证 |
 | `ad_screenshot_window_exact` | 否 | 否 | 未验证 |
-| `ad_launch_app_exact` | 否 | 否 | 未验证 |
+| `ad_launch_app_exact` | 是 | 是 | [独立授权启动](application-lifecycle.md)，自建新进程、单实例转交和无窗超时。只读查询不会启动应用 |
 | `ad_close_app` | 否 | 否 | 未验证 |
 | `ad_list_apps` | 是 | 是 | 自建同名多进程、隐藏窗口、托盘与无窗对照。搭配 Win32 进程表，不单独判断是否运行。 |
 | `ad_get_clipboard` | 否 | 否 | 未验证 |

@@ -632,6 +632,9 @@ class DesktopTask:
         self._pending_recovery = None
         self._pending_steps = None
         self.grants = set()
+        self._foreground_limits = {}
+        self._last_launch = None
+        self._launch_pending = False
         self._paused = False
         self._unconfirmed_dispatch = False
         self._receipt_scope = token_hex(16)
@@ -695,6 +698,8 @@ class DesktopTask:
         self._interruption = None
         self._last_receipt = None
         self.grants.clear()
+        self._foreground_limits.clear()
+        self._last_launch = None
         self._invalidate_observations()
         self._windows.clear()
         try:
@@ -741,6 +746,22 @@ class DesktopTask:
                         if context is None or context != self._observation_contexts.get(win.hwnd):
                             self._invalidate_observations()
                             break
+
+    def attach_running(self, executable, *, title, pid=None, process_instance=None,
+                       window_id=None, timeout_ms=5000):
+        """Locate an existing desktop instance. Never start, signal or activate it."""
+        from desktop_lifecycle import attach_running
+        return attach_running(self, executable, title, pid, process_instance, window_id, timeout_ms)
+
+    def launch(self, executable, *, title, authorized=False, handoff=None, timeout_ms=5000):
+        """One scoped request. A resident without a window needs its verified inventory record."""
+        from desktop_lifecycle import launch
+        return launch(self, executable, title, authorized, handoff, timeout_ms)
+
+    def last_launch(self):
+        """Detached observations, never executable arguments or document content."""
+        self.ready()
+        return deepcopy(self._last_launch)
 
     def windows(self, app):
         self.ready()
@@ -936,7 +957,17 @@ class DesktopTask:
               and set(actions)<=FOREGROUND|{"activate"}, "explicit foreground grant required", "permission")
         window.verify()
         for a in actions:
-            self.grants.add((scope, window.grant_key(scope), a))
+            grant = (scope, window.grant_key(scope), a)
+            self.grants.add(grant)
+            allowed = self._foreground_limits.get((window.scope[1].casefold(), grant))
+            if allowed is not None:
+                allowed.add(window.grant_key("window"))
+
+    def _limit_foreground(self, app, keep):
+        """Scope old grants to surviving siblings. Other applications are unaffected."""
+        for grant in self.grants:
+            key = (app.casefold(), grant)
+            self._foreground_limits.setdefault(key, set(keep)).intersection_update(keep)
 
     def _pending_info(self):
         if self._pending_recovery is None:
@@ -945,7 +976,7 @@ class DesktopTask:
 
     def _needs_reconciliation(self):
         active = self._interruption
-        return active is not None and active.started and active.goal is not None
+        return self._launch_pending or (active is not None and active.started and active.goal is not None)
 
     def last_receipt(self):
         """Detached at the return of the last non-read perform, not an ongoing authorization."""
@@ -1008,6 +1039,11 @@ class Window:
         self._editor_sample = None
         self._coverage_context = None
 
+    def track_document(self, where, *, expected, field="value", timeout_ms=5000):
+        """Arm a one-use relocation check with an independently known document identifier."""
+        from desktop_lifecycle import track_document
+        return track_document(self, where, expected, field, timeout_ms)
+
     def wait_editor(self, where, expected, *, timeout_ms=5000):
         """Read-only startup wait for a delayed Chromium plain editor. No write reference."""
         jobs = self.task.queue()
@@ -1064,7 +1100,11 @@ class Window:
         return {"window":(self.scope,self.title), "app":self.scope[1:4], "task":None}[scope]
 
     def _approved(self, action):
-        check(any((s,self.grant_key(s),action) in self.task.grants for s in ("window","app","task")),
+        def permits(scope):
+            grant = (scope, self.grant_key(scope), action)
+            allowed = self.task._foreground_limits.get((self.scope[1].casefold(), grant))
+            return grant in self.task.grants and (allowed is None or self.grant_key("window") in allowed)
+        check(self.scope[0] not in self.task._retired and any(permits(s) for s in ("window","app","task")),
               "no current foreground authorization", "permission")
 
     def _interaction_context(self):
