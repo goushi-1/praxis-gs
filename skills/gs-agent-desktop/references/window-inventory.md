@@ -77,6 +77,11 @@ def inspect_chosen(exe, pid, chosen_id, document_title):
 - 所属线程查询没有返回有效编号时，先保留错误码再查窗口是否仍在。窗口仍在且仅访问受限时返回 `permission`，其他缺证返回 `unavailable`，清除过期观察并阻止这次操作。权限恢复后重新核实原身份，另行明确请求。确认已消失的窗口不能复用旧身份。
 - 重新查询成功不能解除送达未知、待确认保存或接管暂停。不要根据一次读取错误自动重试写入。
 
+- 在系统枚举回调中，若窗口线程查询失败且系统确认该窗口已消失，立即撤销对应绑定。查询筛选条件、后续枚举失败和句柄号复用都不会恢复它。其他窗口仍按各自的证据处理。
+- 进程的创建时间和终止状态分开检查。清单和再次核验都在原查询句柄上读取退出码。已确认进程退出时，即使清单中途失败，也撤销该进程的全部旧窗口、观察和授权。
+- Windows 在进程运行中不保证退出时间字段的内容。退出码 259 既可表示运行中，也可能是程序自己的退出码。若同时有非零退出时间，只在此时另外申请仅有同步权限的句柄，确认两个句柄对应同一个内核对象后做一次零等待查询。拒绝访问、对象无法比对或等待结果不可靠时不确认当前目标，不凭时间值永久废止身份。不提权，不结束进程。
+- Windows 接口依据见 [GetProcessTimes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes)、[GetExitCodeProcess](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getexitcodeprocess)、[CompareObjectHandles](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-compareobjecthandles) 和 [WaitForSingleObject](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitforsingleobject)。
+
 ## 替代进度
 
 | 能力 | 本阶段已有证据 | 保留差异 |

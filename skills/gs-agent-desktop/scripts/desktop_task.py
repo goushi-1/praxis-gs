@@ -518,13 +518,49 @@ def _creation_stamp(token):
     return None
 
 
+def _process_signaled(pid, handle):
+    """Rare ambiguous exit code. Require a waitable handle to the very same object."""
+    kernel = C.WinDLL("kernel32", winmode=0x800, use_last_error=True)
+    base = C.WinDLL("kernelbase", winmode=0x800, use_last_error=True)
+    pointer, u32 = C.c_void_p, C.c_uint32
+    kernel.OpenProcess.argtypes = [u32, C.c_int, u32]
+    kernel.OpenProcess.restype = pointer
+    kernel.CloseHandle.argtypes = [pointer]
+    check(hasattr(base, "CompareObjectHandles"), "process comparison unavailable", "unavailable")
+    base.CompareObjectHandles.argtypes = [pointer, pointer]
+    kernel.WaitForSingleObject.argtypes = [pointer, u32]
+    kernel.WaitForSingleObject.restype = u32
+    signal = kernel.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE only
+    check(signal, "cannot verify process termination", "permission")
+    try:
+        check(base.CompareObjectHandles(handle, signal), "inconclusive process identity", "unavailable")
+        state = kernel.WaitForSingleObject(signal, 0)
+        check(state in (0, 258), "cannot read process signal", "unavailable")
+        return state == 0
+    finally:
+        kernel.CloseHandle(signal)
+
+
+def _process_exited(query, pid, handle, exit_time):
+    """An unexited process's exit-time field is undefined. Do not trust it alone."""
+    check(callable(query), "process status unavailable", "unavailable")
+    code = C.c_uint32(259)
+    check(query(handle, C.byref(code)), "cannot read process status", "permission")
+    if code.value != 259:
+        return True
+    # STILL_ACTIVE can also be an application's actual exit code. A possible
+    # exit time warrants a zero-time wait, never retirement on its own.
+    return bool(exit_time) and _process_signaled(pid, handle)
+
+
 class _IdentityFailure(TaskError):
     """Keep positive native evidence private even if a later query fails."""
-    def __init__(self, error, thread, stamp, replaced):
+    def __init__(self, error, thread, stamp, replaced, exited=False):
         code = "window_changed" if replaced else _native_error(error)
         reason = error.info["reason"] if isinstance(error, TaskError) else "cannot verify window owner"
         super().__init__(code, reason)
         self.replaced = replaced
+        self.exited = exited
         self.thread = thread
         self.stamp = stamp
 
@@ -554,6 +590,7 @@ class Windows:
             self.kernel = k = C.WinDLL("kernel32", winmode=0x800)
             k.OpenProcess.argtypes = [u, C.c_int, u]
             k.OpenProcess.restype = p
+            k.GetExitCodeProcess.argtypes = [p, C.POINTER(u)]
             k.GetProcessTimes.argtypes = [p] + [C.POINTER(C.c_uint64)]*4
             k.CloseHandle.argtypes = [p]
             k.QueryFullProcessImageNameW.argtypes = [p, u, C.c_wchar_p, C.POINTER(u)]
@@ -568,7 +605,7 @@ class Windows:
     def identity(self, window, app, pid):
         self.native._ready()
         thread = stamp = None
-        replaced = False
+        replaced = exited = False
         try:
             hwnd, thread = nc._check_owner(window, pid, with_thread=True)
             handle = self.kernel.OpenProcess(0x1000, 0, pid)
@@ -585,10 +622,12 @@ class Windows:
                 times = [C.c_uint64() for _ in range(4)]
                 check(self.kernel.GetProcessTimes(handle, *(C.byref(t) for t in times)),
                       "cannot verify process instance", "permission")
-                check(times[0].value, "missing process instance", "unavailable")
-                stamp = times[0].value
+                stamp = times[0].value or None
+                exited = _process_exited(self.kernel.GetExitCodeProcess, pid, handle, times[1].value)
+                check(not exited, "process exited", "window_changed")
+                check(stamp, "missing process instance", "unavailable")
                 _, after = nc._check_owner(window, pid, with_thread=True)
-                replaced = after != thread or bool(times[1].value)
+                replaced = after != thread
                 check(not replaced, "window thread or process changed", "window_changed")
                 return (window, app, pid, stamp, thread)
             finally:
@@ -597,7 +636,7 @@ class Windows:
             # Permission, an empty result, or an arbitrary window_changed
             # exception is not by itself proof that this handle was reused.
             replaced = replaced or isinstance(exc, nc._OwnerMismatch)
-            raise _IdentityFailure(exc, thread, stamp, replaced) from exc
+            raise _IdentityFailure(exc, thread, stamp, replaced or exited, exited) from exc
 
     def front(self):
         return self.user.GetForegroundWindow()
@@ -842,6 +881,12 @@ class DesktopTask:
                 receipt.retire()
                 self._invalidate_observations(receipt.window.hwnd)
 
+    def _retire_process(self, pid):
+        """An observed process exit also invalidates other windows of that PID."""
+        for wid, bound in self.instances.items():
+            if bound[2] == pid:
+                self._retire_window(int(wid[2:]))
+
     def _retire_window(self, hwnd):
         """Invalidate the handle, not the grants for other windows in this app."""
         wid = f"w-{hwnd}"
@@ -979,6 +1024,8 @@ class DesktopTask:
         try:
             scope = self.backend.identity(wid, app, pid)
         except _IdentityFailure as exc:
+            if exc.exited:
+                self._retire_process(pid)
             if tracked and bound and exc.contradicts(bound):
                 self._retire_window(hwnd)
                 if exc.code != "window_changed":
