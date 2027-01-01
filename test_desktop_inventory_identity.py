@@ -113,3 +113,89 @@ class InventoryIdentity(unittest.TestCase):
         self.assertEqual(failed.exception.code, "input_conflict")
         self.assertFalse(local._current())
         self.assertEqual(len(self.b.observations), sent)
+
+class FirstOwnerEvidence(unittest.TestCase):
+    def setUp(self):
+        self.b = Catalog()
+        self.t = self.enterContext(d.DesktopTask(write=True, backend=self.b))
+        self.record = self.t.inventory("demo.exe")["windows"][0]["exact"]
+        self.w = self.t.attach_exact(self.record)
+        self.alias = self.t.attach_exact(self.record, depth=23)
+        self.t.allow_foreground(self.w, actions=["activate"], authorized=True)
+        self.grant = ("window", self.w.grant_key("window"), "activate")
+        self.old = self.w.inspect()
+        self.edit = dict(where={"id":"field0", "role":"textfield"}, verb="set_value",
+                         plain=True, expected="old-1", value="new", mode="background")
+        self.addCleanup(self.b.activate.assert_not_called)
+
+    def check_revoked(self):
+        self.assertFalse(self.old._current())
+        self.assertNotIn(self.grant, self.t.grants)
+        if self.t.paused:
+            self.t.resume(inspected=True)
+        for attempt in (self.w.verify, self.alias.verify, lambda: self.t.attach_exact(self.record),
+                        lambda: self.t.window("w-9", "demo.exe", 100),
+                        lambda: self.alias.perform(**self.edit, expect={"value":"new"})):
+            with self.assertRaises(d.TaskError) as err:
+                attempt()
+            self.assertEqual((err.exception.code, err.exception.info["delivery"]),
+                             ("window_changed", "not_sent"))
+        self.assertEqual((self.b.log, self.b.values[0]), ([], "old-1"))
+
+    def changed(self, **data):
+        snap = self.b.snapshot
+
+        def read(*args):
+            state = snap(*args)
+            state["window"].update(**data)
+            return state
+
+        with patch.object(self.b, "snapshot", side_effect=read), self.assertRaises(d.TaskError) as err:
+            self.alias.inspect()
+        return err.exception.code
+
+    def test_first_evidence_is_snapshot_pid(self):
+        self.assertEqual(self.changed(pid=101), "window_changed")
+        self.check_revoked()
+
+    def test_first_evidence_is_snapshot_thread(self):
+        self.assertEqual(self.changed(thread_id=91), "window_changed")
+        self.check_revoked()
+
+    def test_first_evidence_is_monitor(self):
+        thread = 8
+
+        def replace():
+            nonlocal thread
+            thread = 73
+
+        with patch.object(self.b, "target_thread", side_effect=lambda hwnd: thread, create=True):
+            with self.assertRaises(d.TaskError) as err:
+                self.w.perform(**self.edit, before_send=replace)
+        info = err.exception.info
+        self.assertEqual((info["conflict_reason"], info["delivery"]), ("target_thread_changed", "not_sent"))
+        self.assertTrue(self.t.paused)
+        self.check_revoked()
+
+    def test_missing_monitor_signal(self):
+        with patch.object(self.b, "target_thread", return_value=None, create=True), self.assertRaises(d.TaskError):
+            with self.alias._watch(False) as guard:
+                guard()
+        self.t.resume(inspected=True)
+        self.alias.verify()
+        self.assertIn(self.grant, self.t.grants)
+
+    def test_incomplete_snapshot_cannot_prove_replacement(self):
+        for value in (None, False, 0, -1, 2**32):
+            self.assertEqual(self.changed(thread_id=value), "unavailable")
+        self.assertEqual(self.changed(id="w-42", pid=101), "window_changed")
+        self.w.verify()
+        self.assertIn(self.grant, self.t.grants)
+
+    def test_missing_instance_evidence_blocks_without_retirement(self):
+        for owners, facts in (((100, 0), {}), ((100, 8), {"class_name":None})):
+            with patch.object(self.b, "window", return_value=(owners, facts)), self.assertRaises(d.TaskError) as err:
+                self.w.verify()
+            self.assertEqual(err.exception.code, "unavailable")
+        self.t.attach_exact(self.record).verify()
+        self.assertIn(self.grant, self.t.grants)

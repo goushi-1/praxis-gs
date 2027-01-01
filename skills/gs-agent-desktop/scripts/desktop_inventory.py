@@ -215,8 +215,7 @@ def _same_token(raw, stamp):
 
 
 def _retire(task, hwnd):
-    task._retired.add(f"w-{hwnd}")
-    task._retire_action(hwnd)
+    task._retire_window(hwnd)
 
 
 def _read_owner(task, source, hwnd, *, details=False):
@@ -225,9 +224,14 @@ def _read_owner(task, source, hwnd, *, details=False):
     try:
         pair, facts = source.window(hwnd) if details else (source.owner_thread(hwnd), None)
         if bound:
+            check(type(pair) is tuple and len(pair) == 2
+                  and all(type(x) is int and 0 < x <= 0xffffffff for x in pair),
+                  "window owner unavailable", "unavailable")
             check(pair == (bound[2], bound[4]), "window owner replaced", "window_changed")
             previous = task._inventory_classes.get(hwnd)
             if details and previous:
+                check(isinstance(facts, dict) and type(facts.get("class_name")) is str and facts["class_name"],
+                      "window class unavailable", "unavailable")
                 check(previous == facts["class_name"], "window class replaced", "window_changed")
         return pair, facts
     except (TaskError, OSError) as exc:
