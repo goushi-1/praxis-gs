@@ -7,6 +7,8 @@ using System.Threading;
 
 class InventoryWindows {
     const string U = "user32.dll";
+    [DllImport(U)] static extern uint MsgWaitForMultipleObjectsEx(
+        uint count, IntPtr handles, uint timeout, uint mask, uint flags);
     const string ClassName = "GsInventoryFixture";
     static readonly IntPtr Z = IntPtr.Zero;
     static readonly IntPtr module = GetModuleHandle(null);
@@ -69,7 +71,7 @@ class InventoryWindows {
                 main=Window("one",0,4,Z);
                 Window("two",0,4,Z);
                 Window("owned",0,4,main);
-            } else if (scenario=="family") {
+            } else if (scenario=="family" || scenario=="family-idle") {
                 main=Window("one",0,4,Z);
                 var peer=Window("two",0,4,Z);
                 var child=Window("owned",0,4,main);
@@ -104,7 +106,11 @@ class InventoryWindows {
                     hidden=true;
                     File.WriteAllText("hidden","yes");
                 }
-                Thread.Sleep(5);
+                if (scenario=="family") {
+                    // Wake on messages, as a normal interactive window would.
+                    // Keep the original polling loop for the family-idle control.
+                    if (MsgWaitForMultipleObjectsEx(0,Z,5,0x04FF,4)==0xffffffff) return 9;
+                } else Thread.Sleep(5);
             }
         } finally {
             if (registered && !Shell_NotifyIcon(2,ref icon)) File.WriteAllText("remove-failed","icon");

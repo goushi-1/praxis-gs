@@ -1,4 +1,5 @@
 """A surface label is not a window ownership edge."""
+import ctypes as C
 import os
 from pathlib import Path
 import sys
@@ -154,6 +155,28 @@ class Ownership(unittest.TestCase):
         self._partial_child((100,8), PermissionError(), "Fixture", 9)
         self.assertNotIn("w-12",self.task._retired)
 
+    def test_hierarchy_only_does_not_claim_semantic_evidence(self):
+        self.b._surfaces.side_effect=TimeoutError()
+        web = self.w.owned_surfaces(classify=False)
+        self.assertEqual({i["window_id"] for i in web["items"]},{"w-9","w-10","w-11"})
+        self.assertFalse(web["classified"])
+        self.assertIsNone(web["unattributed"])
+        self.assertFalse(any(i["kinds"] or i["unclassified"] for i in web["items"]))
+        self.b._surfaces.assert_not_called()
+        self.reject("timeout")
+
+    def test_hierarchy_only_still_requires_both_observations(self):
+        def change(*args):
+            self.b.states[10]["owner_id"]="w-12"
+            return []
+        self.b.descendants.side_effect=change
+        self.reject("window_changed",children=True,classify=False)
+        self.b._surfaces.assert_not_called()
+
+    def test_hierarchy_only_requires_explicit_boolean(self):
+        self.reject("not_sent",classify=0)
+        self.b._surfaces.assert_not_called()
+
     def test_conflict_invalidates_view(self):
         self.b._surfaces.side_effect=lambda _: setattr(self.b,"tick",33) or self.labels
         self.reject("input_conflict")
@@ -175,7 +198,13 @@ class LiveFamily(unittest.TestCase):
     wid = staticmethod(fixtures.LiveInventory.wid)
 
     def test_family_and_sibling_are_separate(self):
-        with self.programs("family") as (task, app, instances, _):
+        self._family("family",True)
+
+    def test_owner_paths_do_not_require_slow_menu_classification(self):
+        self._family("family-idle",False)
+
+    def _family(self,scenario,classify):
+        with self.programs(scenario) as (task, app, instances, _):
             folder, proc = instances[0]
             census = task.inventory(app, pid=proc.pid)
             expected = {key:self.wid(folder,key) for key in ("one","two","owned","nested","unrelated","control")}
@@ -183,11 +212,32 @@ class LiveFamily(unittest.TestCase):
             self.assertEqual(set(records),{expected["one"],expected["two"]})
             for key,members in [("one",("one","owned","nested","control")), ("two",("two","unrelated"))]:
                 win = task.attach_exact(records[expected[key]])
-                report = win.owned_surfaces(children=True, timeout_ms=6000)
+                report = (win.owned_surfaces(children=True, timeout_ms=6000) if classify else
+                          win.owned_surfaces(children=True, classify=False, timeout_ms=6000))
                 items = {r["window_id"]:r for r in report["items"]}
-                self.assertEqual(set(items),{expected[name] for name in members})
+                # The application thread can own a hidden default IME. Verify
+                # the system-reported handle AND its owner independently. Do
+                # not whitelist the class or subtract unexplained windows.
+                ime = C.WinDLL("imm32",winmode=0x800).ImmGetDefaultIMEWnd
+                ime.restype, ime.argtypes = C.c_void_p, [C.c_void_p]
+                owner = C.WinDLL("user32",winmode=0x800).GetWindow
+                owner.restype, owner.argtypes = C.c_void_p, [C.c_void_p,C.c_uint]
+                wanted = {expected[name] for name in members}
+                helper = ime(win.hwnd)
+                if helper and (parent := f"w-{owner(helper,4)}") in wanted:
+                    hid=f"w-{helper}"
+                    self.assertNotIn(hid,expected.values())
+                    self.assertEqual((items[hid]["class_name"],items[hid]["owner_id"],
+                                      items[hid]["relation"],items[hid]["visible"]),("IME",parent,"owned",False))
+                    wanted.add(hid)
+                self.assertEqual(set(items),wanted)
                 self.assertEqual(report["delivery"],"not_sent")
-                self.assertIn("window",items[expected[key]]["kinds"])
+                if classify:
+                    self.assertIn("window",items[expected[key]]["kinds"])
+                    self.assertTrue(report["classified"])
+                else:
+                    self.assertFalse(report["classified"])
+                    self.assertIsNone(report["unattributed"])
                 if key=="one":
                     self.assertEqual(items[expected["control"]]["parent_id"],expected["owned"])
                     self.assertEqual(items[expected["nested"]]["owner_id"],expected["owned"])

@@ -68,7 +68,7 @@ def _row(raw, pid, relation):
                 class_name=raw["class_name"], visible=raw["visible"], enabled=raw["enabled"])
 
 
-def _sample(w, watch, children, limit):
+def _sample(w, watch, children, limit, classify):
     w._dispatch_identity()
     root, app, pid = w.scope[:3]
     info = w.task.inventory(app, pid=pid, timeout_ms=watch.remaining())
@@ -109,7 +109,11 @@ def _sample(w, watch, children, limit):
     labels = defaultdict(set)
     missing = defaultdict(set)
     unattributed = 0
-    for surface in w.process_surfaces()["items"]:
+    # Native semantic classification can query every UIA provider or
+    # menu in this process. Ownership alone needs no such IPC. Never turn a
+    # failed semantic query into a topology-only success.
+    surfaces = w.process_surfaces()["items"] if classify else ()
+    for surface in surfaces:
         watch.remaining()
         check(surface["pid"] == pid, "incompatible surface scope", "unavailable")
         key = surface["surface_id"]
@@ -121,21 +125,22 @@ def _sample(w, watch, children, limit):
     w._dispatch_identity()
     watch.remaining()
     # No titles, text, action refs or inferred modal state in this projection.
-    return dict(window_id=root, pid=pid, delivery="not_sent", unattributed=unattributed,
+    return dict(window_id=root, pid=pid, delivery="not_sent", classified=classify,
+                unattributed=unattributed if classify else None,
                 items=[dict(items[k], kinds=sorted(labels[k]), unclassified=sorted(missing[k]))
                        for k in sorted(items)])
 
 
-def owned_surfaces(w, children, limit, timeout_ms):
+def owned_surfaces(w, children, limit, timeout_ms, *, classify=True):
     watch = _Watch(w.task, timeout_ms)
-    check(type(children) is bool and type(limit) is int and 1 <= limit <= 1024,
-          "expected children as bool and limit in 1..1024")
+    check(type(children) is bool and type(classify) is bool and type(limit) is int and 1 <= limit <= 1024,
+          "expected children and classify as booleans and limit in 1..1024")
     check(w._exact and w.title and w.hwnd in w.task._inventory_classes,
           "attach an exact inventory candidate first", "unavailable")
     try:
         with watch:
-            first = _sample(w, watch, children, limit)
-            second = _sample(w, watch, children, limit)
+            first = _sample(w, watch, children, limit, classify)
+            second = _sample(w, watch, children, limit, classify)
             check(first == second, "surface membership changed", "window_changed")
             watch.remaining()
         return second
