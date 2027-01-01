@@ -296,6 +296,7 @@ class NativeControls:
         require(window_exe is None, "window_exe retired, use the bundled window adapter")
         self.path = BUNDLED_DLL if dll is None else dll
         self._window_digest = BUNDLED_SHA256 if dll is None else None
+        self._task_owner = None
         self.handle = None
         self._window_observers = set()
 
@@ -381,6 +382,13 @@ class NativeControls:
         _check_scope()
         require(self.handle and self.owner is threading.current_thread(), "use an open adapter on its thread")
         require(self._home == os.getenv("AGENT_DESKTOP_HOME"), "snapshot namespace changed")
+
+    def _checked_window(self, window, pid, *, dispatch=False):
+        # Consult the live task even through a method obtained before attachment.
+        # Report proof here, before a public operation can convert a failure into a dict.
+        if self._task_owner is not None:
+            return self._task_owner(window, pid, dispatch)
+        return _check_owner(window, pid)
 
     def _list(self, command, fetch, arguments, count, get, free, decode):
         """Convert borrowed list entries while their owning allocation is alive."""
@@ -488,16 +496,16 @@ class NativeControls:
         self._ready()
         require(self._window_digest and re.fullmatch(r"w-[1-9][0-9]*", window),
                 "expected a window build and window ID")
-        hwnd = _check_owner(window, expected_pid)
+        hwnd = self._checked_window(window, expected_pid)
         snap = self._read("snapshot", self._observe_window, hwnd)
-        _check_owner(window, expected_pid)
+        self._checked_window(window, expected_pid)
         return [dict(role=node["role"], name=node["name"], states=node.get("states", []))
                 for node in scoped_nodes(snap, window, app)
                 if node.get("role") in ("button", "checkbox") and node.get("name")]
 
     def _snapshot_counts(self, window, app, pid, hwnd):
         snap = self._read("snapshot", self._observe_window, hwnd)
-        _check_owner(window, pid)
+        self._checked_window(window, pid)
         counts = {}
         for node in scoped_nodes(snap, window, app):
             native = node.get("native_id") or {}
@@ -518,7 +526,7 @@ class NativeControls:
         require(self._surface is not None and re.fullmatch(r"w-[1-9][0-9]*", window)
                 and isinstance(app, str) and re.fullmatch(r"[^/\\\x00]+\.exe", app, re.IGNORECASE),
                 "expected bundled library, window ID and EXE name")
-        hwnd = _check_owner(window, pid)
+        hwnd = self._checked_window(window, pid)
         # Discovery and twins need the full snapshot. For a selected manual
         # control or canvas the DLL re-reads the HWND, UIA and state under lease.
         counts = {} if canvas_only or manual_only else self._snapshot_counts(window, app, pid, hwnd)
@@ -541,7 +549,7 @@ class NativeControls:
             elif item["kind"] in ("scintilla", "vertical") or counts.get(
                     (item["kind"], item.get("name"), str(item["id"])), 0) >= 2:
                 tickets.append(item)
-        _check_owner(window, pid)
+        self._checked_window(window, pid)
         return tickets
 
     def targets(self, window, app, *, expected_pid):
@@ -554,10 +562,10 @@ class NativeControls:
         require(self._surface is not None and re.fullmatch(r"w-[1-9][0-9]*", window)
                 and isinstance(app, str) and re.fullmatch(r"[^/\\\x00]+\.exe", app, re.IGNORECASE),
                 "expected a specific window ID and EXE name")
-        hwnd = _check_owner(window, expected_pid)
+        hwnd = self._checked_window(window, expected_pid)
         self._snapshot_counts(window, app, expected_pid, hwnd)
         items = _candidate_handles(hwnd, expected_pid, set(), raster_list=True)
-        _check_owner(window, expected_pid)
+        self._checked_window(window, expected_pid)
         return items
 
     def _raster(self, window, app, child, pid, *, mode=1, query=None):
@@ -566,7 +574,7 @@ class NativeControls:
                 and isinstance(app, str) and re.fullmatch(r"[^/\\\x00]+\.exe", app, re.IGNORECASE)
                 and type(child) is int and 0 < child <= 0xffffffff,
                 "expected a specific canvas HWND, window ID and EXE name")
-        hwnd = _check_owner(window, pid)
+        hwnd = self._checked_window(window, pid)
         require(hwnd != child, "select a child canvas only")
         item = self._read("gs_surface", self._surface, hwnd, pid, child, app.encode(), 0, mode,
                           _ticket_bytes(query) if query is not None else None)
@@ -574,7 +582,7 @@ class NativeControls:
                 (hwnd, pid, child, app, "raster") and re.fullmatch(r"[0-9a-f]{16}", item["frame"])
                 and len(item["size"]) == 2 and all(type(x) is int and 96 <= x <= 4096 for x in item["size"]),
                 "inconsistent canvas identity")
-        _check_owner(window, pid)
+        self._checked_window(window, pid)
         return item
 
     def raster_target(self, window, app, child, *, expected_pid):
@@ -642,7 +650,7 @@ class NativeControls:
                 return dict(apply=False, results=["planned"], point=item["point"], end=item["end"])
             op, status = (16, "local_change") if drag_by is None else (17, "translation_verified")
             encoded = _ticket_bytes(item)
-            hwnd = _check_owner(window, expected_pid)
+            hwnd = self._checked_window(window, expected_pid, dispatch=True)
             report["results"] = ["unknown"]
             entered = True
             data = self._read("gs_surface", self._surface, hwnd, expected_pid, child, app.encode(), op, 0, encoded)
@@ -703,7 +711,7 @@ class NativeControls:
             if not apply:
                 return dict(apply=False, results=["planned"], point=item["point"])
             encoded = _ticket_bytes(item)
-            hwnd = _check_owner(window, expected_pid)
+            hwnd = self._checked_window(window, expected_pid, dispatch=True)
             report["results"] = ["unknown"]
             entered = True
             data = self._read("gs_surface", self._surface, hwnd, expected_pid, child, app.encode(), 15, 0, encoded)
@@ -727,7 +735,7 @@ class NativeControls:
                 return {"apply": False, "results": ["planned"]}
             op = 13 if direction == "up" else 14
             encoded = _ticket_bytes(item)
-            hwnd = _check_owner(window, expected_pid)
+            hwnd = self._checked_window(window, expected_pid, dispatch=True)
             report["results"] = ["unknown"]
             entered = True
             data = self._read("gs_surface", self._surface, hwnd, expected_pid, child, app.encode(), op, 0, encoded)
@@ -792,7 +800,7 @@ class NativeControls:
             if not apply:
                 return {"apply": False, "results": ["planned"]}
             self._ready()
-            hwnd = _check_owner(window, expected_pid)
+            hwnd = self._checked_window(window, expected_pid, dispatch=True)
             encoded = _ticket_bytes(item)
             op = _SURFACE_OP[command]
             report["results"] = ["unknown"]
@@ -848,11 +856,11 @@ class NativeControls:
                 snap = self._read("snapshot", self._observe, app.encode("utf-8"), 0, 10, True, True)
                 jobs, results = resolve_targets(snap, window, app, actions)
             else:
-                hwnd = _check_owner(window, expected_pid)
+                hwnd = self._checked_window(window, expected_pid)
                 snap = self._read("snapshot", self._observe_window, hwnd)
                 jobs, results = resolve_targets(snap, window, app, actions,
                                                 native_tristate=self._control is not None)
-                _check_owner(window, expected_pid)
+                self._checked_window(window, expected_pid, dispatch=apply)
             report["results"] = results
             if apply and jobs:
                 _check_scope()
