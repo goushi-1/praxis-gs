@@ -11,7 +11,7 @@ import threading
 import time
 
 import native_controls as nc
-from desktop_inventory import _Win32, _function, _provider, _retire, _same_token, _token
+from desktop_inventory import _Win32, _function, _note_process, _provider, _query, _retire, _same_token, _token
 from desktop_task import TaskError, _conflict, _exclusive, _native_error, _timeout, check, digest
 
 
@@ -178,8 +178,19 @@ def _inventory(watch, path, pid=None):
     return data
 
 
-def _process(source, path, pid, token):
-    name, stamp = source.image_identity(pid)
+def _image(task, source, pid):
+    name, stamp = _query(task, source.image_identity, pid)
+    # Compare observed image and timestamp against task history only.
+    # A caller-supplied path is a selection condition, never replacement evidence.
+    exe = PureWindowsPath(name).name if isinstance(name, (str, PureWindowsPath, Path)) else None
+    _note_process(task, pid, exe, stamp)
+    check(exe and type(stamp) is int and 0 < stamp <= 0xffffffffffffffff,
+          "incomplete process identity", "unavailable")
+    return name, stamp
+
+
+def _process(task, source, path, pid, token):
+    name, stamp = _image(task, source, pid)
     check(str(name) == str(path) and _same_token(token, stamp),
           "executable or process instance changed", "window_changed")
 
@@ -193,7 +204,7 @@ def _choose(data, title, wid=None):
 
 
 def _bind_window(watch, source, path, record, verify, depth=16, *, unique=False, pid=None, single_app=False):
-    _process(source, path, record["pid"], record["process_instance"])
+    _process(watch.task, source, path, record["pid"], record["process_instance"])
     watch.remaining()
     if unique or single_app:
         # The provisional HWND is not a caller-selected constraint. Repeat
@@ -206,7 +217,7 @@ def _bind_window(watch, source, path, record, verify, depth=16, *, unique=False,
     else:
         w = watch.task.attach_exact(record, depth=depth)
     verify()
-    _process(source, path, w.scope[2], record["process_instance"])
+    _process(watch.task, source, path, w.scope[2], record["process_instance"])
     watch.remaining()
     return w
 
@@ -324,7 +335,7 @@ def launch(task, executable, title, authorized, handoff, timeout):
                         before = _inventory(watch, path)
                         if resident:
                             _resident(before, resident)
-                            _process(source, path, resident["pid"], resident["process_instance"])
+                            _process(watch.task, source, path, resident["pid"], resident["process_instance"])
                         else:
                             check(not before["apps"], "application appeared during preflight", "window_changed")
                         verify()
@@ -439,7 +450,7 @@ def track_document(window, where, expected, field, timeout):
             source = _provider(task)
             siblings = _Siblings(window, source)
             window._dispatch_identity()
-            name, stamp = source.image_identity(window.scope[2])
+            name, stamp = _image(task, source, window.scope[2])
             path = _path(name)
             check(path.name.casefold() == window.scope[1].casefold() and stamp == window.scope[3],
                   "application changed", "window_changed")
@@ -501,7 +512,7 @@ class _Document:
 
         def candidates():
             watch.remaining()
-            _process(source, path, pid, _token(stamp))
+            _process(watch.task, source, path, pid, _token(stamp))
             data = _inventory(watch, path, pid)
             check(len(data["apps"]) == 1 and not source.exists(old.hwnd),
                   "original instance lost or handle reused", "window_changed")

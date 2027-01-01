@@ -314,6 +314,50 @@ class LifecycleReview(unittest.TestCase):
         self.task.windows("demo.exe")
         self.exclude(w, ticket)
 
+    def test_failed_native_walk_still_excludes_a_known_sibling(self):
+        w, ticket = self.record()
+        self.backend.add(10)
+        del self.backend.dll[10]
+        source = object.__new__(suite.inv._Win32)
+        source.callback = getattr(suite.C, "WINFUNCTYPE", suite.C.CFUNCTYPE)(
+            suite.C.c_int, suite.C.c_void_p, suite.C.c_ssize_t)
+        source.owner_thread = self.backend.owner_thread
+
+        def interrupted(visit, arg):
+            visit(9, 0)
+            visit(10, 0)
+            raise TimeoutError("no final list")
+
+        source.enumerate = interrupted
+        with patch.object(self.backend,"handles",source.handles):
+            self.refuse("timeout", lambda:self.task.inventory("demo.exe"))
+        self.backend.add(10)
+        self.exclude(w, ticket)
+
+    def test_image_probe_sees_process_replacement_before_tracking(self):
+        w = self.attach()
+        prior = w.inspect()
+        with patch.object(self.backend,"image_identity",return_value=(IMAGE,201)):
+            self.refuse("window_changed",lambda:w.track_document(DOC, expected="old-1"))
+        self.assertFalse(prior._current())
+        self.refuse("window_changed",w.verify)
+        self.refuse("window_changed",self.attach)
+
+    def test_image_permission_failure_is_not_a_replacement(self):
+        w = self.attach()
+        with patch.object(self.backend,"image_identity",side_effect=PermissionError):
+            self.refuse("permission",lambda:w.track_document(DOC, expected="old-1"))
+        self.assertNotIn("w-9",self.task._retired)
+        w.verify()
+        self.assertIsNotNone(w.track_document(DOC,expected="old-1"))
+
+    def test_untrusted_path_does_not_revoke_original_owner(self):
+        w = self.attach()
+        with patch.object(self.backend,"image_identity",return_value=(r"D:\Elsewhere\demo.exe",200)):
+            self.refuse("window_changed",self.attach)
+        w.verify()
+        self.assertEqual(self.attach().scope,w.scope)
+
     def test_hidden_sibling_seen_only_in_win32_census(self):
         w, ticket = self.record()
         self.backend.add(10)
