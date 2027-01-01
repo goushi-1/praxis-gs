@@ -31,6 +31,10 @@ class _Action(C.Structure):
     _fields_ = [("kind", C.c_int32), ("padding", C.c_uint32), ("unused", C.c_uint64 * 11)]
 
 
+class _App(C.Structure):
+    _fields_ = [("name", C.c_char_p), ("pid", C.c_uint32), ("bundle_id", C.c_char_p)]
+
+
 class _Window(C.Structure):
     _fields_ = [("id", C.c_char_p), ("title", C.c_char_p), ("app", C.c_char_p),
                 ("pid", C.c_uint32), ("bounds", C.c_double * 4),
@@ -64,6 +68,7 @@ class _Delivery(C.Structure):
 def _layout():
     # agent_desktop.h at e00ed7a, Windows x64. Validate every accessed field.
     for cls, size, offsets in (
+            (_App, 24, (0, 8, 16)),
             (_Window, 72, (0, 8, 16, 24, 32, 64, 65)),
             (_ExactWindow, 96, (0, 4, 8, 80, 88)),
             (_Display, 64, (0, 4, 8, 16, 48, 56)),
@@ -415,10 +420,29 @@ class NativeControls:
                           _bind(self._lib, "exact_surface_list_get", C.POINTER(_ExactSurface), p, n),
                           _bind(self._lib, "exact_surface_list_free", None, p), decode)
 
-    def windows(self, app, *, exact=False):
-        """Copy identity fields, never a pointer into the exact-window list."""
+    def apps(self):
+        """ABI 7 lists owners of agent-facing windows, not all running processes."""
         self._ready()
-        require(re.fullmatch(r"[^/\\\x00]+\.exe", app, re.IGNORECASE), "expected EXE name")
+        p, n = C.c_void_p, C.c_uint32
+
+        def decode(item):
+            require(item.pid and item.name, "incomplete application")
+            return dict(app=item.name.decode(), pid=item.pid,
+                        bundle_id=item.bundle_id.decode() if item.bundle_id is not None else None)
+
+        rows = self._list("apps", _bind(self._lib, "list_apps", C.c_int32, p, C.POINTER(p)), (),
+                          _bind(self._lib, "app_list_count", n, p),
+                          _bind(self._lib, "app_list_get", C.POINTER(_App), p, n),
+                          _bind(self._lib, "app_list_free", None, p), decode)
+        require(len({r["pid"] for r in rows}) == len(rows), "duplicate application PID")
+        return rows
+
+    def windows(self, app, *, exact=False):
+        """Only an explicit global exact query may omit the EXE filter."""
+        self._ready()
+        require((app is None and exact is True) or
+                (isinstance(app, str) and re.fullmatch(r"[^/\\\x00]+\.exe", app, re.IGNORECASE)),
+                "expected EXE name")
         p, n = C.c_void_p, C.c_uint32
         fetch = _bind(self._lib, "list_windows_exact", C.c_int32, p, C.c_char_p, C.c_bool, C.POINTER(p))
         count = _bind(self._lib, "exact_window_list_count", n, p)
@@ -429,7 +453,7 @@ class NativeControls:
             require(item.version == 2 and item.size == C.sizeof(_ExactWindow), "incompatible window record")
             w = item.window
             name = (w.app or b"").decode()
-            if name.casefold() != app.casefold():
+            if app is not None and name.casefold() != app.casefold():
                 return None
             row = dict(app=name, window_id=(w.id or b"").decode(), pid=w.pid, title=(w.title or b"").decode())
             if exact:
@@ -440,7 +464,7 @@ class NativeControls:
                 require(not w.has_bounds or all(math.isfinite(v) for v in w.bounds), "invalid window bounds")
             return row
 
-        return self._list("windows", fetch, (app.encode(), False), count, get, free, decode)
+        return self._list("windows", fetch, (app.encode() if app else None, False), count, get, free, decode)
 
     def controls(self, window, app, *, expected_pid):
         """Return button and checkbox labels from a fresh scoped snapshot, never reusable refs."""

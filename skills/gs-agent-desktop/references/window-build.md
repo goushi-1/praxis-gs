@@ -153,6 +153,12 @@ AdResult ad_gs_series_v1(const struct AdAdapter *adapter, uint32_t root, uint32_
 
 模式 5 避免构造完整控件树和写入引用。UIA 提供方为了确认唯一性仍可能扫描窗口。模式 3 的身份摘要限当前任务使用，不能当作永久定位符或权限凭据。仅适用于已确认是普通文本的控件，拒绝受保护内容、子对象及对象占位符。拒绝或结果不确定时禁止改走其他入口补发。
 
+### 应用与主窗口诊断的构建依据
+
+2C.3a 继续使用本页的 Windows x64 二进制、补丁和许可文件，未替换 DLL。新增绑定 `ad_list_apps` 与 `ad_app_list_count/get/free` 三个列表函数，共新增 4 个直接绑定。对照 ABI 7 的 [AdAppInfo](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/ffi/include/agent_desktop.h#L772-L776)，x64 为 24 字节，字段偏移为 0、8、16。列表存活期间复制字符串，用原列表的释放函数收尾，失败同样释放。精确窗口仍用 v2，显式全局查询按[原接口](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/ffi/include/agent_desktop.h#L2124-L2133)传空指针。
+
+原生应用清单对应[有可列窗口的进程](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/windows/src/system/app_ops.rs#L86-L130)，遵循[可见性筛选](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/windows/src/system/window/window_ops.rs#L10-L19)和[受托管框架归属规则](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/windows/src/system/window/frame_identity.rs)。Python 只补充 [Win32 只读证据](window-inventory.md)，不嵌入新的上游源码，不增加第三方运行依赖。进程快照及查询句柄各自用 `CloseHandle` 释放，枚举回调只在同步调用期间存活。
+
 ## 可选构建
 
 需要 Git、带 Windows SDK 的 MSVC x64 构建工具和 Rust 1.89.0 MSVC 工具链。以下 PowerShell 示例从技能根目录开始，在可信的独立空目录中构建。先将 `$buildRoot` 设为这个目录的绝对路径。在新 PowerShell 会话中执行，环境变量只对当前会话有效。首次构建可能需要联网下载锁定依赖。示例按 LF 检出上游，再按 Windows CRLF 应用补丁。下方两份源码的 SHA-256 对应打补丁后的 CRLF 字节。

@@ -97,7 +97,8 @@ def analyze(skill):
                 if func in ("_bind", "nc._bind"):
                     bindings.add("ad_" + ast.literal_eval(node.args[1]))
     assert bindings <= exports, bindings - exports
-    assert bindings & REQUESTED == {"ad_list_displays", "ad_list_surfaces_exact"}
+    assert bindings & REQUESTED == {"ad_list_displays", "ad_list_surfaces_exact", "ad_list_apps"}
+    assert {"ad_app_list_count", "ad_app_list_get", "ad_app_list_free"} <= bindings
     return dict(sha256=hashlib.sha256(data).hexdigest(), bytes=len(data), exports=len(exports),
                 requested=len(REQUESTED), bound=sorted(bindings), newly_bound=sorted(REQUESTED & bindings))
 
@@ -180,6 +181,13 @@ def exercise(root, scripts, dll, total):
     assert summary["ready"] and summary["abi"]==7 and summary["delivery"]=="not_sent"
     assert invoke("displays","check_desktop",["--list-displays"],0)["displays"]
     assert invoke("absent","check_desktop",["--exact-windows",app],0)["windows"]==[]
+    assert invoke("apps","check_desktop",["--list-apps","--app",app],0)["apps"] == []
+    assert invoke("windows","check_desktop",["--list-windows","--app",app],0)["windows"] == []
+    diagnosis = invoke("diagnosis","check_desktop",["--diagnose-app",app],0)
+    assert diagnosis["status"] == "not_running" and diagnosis["delivery"] == "not_sent"
+    invalid = invoke("invalid_scope","check_desktop",["--diagnose-app","*.exe"],2)
+    assert not invalid["ready"] and invalid["delivery"] == "not_sent"
+    invoke("incomplete_icon","check_desktop",["--diagnose-app",app,"--icon-id","1"],2,no_json=True)
     assert not invoke("wrong_owner","background_controls",group,2)["recheck_before_retry"]
     assert not events and total() == 1, (events, total())
     print(json.dumps(dict(result, python=sys.version.split()[0], cli_found=False, child_processes=total()-1,

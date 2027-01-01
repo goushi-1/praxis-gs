@@ -623,6 +623,7 @@ class DesktopTask:
         self.instances = {}
         self._retired = set()
         self._listed = {}
+        self._inventory_classes = {}
         self._windows = {}
         self._observations = {}
         self._observed_titles = {}
@@ -720,6 +721,23 @@ class DesktopTask:
                     stages={k:describe(v) for k,v in self.spans.items()}, counts=dict(self.counts),
                     failures=dict(self.failures),
                     background_success=self.counts["background_verified"]/tries if tries else None)
+
+    def inventory(self, app=None, *, pid=None, tray=None, titles=False, timeout_ms=5000):
+        """Read current-session process and top-level evidence without changing any window."""
+        from desktop_inventory import inventory
+        self.ready()
+        with self.timed("inventory"):
+            try:
+                return inventory(self, app, pid, tray, titles, timeout_ms)
+            finally:
+                # An inventory is not a UI observation. Revoke stale UI caches
+                # on a handoff, never refresh them or lift an existing pause.
+                for win in self._windows.values():
+                    if win.latest is not None and win.latest._current():
+                        context = win._interaction_context()
+                        if context is None or context != win.latest._context:
+                            self._invalidate_observations()
+                            break
 
     def windows(self, app):
         self.ready()
@@ -839,6 +857,9 @@ class DesktopTask:
         check(len(matches)==1, "exact window changed", "window_changed")
         row, = matches
         check(row["accessible"], "no accessibility evidence", "unavailable")
+        if "inventory_class" in record:
+            from desktop_inventory import require_candidate
+            require_candidate(self, row, record["inventory_class"])
         win = self.window(row["window_id"], row["app"], row["pid"], title=row["title"], depth=depth)
         win._exact = True
         return win

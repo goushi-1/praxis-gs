@@ -4,6 +4,8 @@
 
 ## 从显示器到窗口
 
+如果还无法确定目标 EXE、同名实例或主窗，先用 [`task.inventory()` 及独立诊断命令](window-inventory.md)查找当前会话的进程与顶层窗口。下方的精确列表只包含随包库能列出的窗口。
+
 ```python
 from desktop_task import DesktopTask, TaskError
 
@@ -143,7 +145,7 @@ def exposed(view, root):
 | `ad_screenshot_window_exact` | 否 | 否 | 未验证 |
 | `ad_launch_app_exact` | 否 | 否 | 未验证 |
 | `ad_close_app` | 否 | 否 | 未验证 |
-| `ad_list_apps` | 否 | 否 | 未验证 |
+| `ad_list_apps` | 是 | 是 | 自建同名多进程、隐藏窗口、托盘与无窗对照。搭配 Win32 进程表，不单独判断是否运行。 |
 | `ad_get_clipboard` | 否 | 否 | 未验证 |
 | `ad_set_clipboard` | 否 | 否 | 未验证 |
 | `ad_find_exact` | 否 | 否 | 未验证 |
