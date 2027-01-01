@@ -8,12 +8,12 @@ Praxis GS 是一个可按需安装的 Agent 技能库。每个 Skill 面向一�
 
 | Skill | 调用 | 适用范围 |
 | --- | --- | --- |
-| [gs-Artifex](skills/gs-artifex/SKILL.md) | `$gs-artifex` | 跨媒介创作、工具选择、画面诊断、制作与交付检查 |
+| [gs-Artifex](skills/gs-artifex/SKILL.md) | `$gs-artifex` | 跨媒介创作、工具选择、界面设计评审、画面诊断与交付检查 |
 | [gs-Blender](skills/gs-blender/SKILL.md) | `$gs-blender` | 离线查询 Blender 手册与 Python API，按版本验证场景、节点、动画和插件 |
 | [gs-Code to Video](skills/gs-code-to-video/SKILL.md) | `$gs-code-to-video` | 代码动画、分镜计时、音画同步、渲染与成片检查 |
 | [gs-Lean Code](skills/gs-lean-code/SKILL.md) | `$gs-lean-code` | 代码骨架、命令行设计、精简实现、重构对照与验收 |
 | [gs-Technique Study](skills/gs-technique-study/SKILL.md) | `$gs-technique-study` | 技术调研、案例拆解、技能评估、方案访谈与决策记录 |
-| [gs-Scroll Story](skills/gs-scroll-story/SKILL.md) | `$gs-scroll-story` | 可逆滚动、跨镜定位、文案同步与媒体降级 |
+| [gs-Scroll Story](skills/gs-scroll-story/SKILL.md) | `$gs-scroll-story` | 可逆滚动、跨镜定位、文案同步、阅读位置恢复与媒体降级 |
 | [gs-agent desktop](skills/gs-agent-desktop/SKILL.md) | `$gs-agent-desktop` | Windows 多窗口后台操作、Electron 编辑、画布检查和保存验证 |
 
 ## gs-Blender
@@ -54,6 +54,7 @@ Praxis GS 是一个可按需安装的 Agent 技能库。每个 Skill 面向一�
 
 - `$gs-technique-study 对照已安装版本和发行说明，判断批量导出是否保留同名对象。标出哪些结论只有文档依据。`
 - `$gs-technique-study 比较这两个 Skill 的独立能力、依赖、授权和重复内容，只给建议，不安装。`
+- `$gs-technique-study 这份评测说新版全部通过。核对用例、实际加载的版本和执行记录，判断它能否证明新版有改进。`
 - `$gs-technique-study 分轮访谈，帮我确定模型交付格式。先厘清可编辑的含义，最后整理决策和需要重审的条件。`
 
 [技能入口](skills/gs-technique-study/SKILL.md) · [研究与决策](skills/gs-technique-study/references/decisions.md)
@@ -79,6 +80,7 @@ gs-Artifex 是库中首个发布的 Skill，面向数字艺术与视觉创作。
 在支持 Skill 的客户端选择 gs-Artifex，在 Codex 中可用 `$gs-artifex` 调用。
 
 - `$gs-artifex 为这张双色海报调整图形与文字的层次，保留粗糙的套印效果，给出可编辑的 SVG。`
+- `$gs-artifex 评审这个素材浏览面板，保留现有筛选方式，让用户更容易比较贴图。区分截图能看出的问题和需要实测的部分。`
 - `$gs-artifex 让这组抽象图形按音乐重拍聚散，保留手绘抖动，检查循环衔接。`
 - `$gs-artifex 分析这段三维搭建过程片，说明哪些状态需提前保存，哪些分解动画能在完工后补做。只给方案。`
 - `$gs-artifex 保持这个空间的洁净和冷白色调，查清为什么金属看起来像塑料。先给诊断，不修改。`
@@ -90,7 +92,13 @@ gs-Artifex 是库中首个发布的 Skill，面向数字艺术与视觉创作。
 
 [Skill 入口](skills/gs-artifex/SKILL.md) · [现场制作](skills/gs-artifex/references/live.md) · [尺度与表面](skills/gs-artifex/references/form.md) · [环境分布与光](skills/gs-artifex/references/fields.md) · [三维分解动画](skills/gs-artifex/references/breakdown.md) · [镜头与交付](skills/gs-artifex/references/view.md)
 
-[Three.js 制作与验收](skills/gs-artifex/references/threejs.md) · [着色器迁移](skills/gs-artifex/references/shaders.md)
+[界面设计与评审](skills/gs-artifex/references/interface.md) · [Three.js 制作与验收](skills/gs-artifex/references/threejs.md) · [着色器迁移](skills/gs-artifex/references/shaders.md)
+
+## gs-Scroll Story
+
+- `$gs-scroll-story 滚动到第二章再拉宽窗口，画面没变，侧栏却选中第一章。检查阅读位置、当前项和键盘焦点，缩回窄屏再验证。`
+
+[技能入口](skills/gs-scroll-story/SKILL.md) · [视频定位与降级](skills/gs-scroll-story/references/media.md)
 
 ## 使用 CC Switch 管理多个客户端
 
