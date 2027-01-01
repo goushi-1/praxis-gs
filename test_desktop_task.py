@@ -28,6 +28,7 @@ class Fake:
         self.values = ["old-1","old-2"]
         self.assets = ["asset1","asset2"]
         self.runtime_nodes = {}
+        self.field_ids = {}
         self.fault = None
         self.native = self
 
@@ -54,6 +55,9 @@ class Fake:
         self.active = hwnd
         return True
 
+    def field_id(self, index):
+        return self.field_ids.get(index, "field"+str(index))
+
     def control_identity(self, view, path, remaining):
         # Independent fixture handles. Tests may replace one without changing
         # any visible fields or the fresh snapshot's traversal order.
@@ -66,7 +70,7 @@ class Fake:
         groups = []
         if depth>=4:
             for i,v in enumerate(self.values):
-                n = widget("textfield","Name","field"+str(i),value=v,ref_id=f"@{sid}:e{i+1}",
+                n = widget("textfield","Name",self.field_id(i),value=v,ref_id=f"@{sid}:e{i+1}",
                            available_actions=["SetValue","SetFocus"],states=["focused"])
                 if self.fault=="protected":
                     n["states"]=["password"]
