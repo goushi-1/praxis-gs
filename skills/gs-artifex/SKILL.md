@@ -22,7 +22,7 @@ description: gs-Artifex。面向数字艺术与视觉创作的通用制作技能
 | 可探索世界、引擎内摄影或独立运行包 | **Blender + UE**。在源端维护可编辑资产，在 UE 负责世界装配、运行时材质和交互。已有 UE 任务可只操作 UE。 | 先核一个代表构件在两端的尺度、光照与绑定，按需求在游戏世界或独立包验收。 |
 | 浏览器原生 3D、交互网页或可运行的场景代码 | **Three.js 独立制作**。读 [Three.js 制作与验收](references/threejs.md)。可直接用代码生成完整环境，按需使用现有资产。 | 在目标浏览器实际加载、移动观察、检查画面和报错。无需 Blender、UE 或两者的 MCP。 |
 
-实际编辑 Blender 或 UE 时读[现场制作与 MCP](references/live.md)，默认使用对应 MCP。只连接本次工作涉及的宿主。纯讨论或研究无需启动编辑器。
+实际编辑 Blender 或 UE 时读[现场制作与 MCP](references/live.md)，默认使用对应 MCP。遇到 Blender 中修改器效果丢失、材质变灰或导出混入其他对象时，按[源对象、求值与导出检查](references/live.md#blender)定位。只连接本次工作涉及的宿主。纯讨论或研究无需启动编辑器。
 
 ## 按问题选方法
 

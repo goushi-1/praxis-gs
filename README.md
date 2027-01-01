@@ -10,8 +10,8 @@ Praxis GS 是一个可按需安装的 Agent 技能库。每个 Skill 面向一�
 | --- | --- | --- |
 | [gs-Artifex](skills/gs-artifex/SKILL.md) | `$gs-artifex` | 跨媒介创作、工具选择、画面诊断、制作与交付检查 |
 | [gs-Code to Video](skills/gs-code-to-video/SKILL.md) | `$gs-code-to-video` | 代码动画、分镜计时、音画同步、渲染与成片检查 |
-| [gs-Lean Code](skills/gs-lean-code/SKILL.md) | `$gs-lean-code` | 轻量实现、精简重构、原版行为对照与验收 |
-| [gs-Technique Study](skills/gs-technique-study/SKILL.md) | `$gs-technique-study` | 拆解公开案例，区分实测与推断，用反例检验适用条件 |
+| [gs-Lean Code](skills/gs-lean-code/SKILL.md) | `$gs-lean-code` | 代码骨架、命令行设计、精简实现、重构对照与验收 |
+| [gs-Technique Study](skills/gs-technique-study/SKILL.md) | `$gs-technique-study` | 技术调研、案例拆解、技能评估、方案访谈与决策记录 |
 | [gs-Scroll Story](skills/gs-scroll-story/SKILL.md) | `$gs-scroll-story` | 可逆滚动、跨镜定位、文案同步与媒体降级 |
 | [gs-agent desktop](skills/gs-agent-desktop/SKILL.md) | `$gs-agent-desktop` | Windows 多窗口后台操作、Electron 编辑、画布检查和保存验证 |
 
@@ -22,6 +22,7 @@ Praxis GS 是一个可按需安装的 Agent 技能库。每个 Skill 面向一�
 - `$gs-agent-desktop 列出 7-Zip 的压缩窗口，确认目标后在后台勾选“压缩共享文件”，检查另一个窗口未改变。`
 - `$gs-agent-desktop 核对当前窗口和指定图源中的节点标签及分组，列出图源连线。只读检查。`
 - `$gs-agent-desktop 只读列出同名窗口和画布候选，标记无法核实端点的关系，不发送输入。`
+- `$gs-agent-desktop 界面上还有条目，查询却只看到 12 项。只读区分翻页、读取深度和加载状态。`
 
 随包库来自 [Vercel agent-desktop 1.4.1](https://github.com/vercel-labs/agent-desktop/tree/v1.4.1) 和本仓库补丁，是未签名的独立构建。首次调用时核对 SHA-256 和 ABI。请从可信来源安装。后台操作、局部查询、原生批处理和[任务编排](skills/gs-agent-desktop/references/task-flow.md)可直接使用随包入口。[只读能力查询与分页](skills/gs-agent-desktop/references/read-only.md)支持精确窗口和进程实例核对。默认只读，写入需授权并显式启用。编辑器回读、应用版本与本地文件保存分开核实。
 
@@ -32,8 +33,20 @@ Praxis GS 是一个可按需安装的 Agent 技能库。每个 Skill 面向一�
 根据调用方和保留能力精简实现。用负对照证明检查能发现目标错误，分别报告功能裁剪、同范围缩减和未验证项。可选的 Python 标准库脚本只比较已有 JSON 记录，不运行目标项目。
 
 - `$gs-lean-code 精简这组配置读取函数，保留零值、空字符串和缺键时各自的行为，先证明测试能分辨它们。`
+- `$gs-lean-code 只列这个模块的类和方法签名，标明装饰器、起止行和总行数，省略实现。`
+- `$gs-lean-code 把项目里的导出脚本做成可组合的命令，先设计只读查询和预览，用临时数据验证同名对象不会误改。`
 
-[技能入口](skills/gs-lean-code/SKILL.md) · [行为对照与交付](skills/gs-lean-code/references/verification.md)
+[技能入口](skills/gs-lean-code/SKILL.md) · [代码骨架](skills/gs-lean-code/references/outline.md) · [命令行设计与验收](skills/gs-lean-code/references/cli.md) · [行为对照与交付](skills/gs-lean-code/references/verification.md)
+
+## gs-Technique Study
+
+从可复查的来源追到实际行为，找出能改变建议的关键证据。技术调研、技能评估和方案访谈可分别使用。
+
+- `$gs-technique-study 对照已安装版本和发行说明，判断批量导出是否保留同名对象。标出哪些结论只有文档依据。`
+- `$gs-technique-study 比较这两个 Skill 的独立能力、依赖、授权和重复内容，只给建议，不安装。`
+- `$gs-technique-study 分轮访谈，帮我确定模型交付格式。先厘清可编辑的含义，最后整理决策和需要重审的条件。`
+
+[技能入口](skills/gs-technique-study/SKILL.md) · [研究与决策](skills/gs-technique-study/references/decisions.md)
 
 ## gs-Code to Video
 
@@ -61,6 +74,7 @@ gs-Artifex 是库中首个发布的 Skill，面向数字艺术与视觉创作。
 - `$gs-artifex 保持这个空间的洁净和冷白色调，查清为什么金属看起来像塑料。先给诊断，不修改。`
 - `$gs-artifex 这是一个没有大气的低重力环境。在 Blender 里按已有模型验证接触、散布和尺度，保留可编辑控制。`
 - `$gs-artifex 在 UE 中检查这段移动视角的高光闪烁，区分材质、反射和采样原因。`
+- `$gs-artifex 这个模型导出后变灰了。对照 Blender 源对象、当前帧的求值结果和独立导出物，先找出差异发生在哪一步。`
 - `$gs-artifex 用 Blender 制作可编辑的模块化展厅，在 UE 中检查移动视角下的反射和接缝。`
 - `$gs-artifex 仅用 Three.js 生成可在浏览器中自由探索的空间。提供可重复的随机种子，并检查窄屏画幅与材质细节。`
 

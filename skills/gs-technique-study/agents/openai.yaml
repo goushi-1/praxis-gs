@@ -1,4 +1,4 @@
 interface:
   display_name: "gs-Technique Study"
-  short_description: "从网站行为和源码追踪技术决策，整理带证据、反例与验收方法的研究笔记"
+  short_description: "核对一手证据、拆解机制、比较技术与技能方案，按需访谈并记录决策"
   default_prompt: "用 $gs-technique-study 拆解这些参考项目的关键机制，区分实测与推断，提炼可复查的方法。"
