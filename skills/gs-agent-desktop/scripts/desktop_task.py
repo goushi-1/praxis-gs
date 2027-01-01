@@ -1871,9 +1871,8 @@ class Window:
                 if refresh:
                     before_send()
                     guard()
-                if field_panel is not None:
-                    field_panel._check_record(required=view._limited)
-                if refresh:
+                    if field_panel is not None:
+                        field_panel._check_record(required=view._limited)
                     # Never re-use a pre-hook ref. Re-evaluate *all* target,
                     # ancestor, plain-text and policy preconditions before send.
                     check(view._current() and not t.paused, "preflight changed", "window_changed")
@@ -1899,6 +1898,11 @@ class Window:
                     record._current()
                 else:
                     self._dispatch_identity()
+                # An identical editor slot can switch records during the new
+                # snapshot, field probe or exact-window enumeration. Keep the
+                # early veto and close the interval on the dispatch side too.
+                if field_panel is not None:
+                    field_panel._check_record(required=view._limited)
                 guard("dispatch")
                 check(view._current() and not t.paused, "preflight changed", "window_changed")
                 check(t.write, "task is no longer writable", "permission")

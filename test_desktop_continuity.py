@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from test_desktop_task import d, f
 from test_desktop_receipts import Client
 from test_desktop_direct import Direct
+from test_desktop_dispatch import Q, EDIT as CHANGE, RecycledSlot, series
 
 
 FIELD = dict(role="textfield", id="field0", name="Name")
@@ -213,7 +214,8 @@ class NativeContinuity(unittest.TestCase):
                     with self.assertRaises(d.TaskError) as err:
                         win.perform(where,verb,mode="background",before_send=hook,**req)
                     info = err.exception.info
-                self.assertEqual(count,[1])
+                self.assertEqual(count, [1], None if stable else {
+                    k:info.get(k) for k in ("code", "delivery", "stage", "conflict_reason", "dispatch_started")})
                 if not stable:
                     self.assertEqual((info["code"],info["delivery"],info["dispatch_started"]),
                                      ("window_changed","not_sent",False))
@@ -253,3 +255,116 @@ class NativeContinuity(unittest.TestCase):
 
     def test_stable_full_edit(self):
         self.exercise("text",stable=True)
+
+    def record_change(self, phase):
+        from test_desktop_readonly_review import ExactTitleWindows
+
+        with ExactTitleWindows.pair(self, plain_editor=True) as fixture:
+            task, folder, _, _, pair, a, b, wait, finish = fixture
+            win, peer = (task.attach_exact(pair[x]) for x in (a, b))
+            where = dict(id="122", name="", role="textfield")
+
+            def row():
+                return "fixture", "B" if (folder/"row-switched").exists() else "A"
+
+            panel = series.FieldPanel(win, [where], record_identity=row)
+            name = "snapshot" if phase == "snapshot" else "series"
+            read = getattr(task.backend, name)
+            armed = False
+
+            def hook():
+                nonlocal armed
+                armed = True
+
+            def synchronized(*args, **kwargs):
+                nonlocal armed
+                if armed and (name == "snapshot" or args[1] == 3):
+                    armed = False
+                    (folder/"gate-row").touch()
+                    wait("row-switched")
+                return read(*args, **kwargs)
+
+            with patch.object(task.backend, name, side_effect=synchronized), \
+                    patch.object(task.backend, "send", wraps=task.backend.send) as send, \
+                    patch.object(task.backend, "activate", wraps=task.backend.activate) as activate:
+                with self.assertRaises(d.TaskError) as err:
+                    win.perform(where, "set_value", expected="baseline", value="new", plain=True,
+                                mode="background", field_panel=panel, before_send=hook)
+                info = err.exception.info
+                self.assertEqual((info["code"], info["delivery"], info["dispatch_started"]),
+                                 ("window_changed", "not_sent", False))
+                self.assertEqual(row(), ("fixture", "B"))
+                send.assert_not_called()
+                activate.assert_not_called()
+                self.assertEqual([w.inspect().one(where)["value"] for w in (win, peer)],
+                                 ["baseline", "baseline"])
+                finish()
+                self.assertFalse(list(folder.glob("*.row-edits")) or list(folder.glob("*.edits")))
+
+    def test_record_rebound_during_full_snapshot(self):
+        self.record_change("snapshot")
+
+    def test_record_rebound_during_local_probe(self):
+        self.record_change("field")
+
+
+class BusinessBinding(unittest.TestCase):
+    def setUp(self):
+        self.b = RecycledSlot()
+        self.task = self.enterContext(d.DesktopTask(backend=self.b, write=True))
+        self.win = self.task.window("w-9", "demo.exe", 100)
+        self.panel = series.FieldPanel(self.win, [Q], record_identity=self.b.identity_from_model)
+
+    def exercise(self, obj, name, change, *, code="window_changed"):
+        original = getattr(obj, name)
+        fired = False
+
+        def read(*args, **kwargs):
+            nonlocal fired
+            value = original(*args, **kwargs)
+            if name == "series":
+                self.assertEqual(args[1], 3)
+            if not fired:
+                fired = True
+                change()
+            return value
+
+        def hook():
+            self.enterContext(patch.object(obj, name, side_effect=read))
+
+        def write():
+            return self.win.perform(Q, "set_value", field_panel=self.panel, mode="background",
+                                    before_send=hook, **CHANGE)
+
+        if code is None:
+            result = write()
+            self.assertEqual((result["status"], len(self.b.log)), ("verified", 1))
+            self.assertEqual(self.b.rows, {"A":["new"], "B":["old-1"]})
+        else:
+            with self.assertRaises(d.TaskError) as err:
+                write()
+            info = err.exception.info
+            self.assertEqual((info["code"], info["delivery"], info["dispatch_started"]),
+                             (code, "not_sent", False))
+            self.assertFalse(self.b.log or self.b.sent)
+            self.assertEqual(self.b.rows, {"A":["old-1"], "B":["old-1"]})
+        self.assertTrue(fired)
+
+    def test_change_during_refresh(self):
+        self.exercise(self.b, "snapshot", lambda: self.b.show("B"))
+
+    def test_change_during_local_probe(self):
+        self.exercise(self.b, "series", lambda: self.b.show("B"))
+
+    def test_change_at_document_recheck(self):
+        self.exercise(self.win, "_dispatch_identity", lambda: self.b.show("B"))
+
+    def test_new_document_with_unchanged_row(self):
+        self.exercise(self.b, "series", lambda: setattr(self.b, "document", "another"))
+
+    def test_identity_lost_at_final_read(self):
+        self.exercise(self.win, "_dispatch_identity", lambda: setattr(self.b, "document", None),
+                      code="unavailable")
+
+    def test_stable_binding(self):
+        self.exercise(self.b, "series", lambda: None, code=None)

@@ -126,11 +126,15 @@ class InactiveWindows {
       if (msg == WM_COMMAND && (w.ToInt64() >> 16) == 0x300 &&
           editors.TryGetValue(h, out editor) && editor == l) {
         // EN_CHANGE from our own EDIT. Do not copy the text to a log.
+        File.AppendAllText(site + ".row-edits", File.Exists("row-switched") ? "B\n" : "A\n");
         File.AppendAllText(site + ".edits", GetWindowTextLengthW(editor) + "\n");
       }
       if (msg == WM_COMMAND && (w.ToInt64() >> 16) == 0x300 && l != IntPtr.Zero && l == alternate)
         File.AppendAllText("alternate.edits", "1\n");
       if (msg == WM_TIMER && site == "A" && editors.TryGetValue(h, out editor)) {
+        // Both records have the same editor, value and UIA identity.
+        if (File.Exists("gate-row") && !File.Exists("row-switched"))
+          File.WriteAllText("row-switched", "B");
         if (File.Exists("gate-revise") && !File.Exists("gate-revised") && SetWindowText(editor, "external"))
           File.WriteAllText("gate-revised", "1");
         // Replace only our own control. Preserve the original z-order as well
