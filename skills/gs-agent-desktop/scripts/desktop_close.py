@@ -98,6 +98,14 @@ def close_app(w, mode, authorized, document_state, timeout_ms):
             # The application callback can take time. Revalidate process, window
             # set, title and task gates after it and before entering PostMessage.
             _single(w, watch)
+            # One UIA slot may present another document by the end of the
+            # inventory. Never let that inventory be the last business probe.
+            check(_clean(document_state) == before, "document or revision changed", "window_changed")
+            source = _provider(task)
+            w.verify()
+            check(w.backend.window_title(w.hwnd) == w.title, "document changed", "window_changed")
+            check(source.handles({w.scope[2]}, {w.hwnd}, watch.remaining)
+                  == {w.hwnd: (w.scope[2], w.scope[4])}, "application window set changed", "window_changed")
             check(not exited(), "original process exited", "window_changed")
             watch.remaining()
             if not writing:

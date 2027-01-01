@@ -163,6 +163,8 @@ AdResult ad_gs_series_v1(const struct AdAdapter *adapter, uint32_t root, uint32_
 
 原生应用清单对应[有可列窗口的进程](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/windows/src/system/app_ops.rs#L86-L130)，遵循[可见性筛选](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/windows/src/system/window/window_ops.rs#L10-L19)和[受托管框架归属规则](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/windows/src/system/window/frame_identity.rs)。Python 只补充 [Win32 只读证据](window-inventory.md)，不嵌入新的上游源码，不增加第三方运行依赖。进程快照及查询句柄各自用 `CloseHandle` 释放，枚举回调只在同步调用期间存活。
 
+[正常退出](close-app.md)对照[上游关闭实现](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/windows/src/system/close.rs)。沿用 WM_CLOSE，请求限定为已核实的单个 HWND。随包 ad_close_app 可能向多个窗口发送消息，不用于此入口。Windows 同步句柄保留至核实结束，在所有退出路径释放。未修改 DLL、ABI 或上游源码。
+
 ## 可选构建
 
 需要 Git、带 Windows SDK 的 MSVC x64 构建工具和 Rust 1.89.0 MSVC 工具链。以下 PowerShell 示例从技能根目录开始，在可信的独立空目录中构建。先将 `$buildRoot` 设为这个目录的绝对路径。在新 PowerShell 会话中执行，环境变量只对当前会话有效。首次构建可能需要联网下载锁定依赖。示例按 LF 检出上游，再按 Windows CRLF 应用补丁。下方两份源码的 SHA-256 对应打补丁后的 CRLF 字节。
