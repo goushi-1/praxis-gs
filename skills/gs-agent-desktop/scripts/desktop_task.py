@@ -763,17 +763,14 @@ class DesktopTask:
                 self._invalidate_observations(int(wid[2:]))
             raise
         for wid in watched - listed:
-            self._retired.add(wid)
-            self._retire_action(int(wid[2:]))
+            self._retire_window(int(wid[2:]))
         for row in rows:
             wid = row["window_id"]
             hwnd = int(wid[2:])
             self._note_title(hwnd, row.get("title"))
             bound = self.instances.get(wid)
             if bound and (row["pid"] != bound[2] or row["app"].casefold() != bound[1].casefold()):
-                if hwnd in self._inventory_classes:
-                    self._retired.add(wid)
-                self._retire_action(hwnd)
+                self._owner_changed(hwnd)
         return rows
 
     def _note_title(self, hwnd, observed):
@@ -794,6 +791,23 @@ class DesktopTask:
             if receipt and receipt.field_replaced(scope, fields):
                 receipt.retire()
                 self._invalidate_observations(receipt.window.hwnd)
+
+    def _retire_window(self, hwnd):
+        """Invalidate the handle, not the grants for other windows in this app."""
+        wid = f"w-{hwnd}"
+        self._retired.add(wid)
+        self.grants.difference_update(
+            grant for grant in tuple(self.grants)
+            if grant[0] == "window" and grant[1][0][0] == wid)
+        self._retire_action(hwnd)
+
+    def _owner_changed(self, hwnd):
+        # Inventory-bound aliases must not be resurrected by the numeric ID.
+        # A receipt alone still allows independent inspection after retirement.
+        if hwnd in self._inventory_classes:
+            self._retire_window(hwnd)
+        else:
+            self._retire_action(hwnd)
 
     def _retire_action(self, hwnd):
         """Revoke every alias of this HWND, including a dispatch still unwinding."""
@@ -844,8 +858,11 @@ class DesktopTask:
             check(pid == bound[2] and app.casefold() == bound[1].casefold(),
                   "wrong requested application", "window_changed")
         scope = self.backend.identity(wid, app, pid)
-        if tracked and bound and scope[2:] != bound[2:] and all(scope[2:]):
-            self._retired.add(wid)
+        if tracked and bound:
+            check(all(type(x) is int and x > 0 for x in scope[2:]),
+                  "missing window owner evidence", "unavailable")
+            if scope[2:] != bound[2:]:
+                self._owner_changed(hwnd)
         check(scope[-1] and (not bound or bound == scope), mismatch, "window_changed")
         return scope
 
@@ -1132,9 +1149,18 @@ class Window:
             # A positive mismatch is terminal even if the rest of the snapshot
             # is incomplete. Missing evidence by itself only blocks this read.
             complete = not data.get("identity_unproven")
-            for field, expected in ((data.get("app"), self.scope[1]), (owner.get("id"), self.scope[0]),
-                                    (owner.get("pid", self.scope[2]), self.scope[2]),
-                                    (owner.get("thread_id", self.scope[-1]), self.scope[-1])):
+            # Only attribute a supplied process/thread ID to the requested
+            # window when the observation actually identifies that HWND.
+            for owner_field, expected in (("pid", self.scope[2]), ("thread_id", self.scope[-1])):
+                if owner_field not in owner:
+                    continue  # Optional on snapshots. Live ownership is checked on both sides.
+                actual = owner[owner_field]
+                if type(actual) is not int or not 0 < actual <= 0xffffffff:
+                    complete = False
+                elif actual != expected and owner.get("id") == self.scope[0]:
+                    self.task._owner_changed(self.hwnd)
+                    raise TaskError("window_changed", "snapshot owner mismatch")
+            for field, expected in ((data.get("app"), self.scope[1]), (owner.get("id"), self.scope[0])):
                 if type(field) is type(expected) and field:
                     check(field == expected, "snapshot owner mismatch", "window_changed")
                 else:
@@ -1429,8 +1455,12 @@ class Window:
         def sample():
             try:
                 switched = self.backend.front()!=start
-                changed = (hasattr(self.backend,"target_thread")
-                           and self.backend.target_thread(self.hwnd)!=self.scope[-1])
+                changed = False
+                if hasattr(self.backend,"target_thread"):
+                    thread = self.backend.target_thread(self.hwnd)
+                    if type(thread) is not int or not 0 < thread <= 0xffffffff:
+                        raise ValueError("missing target thread")
+                    changed = thread != self.scope[-1]
                 if changed:
                     # Identity loss is terminal even if another signal was first.
                     first["thread_changed"] = True
@@ -1460,6 +1490,8 @@ class Window:
             # Publish on the owner thread, including when the guarded read
             # raised before the next poll. Do not replace that exception.
             self.task.paused = True
+            if first.get("thread_changed"):
+                self.task._owner_changed(self.hwnd)
             if receipt is not None:
                 receipt.note_conflict(first["signal"], reviewing=reviewing,
                                       thread_changed=first.get("thread_changed",False))
