@@ -7,7 +7,7 @@ import os
 import re
 import time
 
-from desktop_task import TaskError, Windows, _native_error, _timeout, check
+from desktop_task import TaskError, Windows, _creation_stamp, _native_error, _timeout, check
 
 
 class _ProcessEntry(C.Structure):
@@ -206,8 +206,7 @@ def _token(stamp):
 
 
 def _same_token(raw, stamp):
-    match = type(raw) is str and re.fullmatch(r"windows-proc-v1:([0-9]{1,13}):([0-9]{1,7})", raw)
-    return bool(match and int(match[1])*10000000 + int(match[2]) == stamp)
+    return stamp is not None and _creation_stamp(raw) == stamp
 
 
 def _retire(task, hwnd):
@@ -398,6 +397,7 @@ def inventory(task, app, pid, tray, titles, timeout_ms):
                 hwnd = int(r["window_id"][2:])
                 check(hwnd not in exact, "duplicate window", "ambiguous")
                 exact[hwnd] = r
+            task._listed_owner(r)
         budget()
         pairs = source.handles(processes, set(exact) | set(watched), budget)
         budget()

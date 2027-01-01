@@ -509,6 +509,15 @@ def _make_action(verb, value):
     return a
 
 
+def _creation_stamp(token):
+    match = type(token) is str and re.fullmatch(r"windows-proc-v1:([0-9]{1,13}):([0-9]{1,7})", token)
+    if match:
+        stamp = int(match[1])*10000000 + int(match[2])
+        if 0 < stamp <= 0xffffffffffffffff:
+            return stamp
+    return None
+
+
 class _IdentityFailure(TaskError):
     """Keep positive native evidence private even if a later query fails."""
     def __init__(self, error, thread, stamp, replaced):
@@ -723,7 +732,7 @@ class DesktopTask:
             native = getattr(self.backend, "native", None)
             if isinstance(native, nc.NativeControls):
                 check(native._task_owner is None, "adapter already belongs to a task", "permission")
-                native._task_owner = self._control_owner
+                native._task_owner = self
                 self._control_adapter = native
         except BaseException as exc:
             self.__exit__(type(exc), exc, exc.__traceback__)
@@ -811,9 +820,7 @@ class DesktopTask:
             wid = row["window_id"]
             hwnd = int(wid[2:])
             self._note_title(hwnd, row.get("title"))
-            bound = self.instances.get(wid)
-            if bound and (row["pid"] != bound[2] or row["app"].casefold() != bound[1].casefold()):
-                self._owner_changed(hwnd)
+            self._listed_owner(row)
         return rows
 
     def _note_title(self, hwnd, observed):
@@ -843,6 +850,43 @@ class DesktopTask:
             grant for grant in tuple(self.grants)
             if grant[0] == "window" and grant[1][0][0] == wid)
         self._retire_action(hwnd)
+
+    def _listed_owner(self, row):
+        """Record positive evidence, without rejecting an unrelated list entry."""
+        wid = row["window_id"]
+        bound = self.instances.get(wid)
+        if not bound:
+            return
+        pid = row.get("pid")
+        if type(pid) is not int or not 0 < pid <= 0xffffffff:
+            self._invalidate_observations(int(wid[2:]))
+            return
+        app = row.get("app")
+        token = row.get("process_instance")
+        stamp = _creation_stamp(token)
+        if (pid != bound[2] or (type(app) is str and app and app.casefold() != bound[1].casefold())
+                or (stamp is not None and stamp != bound[3])):
+            self._owner_changed(int(wid[2:]))
+
+    def _check_snapshot_owner(self, wid, owner):
+        """Consider optional PID/TID only for the requested HWND, before any later sample."""
+        bound = self.instances.get(wid)
+        if bound is None or type(owner) is not dict or owner.get("id") != wid:
+            return
+        hwnd = int(wid[2:])
+        complete = True
+        for key, expected in (("pid", bound[2]), ("thread_id", bound[4])):
+            if key not in owner:
+                continue
+            actual = owner[key]
+            if type(actual) is not int or not 0 < actual <= 0xffffffff:
+                complete = False
+            elif actual != expected:
+                self._owner_changed(hwnd)
+                raise TaskError("window_changed", "snapshot owner mismatch")
+        if not complete:
+            self._invalidate_observations(hwnd)
+            raise TaskError("unavailable", "incomplete snapshot identity")
 
     def _control_owner(self, wid, pid, dispatch):
         """Consume the exact PID/TID sample used by the adapter. Never resample a failure."""
@@ -962,11 +1006,9 @@ class DesktopTask:
                     wid = row["window_id"]
                     with self._identity_check(int(wid[2:])):
                         scope = self._verified_scope(wid, row["app"], row["pid"])
-                        token = row.get("process_instance")
-                        stamp = type(token) is str and re.fullmatch(r"windows-proc-v1:([0-9]{1,13}):([0-9]{1,7})", token)
-                        check(stamp, "incomplete process identity", "unavailable")
-                        check(int(stamp[1])*10000000 + int(stamp[2]) == scope[3],
-                              "stale window or process", "window_changed")
+                        stamp = _creation_stamp(row.get("process_instance"))
+                        check(stamp is not None, "incomplete process identity", "unavailable")
+                        check(stamp == scope[3], "stale window or process", "window_changed")
                     row["thread_id"] = scope[-1]
                     seen[wid] = scope
                 if selected is None:
@@ -1229,17 +1271,7 @@ class Window:
             # A positive mismatch is terminal even if the rest of the snapshot
             # is incomplete. Missing evidence by itself only blocks this read.
             complete = not data.get("identity_unproven")
-            # Only attribute a supplied process/thread ID to the requested
-            # window when the observation actually identifies that HWND.
-            for owner_field, expected in (("pid", self.scope[2]), ("thread_id", self.scope[-1])):
-                if owner_field not in owner:
-                    continue  # Optional on snapshots. Live ownership is checked on both sides.
-                actual = owner[owner_field]
-                if type(actual) is not int or not 0 < actual <= 0xffffffff:
-                    complete = False
-                elif actual != expected and owner.get("id") == self.scope[0]:
-                    self.task._owner_changed(self.hwnd)
-                    raise TaskError("window_changed", "snapshot owner mismatch")
+            self.task._check_snapshot_owner(self.scope[0], owner)
             for field, expected in ((data.get("app"), self.scope[1]), (owner.get("id"), self.scope[0])):
                 if type(field) is type(expected) and field:
                     check(field == expected, "snapshot owner mismatch", "window_changed")
