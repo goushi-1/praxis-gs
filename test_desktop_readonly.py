@@ -562,6 +562,17 @@ class BundledGroups(unittest.TestCase):
         self.assertFalse(self.group()["recheck_before_retry"])
         self.b._send_control.assert_not_called()
 
+    def test_process_replacement_before_second_group_send(self):
+        def changed(window):
+            if self.guard.call_count == 2:
+                self.b.instance += 1
+        self.guard.side_effect = changed
+        result = self.group()
+        self.assertIn("error", result)
+        self.assertTrue(result["recheck_before_retry"])
+        self.assertEqual(result["results"], ["verify_effect","planned"])
+        self.b._send_control.assert_called_once_with("click","@s1:e1",9,100)
+
     def test_uncertain_first_action_not_retried(self):
         self.b._send_control.side_effect = TimeoutError()
         result = self.group()

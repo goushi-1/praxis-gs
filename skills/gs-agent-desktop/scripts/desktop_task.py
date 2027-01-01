@@ -908,6 +908,12 @@ class DesktopTask:
         if bound and thread != bound[4]:
             self._owner_changed(hwnd)
             raise TaskError("window_changed", "window thread changed")
+        # The HWND/PID/TID sample above is necessary even if the independent
+        # check below succeeds. A frame class or process generation can also
+        # change while *all three* numeric identifiers stay the same.
+        if bound and (dispatch or hwnd in self._inventory_classes):
+            with self._identity_check(hwnd):
+                self._verified_scope(*bound[:3])
         if dispatch:
             check(self.write and not self.paused and not self._unconfirmed_dispatch
                   and not self.counts["save_pending"] and self._pending_recovery is None,
