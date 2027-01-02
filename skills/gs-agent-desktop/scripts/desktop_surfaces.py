@@ -12,12 +12,24 @@ from desktop_task import TaskError, _native_error, check
 _walks = ContextVar("desktop_surface_walks", default=())
 
 
+def _note_child(task, wid):
+    """Reparenting invalidates a top-level anchor, not its process identity."""
+    if wid in task.instances:
+        task._invalidate_observations(int(wid[2:]))
+    for owner, _, children in _walks.get():
+        if owner is task:
+            children.add(wid)
+
+
 @contextmanager
 def _track_children(task, enabled):
     """Keep child evidence private to the active request and its nested readers."""
     first, changed, origins = {}, set(), {}
+    children = set()
 
     def observe(root, rows):
+        if not enabled:
+            return
         if rows is None:
             # A nested caller may handle an interrupted walk. Its incomplete
             # parent evidence still cannot validate the outer hierarchy.
@@ -33,16 +45,19 @@ def _track_children(task, enabled):
                 changed.update((root, previous))
 
     def verify(family, related):
-        if changed.intersection(family):
+        # A nested reader can see one of our top-level frames under an
+        # unrelated root, even when the outer request omitted descendants.
+        docked = {key for key in children.intersection(family) if family[key]["relation"] != "child"}
+        if docked or changed.intersection(family):
+            related.update(int(key[2:]) for key in docked)
             related.update(int(key[2:]) for key, root in origins.items() if root in family)
             raise TaskError("window_changed", "child membership or parent chain changed")
 
-    token = _walks.set((*_walks.get(), (task, observe))) if enabled else None
+    token = _walks.set((*_walks.get(), (task, observe, children)))
     try:
         yield verify
     finally:
-        if token is not None:
-            _walks.reset(token)
+        _walks.reset(token)
 
 
 def _walk(task, source, root, pid, remaining, limit):
@@ -53,14 +68,17 @@ def _walk(task, source, root, pid, remaining, limit):
     finally:
         # Report before the caller filters, hits a limit or releases this walk.
         # Never retain mutable dictionaries from a subsequent provider call.
-        for owner, observe in _walks.get():
+        for owner, observe, _ in _walks.get():
             if owner is task:
                 observe(root, rows)
 
 
 def _children(task, source, root, pid, remaining, limit):
     if not isinstance(source, _Win32):
-        return source.descendants(root, pid, remaining, limit)
+        rows = source.descendants(root, pid, remaining, limit)
+        for row in rows:
+            _note_child(task, row["window_id"])
+        return rows
     user = C.WinDLL("user32", winmode=0x800, use_last_error=True)
     parent = _function(user, "GetAncestor", C.c_void_p, C.c_void_p, C.c_uint32)
     enum = _function(user, "EnumChildWindows", C.c_int, C.c_void_p, source.callback, C.c_ssize_t)
@@ -69,6 +87,9 @@ def _children(task, source, root, pid, remaining, limit):
     @source.callback
     def visit(hwnd, _):
         try:
+            # EnumChildWindows has already identified this HWND as a
+            # descendant. No later property read or cancellation may undo it.
+            _note_child(task, f"w-{hwnd}")
             remaining()
             check(len(result) < limit, "too many child windows", "unavailable")
             (owner, thread), _ = _read_owner(task, source, hwnd)

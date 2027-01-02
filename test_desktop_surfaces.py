@@ -398,6 +398,145 @@ class Ownership(unittest.TestCase):
         self.assertNotIn("w-9",self.task._retired)
         self.w.verify()
 
+    def _dock(self, *, during=1, classify=True, cancel=False):
+        # B and C are distinct top-level windows. The owner tokens of B
+        # stay unchanged even when it becomes a child of A.
+        b = self.b
+        b.hosts[14] = b.hosts[12]
+        b.states[14] = b.states[12].copy()
+        b.dll[14] = dict(b.dll[12], window_id="w-14")
+        b.names[14] = b.names[12]
+        rows = self.task.inventory("demo.exe")["windows"]
+
+        def attach(hwnd, depth):
+            row = next(r for r in rows if r["window_id"] == f"w-{hwnd}")
+            return self.task.attach_exact(row["exact"], depth=depth)
+
+        other = attach(14, 8).inspect()
+        alias, peer = attach(12, 7), attach(12, 16)
+        alias.inspect()
+        alias.inspect(subtree={"id":"g0"})
+        peer.inspect()
+        old = peer.inspect(subtree={"id":"g0"})
+        page = old.page({}, limit=1)["next_cursor"]
+        it = old.iter_query({})
+        next(it)
+        self.assertTrue(page and old._current() and old.one({"id":"field0"})["ref_id"])
+        self.assertTrue(peer._subroots)
+        interrupt = KeyboardInterrupt("stop after observing B")
+        visits = []
+
+        def walk(hwnd, pid, *args):
+            if hwnd != 9:
+                return []
+            visits.append(hwnd)
+            if len(visits) != during:
+                return []
+            if not cancel:
+                return [dict(window_id="w-12", parent_id="w-9", pid=pid, thread_id=8,
+                             class_name="Fixture", visible=True, enabled=True)]
+            # Exercise the real visit callback. GetAncestor succeeds before
+            # the next property read is interrupted, so no row is returned.
+            provider = object.__new__(desktop_surfaces._Win32)
+            provider.owner_thread = Mock(return_value=b.hosts[12])
+            provider.callback = lambda fn: fn
+            provider.class_name = Mock(side_effect=interrupt)
+            parent = Mock(return_value=9)
+            enum = lambda root, fn, data: fn(12, data)
+            with patch.object(desktop_surfaces.C, "WinDLL", create=True), \
+                    patch.object(desktop_surfaces, "_function", side_effect=[parent, enum]):
+                try:
+                    return desktop_surfaces._children(self.task, provider, hwnd, pid, *args)
+                finally:
+                    parent.assert_called_once_with(12, 1)
+                    provider.owner_thread.assert_called_once_with(12)
+
+        b.descendants.side_effect = walk
+        if cancel:
+            with self.assertRaises(KeyboardInterrupt) as err:
+                self.w.owned_surfaces(children=True, classify=classify)
+            self.assertIs(err.exception, interrupt)
+        else:
+            self.reject("window_changed", children=True, classify=classify)
+        self.assertEqual(visits, [9]*during)
+        self.assertFalse(old._current())
+        self.assertIsNone(old.one({"id":"field0"})["ref_id"])
+        for win in (alias, peer):
+            self.assertFalse(win._subroots)
+            self.assertIsNone(win.latest)
+            with self.assertRaises(d.TaskError):
+                win.inspect(subtree={"id":"g0"})
+        with self.assertRaises(d.TaskError):
+            old.page({}, limit=1, cursor=page)
+        with self.assertRaises(d.TaskError):
+            next(it)
+        self.assertTrue(other._current())
+        self.assertFalse(self.task._retired or desktop_surfaces._walks.get())
+        peer.inspect()
+        self.assertTrue(peer.inspect(subtree={"id":"g0"})._current())
+
+    def test_docked_frame_loses_all_aliases(self):
+        self._dock()
+
+    def test_docked_frame_without_classification(self):
+        self._dock(classify=False, during=2)
+
+    def test_docked_frame_during_final_walk(self):
+        self._dock(during=3)
+
+    def test_docked_frame_before_first_callback_cancellation(self):
+        self._dock(cancel=True)
+
+    def test_docked_frame_before_last_callback_cancellation(self):
+        self._dock(during=3, classify=False, cancel=True)
+
+    def _temporary_dock(self, *, outer=True, other=False):
+        # A nested query observes an owned window of the first family
+        # as a child of the second family. There is no second child row
+        # for this HWND after the provider restores the original state.
+        b = self.b
+        rows = self.task.inventory("demo.exe")["windows"]
+        peer = self.task.attach_exact(next(r["exact"] for r in rows if r["window_id"]=="w-12"))
+        moved = 13 if other else 11
+        observed = []
+        handles = b.handles
+
+        def top(*args):
+            return {k:v for k,v in handles(*args).items() if k != moved}
+
+        def children(hwnd, pid, *args):
+            return [] if hwnd != 12 else [
+                dict(window_id=f"w-{moved}", parent_id="w-12", pid=pid, thread_id=8,
+                     class_name="Fixture", visible=True, enabled=True)]
+
+        def classify(pid):
+            if b._surfaces.call_count == 2:
+                with patch.object(b, "handles", side_effect=top), patch.dict(b.dll), \
+                        patch.object(b, "descendants", side_effect=children):
+                    b.dll.pop(moved)
+                    view = peer.owned_surfaces(children=True, classify=False)
+                    observed.extend(r["window_id"] for r in view["items"] if r["relation"] == "child")
+            return self.labels
+
+        b._surfaces.side_effect = classify
+        if other:
+            self.assertEqual(len(self.w.owned_surfaces(children=outer)["items"]), 3)
+            self.assertTrue(self.old._current())
+        else:
+            self.reject("window_changed", children=outer)
+            self.assertFalse(self.old._current())
+        self.assertEqual(observed, [f"w-{moved}"])
+        self.assertFalse(self.task._retired)
+
+    def test_nested_dock_of_owned_frame(self):
+        self._temporary_dock()
+
+    def test_nested_dock_with_top_level_outer_query(self):
+        self._temporary_dock(outer=False)
+
+    def test_nested_dock_outside_requested_family(self):
+        self._temporary_dock(other=True)
+
     def _partial_child(self, first, second, name, parent):
         # Exercise the low-level callback even on simulation-only hosts.
         provider = object.__new__(desktop_surfaces._Win32)
