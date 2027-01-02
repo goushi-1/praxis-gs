@@ -137,8 +137,9 @@ def hover(w, where, point, space, mode, timeout_ms):
     if mode == "read":
         return dict(w.hit_test(where, point=point, space=space, timeout_ms=timeout_ms),
                     status="observed", dispatch_started=False)
+    operation = "hover"
     _state(task)
-    w._approved("hover")
+    w._approved(operation)
     _arguments(w, where, point, space)
 
     def probe(source, budget):
@@ -147,7 +148,7 @@ def hover(w, where, point, space, mode, timeout_ms):
     def recheck(source, result, budget):
         _recheck_point(w, source, result, budget)
 
-    return _move(w, "hover", end, probe, recheck)
+    return _move(w, operation, end, probe, recheck)
 
 
 def _move(w, operation, end, probe, recheck):
@@ -155,8 +156,20 @@ def _move(w, operation, end, probe, recheck):
     source = _provider(task)
     started = False
     stage = operation + "_preflight"
+
+    def confirm_position():
+        # The monitor has joined and its last owner query can block. A
+        # programmatic move or a new capture need not change the input tick.
+        check(_cursor(source, w) == screen, "pointer changed at handoff",
+              "input_conflict", conflict_reason="pointer_changed")
+        _state(task)
+        w._approved(operation)
+        require(first[0][3])
+        check(time.perf_counter() < end, "pointer movement deadline", "timeout")
+
     try:
-        with _physical(source), _fixed_frame(w) as require, w._guard(True) as guard, task.timed(operation):
+        with (_physical(source), _fixed_frame(w) as require,
+              w._guard(True, exit_probe=confirm_position) as guard, task.timed(operation)):
             budget = _Budget(end, guard)
             budget.remaining()
             before = _cursor(source, w)
