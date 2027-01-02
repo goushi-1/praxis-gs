@@ -1379,11 +1379,6 @@ class Window:
         self._editor_sample = None
         self._coverage_context = None
 
-    def screenshot(self, *, authorized=False, timeout_ms=5000):
-        """Read one exact frame into memory, never fall back to the display."""
-        from desktop_capture import screenshot
-        return screenshot(self, authorized, timeout_ms)
-
     def placement(self, *, timeout_ms=3000):
         """Query the current physical outer frame of an inventory-bound main window."""
         from desktop_placement import placement
@@ -1663,6 +1658,11 @@ class Window:
             _backoff(end, delay, last)
             delay = min(.20, delay*1.7)
             self.task.counts["relocations"] += 1
+
+    def screenshot(self, *, authorized=False, timeout_ms=5000):
+        """Read one exact frame into memory, never fall back to the display."""
+        from desktop_capture import screenshot
+        return screenshot(self, authorized, timeout_ms)
 
     def read_plain(self, where):
         """Exact, background-only field query. No persistent refs or writes."""

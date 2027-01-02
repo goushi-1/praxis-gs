@@ -209,8 +209,7 @@ def exercise(root, scripts, dll, total):
         assert task.last_launch() is None and not task.counts["launch_calls"]
         # This unbound object cannot access the host or use an application fallback.
         unbound = d.Window(task, ("w-1", app, 1, 1, 1), 16, "standalone")
-        for key, call in (("capture_missing", unbound.screenshot),
-                          ("frame_missing", unbound.placement),
+        for key, call in (("frame_missing", unbound.placement),
                           ("frame_write", lambda: unbound.window_op("move", x=0, y=0, mode="background"))):
             try:
                 call()
@@ -219,6 +218,14 @@ def exercise(root, scripts, dll, total):
                 cases[key] = error.code
             else:
                 raise AssertionError(key)
+        # Even an explicit capture request needs an independently bound window.
+        try:
+            unbound.screenshot(authorized=True)
+        except d.TaskError as error:
+            assert error.info["delivery"] == "not_sent" and error.code == "unavailable"
+            cases["capture_missing"] = error.code
+        else:
+            raise AssertionError("unbound capture")
     assert not events and total() == 1, (events, total())
     print(json.dumps(dict(result, python=sys.version.split()[0], cli_found=False, child_processes=total()-1,
                           subprocess_or_network_events=events, cases=cases)))
