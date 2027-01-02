@@ -169,6 +169,9 @@ def exercise(root, scripts, dll, total):
     for case in ("missing", "tamper"):
         if case=="tamper":
             dll.write_bytes(blob[:-1]+bytes([blob[-1]^1]))
+        lookup = invoke(case+"_offline_guide","gs_desktop",["--json","skills","get","platform"],0)
+        assert lookup["ok"] and "Windows x64" in lookup["data"]["content"]
+        assert not invoke(case+"_cli_status","gs_desktop",["status"],2)["ok"]
         check = invoke(case,"check_desktop",[],2)
         for name in ("version","status","permissions"):
             failed = invoke(case+"_"+name,"check_desktop",["--"+name],2)
@@ -177,6 +180,13 @@ def exercise(root, scripts, dll, total):
         assert "error" in invoke(case+"_native","native_controls",["--self-test"],2)
         assert not invoke(case+"_group","background_controls",group,2)["recheck_before_retry"]
     dll.write_bytes(blob)
+    for cmd in ("status","version","permissions"):
+        assert invoke("cli_"+cmd,"gs_desktop",[cmd,"--json"],0)["ok"]
+    for cmd in ("list","path"):
+        assert invoke("skills_"+cmd,"gs_desktop",["skills",cmd],0)["ok"]
+    reply = invoke("skills_full","gs_desktop",["--json","skills","get","desktop","--full"],0)
+    assert "references/task-flow.md" in reply["data"]["content"]
+    assert not invoke("skills_bad","gs_desktop",["skills","get","platform","--ref","../SKILL.md"],2)["ok"]
     with patch.dict(os.environ,AGENT_DESKTOP_TRACE="1"):
         assert invoke("policy","check_desktop",[],2)["error"]["code"]=="policy_denied"
     with patch.object(d.Windows, "__enter__", side_effect=TimeoutError()):
