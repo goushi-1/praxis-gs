@@ -717,6 +717,7 @@ class DesktopTask:
         self._retired = set()
         self._listed = {}
         self._inventory_classes = {}
+        self._restore_records = {}
         self._document_tracks = WeakSet()
         self._windows = {}
         self._observations = {}
@@ -822,6 +823,7 @@ class DesktopTask:
         self.grants.clear()
         self._foreground_limits.clear()
         self._document_tracks.clear()
+        self._restore_records.clear()
         if isinstance(self._adapter, nc.NativeControls):
             self._adapter._window_observers.discard(self._note_windows)
         self._adapter = None
@@ -872,6 +874,11 @@ class DesktopTask:
                         if context is None or context != self._observation_contexts.get(win.hwnd):
                             self._invalidate_observations()
                             break
+
+    def restore_minimized(self, record, *, mode="read", timeout_ms=3000):
+        """Only re-open a verified iconic inventory item, without activating it."""
+        from desktop_placement import restore_minimized
+        return restore_minimized(self, record, mode, timeout_ms)
 
     def attach_running(self, executable, *, title, pid=None, process_instance=None,
                        window_id=None, timeout_ms=5000):
@@ -1220,7 +1227,7 @@ class DesktopTask:
         self.ready()
         check(self.write and authorized is True and window.task is self and scope in ("window","app","task")
               and isinstance(actions,(list,tuple,set)) and actions
-              and set(actions)<=FOREGROUND|{"activate"}, "explicit foreground grant required", "permission")
+              and set(actions)<=FOREGROUND|{"activate", "maximize"}, "explicit foreground grant required", "permission")
         window.verify()
         for a in actions:
             grant = (scope, window.grant_key(scope), a)
@@ -1312,7 +1319,7 @@ class Window:
         return placement(self, None, "read", None, None, None, None, timeout_ms)
 
     def window_op(self, operation, *, mode="read", x=None, y=None, width=None, height=None, timeout_ms=3000):
-        """Preview a move/resize, or request one verified background placement."""
+        """Preview or apply a guarded frame or window state change."""
         from desktop_placement import placement
         check(operation is not None, "missing window operation")
         return placement(self, operation, mode, x, y, width, height, timeout_ms)

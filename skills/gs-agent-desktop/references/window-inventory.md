@@ -92,3 +92,7 @@ def inspect_chosen(exe, pid, chosen_id, document_title):
 | 精确附加 | 对可核验的候选复用[只读查询](read-only.md)，重新校验后才能检查控件 | 清单本身只读。另见[授权启动、单实例转交及重定位](application-lifecycle.md) |
 
 参阅[构建与来源](window-build.md)。本阶段未在用户实际应用上执行交互。
+
+## 最小化窗口的独立凭据
+
+按应用查找时，最小化窗口若同时具备可核验的窗口、标题、所属线程、类别及进程创建实例，可出现 `restore`。这类窗口仍不是普通候选，不提供 `exact`。只能按[窗口状态说明](window-placement.md)在当前任务内重新核验后显式还原。全局省略标题的查询不返回该凭据。应用只在托盘运行或隐藏时不套用本流程。

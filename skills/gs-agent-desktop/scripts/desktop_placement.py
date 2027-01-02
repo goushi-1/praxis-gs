@@ -4,13 +4,13 @@ import ctypes as C
 import time
 
 import native_controls as nc
-from desktop_inventory import _Win32, _condition, _function, _provider, _read_owner, _require_main
+from desktop_inventory import _Win32, _condition, _function, _provider, _read_owner, _require_main, _same_token
 from desktop_lifecycle import _Watch, _state
 from desktop_task import TaskError, _box, _exclusive, _native_error, check
 
 
 class _WindowOp(C.Structure):
-    # Upstream 1.4.1 AdWindowOp by value. Only frame operations are background-safe.
+    # Upstream 1.4.1 AdWindowOp by value. Only frame operations are background-safe here.
     _fields_ = [("kind", C.c_int32), ("width", C.c_double), ("height", C.c_double),
                 ("x", C.c_double), ("y", C.c_double)]
 
@@ -48,7 +48,7 @@ def _rect(raw):
     return tuple(map(int, box))
 
 
-def _evidence(w, source, watch):
+def _evidence(w, source, watch, *, allow_maximized=False):
     """Verify DLL identity, OS ownership, usability and independent geometry together."""
     task = w.task
     with _require_main(task, w.hwnd) as frames:
@@ -65,7 +65,8 @@ def _evidence(w, source, watch):
         area = _rect(area)
         check(area == _rect(row["bounds"]), "window moved during observation", "window_changed")
         _, facts = _read_owner(task, source, w.hwnd, details=True)
-        check(not _condition(facts) and normal is True, "require a normal, enabled main window", "unavailable")
+        check(not _condition(facts) and (normal is True or (allow_maximized and normal is False)),
+              "require a usable main window", "unavailable")
         check(w.backend.window_title(w.hwnd) == w.title, "document changed", "window_changed")
         w.verify()
         watch.remaining()
@@ -73,7 +74,7 @@ def _evidence(w, source, watch):
         # after _frame. A later match cannot erase a conflicting sample.
         if frames and frames != {area}:
             task._invalidate_observations(w.hwnd)
-            verifying = watch.stage == "placement_verify"
+            verifying = getattr(watch, "stage", None) == "placement_verify"
             reason = "inconsistent_frame"
             if verifying:
                 # Distinguish an ongoing rollback from transient movement
@@ -84,7 +85,7 @@ def _evidence(w, source, watch):
                     reason = "frame_changed"
             raise TaskError("verification_failed" if verifying else "unavailable",
                             "frame changed during window verification", evidence=reason)
-        return row, area
+        return row, area, normal
 
 
 def _displays(w):
@@ -162,8 +163,13 @@ def _prepare(native, row, op, goal):
                         row["pid"], (C.c_double * 4)(*row["bounds"]), True, row["focused"])
     exact = nc._ExactWindow(2, C.sizeof(nc._ExactWindow), record,
                             row["process_instance"].encode(), True)
-    request = (_WindowOp(1, x=goal[0], y=goal[1]) if op == "move"
-               else _WindowOp(0, width=goal[2], height=goal[3]))
+    if op == "move":
+        request = _WindowOp(1, x=goal[0], y=goal[1])
+    elif op == "resize":
+        request = _WindowOp(0, width=goal[2], height=goal[3])
+    else:
+        check(op == "maximize", "invalid native operation")
+        request = _WindowOp(3)
 
     def send():
         rc = call(native.handle, C.byref(exact), request)
@@ -172,39 +178,139 @@ def _prepare(native, row, op, goal):
     return send
 
 
-def _confirm(w, source, watch, screens, goal):
-    """The DLL allows placement tolerance. Require two exact OS/ABI observations."""
+def restore_minimized(task, record, mode, timeout_ms):
+    """Accept a restore-only inventory record, never expose an actionable minimized alias."""
+    from desktop_task import Window
+    task.ready()
+    check(type(record) is dict and type(record.get("window_id")) is str,
+          "expected a minimized inventory record")
+    scope = task.instances.get(record["window_id"])
+    check(scope and task._restore_records.get(record["window_id"]) == record
+          and type(record.get("pid")) is int and type(record.get("thread_id")) is int
+          and type(record.get("title")) is str and record["title"]
+          and (record.get("app"), record.get("pid"), record.get("thread_id")) == (scope[1], scope[2], scope[4])
+          and _same_token(record.get("process_instance"), scope[3])
+          and record.get("inventory_class") == task._inventory_classes.get(int(scope[0][2:])),
+          "stale restore record", "window_changed")
+    target = Window(task, scope, 16, record["title"])
+    return placement(target, "restore", mode, None, None, None, None, timeout_ms, iconic=dict(record))
+
+
+def _state_sample(w, source, watch, *, awaiting=None):
+    """Iconic HWNDs can disappear from the ABI list without leaving the session."""
+    with _require_main(w.task, w.hwnd, allowed=(None, "minimized")):
+        watch.remaining()
+        w.verify()
+        _, facts = _read_owner(w.task, source, w.hwnd, details=True)
+        if (awaiting == "minimized" and not facts["minimized"]
+                or awaiting == "restored" and facts["minimized"]):
+            # ShowWindowAsync may complete between the OS state read and the
+            # second, slower ABI list. A pre-transition state is never a sample
+            # of the effect. Avoid asking for normal bounds while it minimizes.
+            check(_condition(facts) in (None, "minimized") and facts["enabled"],
+                  "window unavailable during transition", "unavailable")
+            title = w.backend.window_title(w.hwnd)
+            w.task._note_title(w.hwnd, title)
+            check(title == w.title, "document changed during transition", "window_changed")
+            w.verify()
+            watch.remaining()
+            return None, None
+        if not facts["minimized"]:
+            row, _, normal = _evidence(w, source, watch, allow_maximized=True)
+            return row, "normal" if normal else "maximized"
+        check(_condition(facts) == "minimized" and facts["enabled"],
+              "unusable iconic window", "unavailable")
+        title = w.backend.window_title(w.hwnd)
+        w.task._note_title(w.hwnd, title)
+        check(title == w.title, "iconic document changed", "window_changed")
+        _, after = _read_owner(w.task, source, w.hwnd, details=True)
+        check(after == facts, "iconic window changed", "window_changed")
+        with _require_main(w.task, w.hwnd, allowed=("minimized",)):
+            w.verify()
+        watch.remaining()
+        return None, "minimized"
+
+
+def _show_goal(op, state):
+    if op == "restore":
+        # A minimized maximized window can return to the maximized state.
+        return "restored" if state=="minimized" else "normal"
+    if op == "maximize":
+        check(state != "minimized", "restore the target before maximizing", "policy_denied")
+        return "maximized"
+    check(op == "minimize", "invalid state change")
+    return "minimized"
+
+
+def _allow_state(w, watch, op):
+    foreground = watch.front == w.hwnd
+    if op == "maximize":
+        w._approved(op)
+        check(foreground, "maximize requires the authorized active window", "policy_denied")
+    elif op in ("minimize", "restore"):
+        check(not foreground, "background state changes need an inactive target", "policy_denied")
+
+
+def _prepare_show(w, op):
+    check(op in ("minimize","restore"), "invalid no-activation command")
+    native = w.backend.native
+    check(isinstance(native, nc.NativeControls) and native.path == nc.BUNDLED_DLL,
+          "require the bundled Windows task", "unsupported")
+    native._ready()
+    user = C.WinDLL("user32", winmode=0x800, use_last_error=True)
+    show = _function(user, "ShowWindowAsync", C.c_int, C.c_void_p, C.c_int)
+    # ad_window_op_exact uses headed policy. Never request SW_MINIMIZE
+    # (which chooses a new foreground) or SW_RESTORE in a background task.
+    command = 7 if op == "minimize" else 4  # SW_SHOWMINNOACTIVE / SW_SHOWNOACTIVATE
+    hwnd = w.hwnd
+
+    def send():
+        if not show(hwnd, command):
+            raise C.WinError(C.get_last_error())
+
+    return send
+
+
+def _confirm(w, source, watch, screens, goal, showing):
+    """Require two matching independent samples, not just a successful native return."""
     watch.stage = "placement_verify"
-    due = None
+    due = verified = None
     while True:
         # Bound the whole second observation from below. A slow owner/title
         # check after the rectangle was read cannot age that rectangle into
         # a fresh sample. Still reject every rollback observed in the gap.
         started = time.perf_counter()
         check(_displays(w) == screens, "display layout changed", "window_changed")
-        _, area = _evidence(w, source, watch)
+        if showing:
+            _, observed = _state_sample(w, source, watch, awaiting=goal if due is None else None)
+        else:
+            _, observed, _ = _evidence(w, source, watch)
         check(_displays(w) == screens, "display layout changed", "window_changed")
         watch.remaining()
         if due is None:
-            if area == goal:
+            if observed == goal or (goal == "restored" and observed in ("normal","maximized")):
+                verified = observed
                 due = time.perf_counter() + .130
         else:
-            check(area == goal, "placement rolled back", "verification_failed")
+            check(observed == verified, "placement rolled back", "verification_failed")
             if started >= due:
-                return
+                return verified
         delay = .025 if due is None else min(.025, due - time.perf_counter())
         if delay > 0:
             watch.wait(delay)
 
 
-def placement(w, op, mode, x, y, width, height, timeout_ms):
+def placement(w, op, mode, x, y, width, height, timeout_ms, *, iconic=None):
     task = w.task
     watch = _Watch(task, timeout_ms)
-    writing = mode == "background"
-    check(type(mode) is str and mode in ("read", "background")
-          and (type(op) is str and op in ("move", "resize") or op is None and not writing),
-          "expected a frame operation in read or background mode")
-    check(w._exact and w.hwnd in task._inventory_classes and w.title,
+    check(type(mode) is str and (op is None or type(op) is str), "invalid operation")
+    showing = op in ("minimize", "maximize", "restore")
+    writing = mode != "read"
+    route = "foreground" if op == "maximize" else "background"
+    check(mode in ("read",route) and (showing or op in ("move","resize") or op is None and not writing),
+          "invalid operation or route", "policy_denied" if showing else "not_sent")
+    check(not showing or x is y is width is height is None, "state changes do not take coordinates")
+    check((w._exact or iconic) and w.hwnd in task._inventory_classes and w.title,
           "bind an exact inventory candidate first", "unavailable")
     if writing:
         _state(task)
@@ -214,35 +320,52 @@ def placement(w, op, mode, x, y, width, height, timeout_ms):
             source = _provider(task)
             with _physical(source):
                 screens = _displays(w)
-                row, before = _evidence(w, source, watch)
+                if showing:
+                    row, before = _state_sample(w, source, watch)
+                    check(not iconic or before == "minimized", "stale minimized record", "window_changed")
+                    goal = _show_goal(op, before)
+                else:
+                    row, before, _ = _evidence(w, source, watch)
+                    goal = _target(op, before, x, y, width, height, screens) if op else None
                 check(_displays(w) == screens, "display layout changed", "window_changed")
                 report = dict(operation=op, window_id=w.scope[0], before=before, status="observed",
                               delivery="not_sent", dispatch_started=False)
                 if op is None:
                     return report
-                goal = _target(op, before, x, y, width, height, screens)
-                grid = _grid(source, w.hwnd, op, before, goal, screens)
-                watch.remaining()
-                report.update(target=goal, status="planned")
+                if not showing:
+                    grid = _grid(source, w.hwnd, op, before, goal, screens)
+                    watch.remaining()
+                report.update(target=goal, status="planned", route=route)
                 if not writing:
                     return report
                 _state(task)
                 if goal == before:
                     report["status"] = "already"
                     return report
-                invoke = _prepare(task.backend.native, row, op, goal)
+                _allow_state(w, watch, op)
+                invoke = (_prepare_show(w, op) if op in ("minimize","restore")
+                          else _prepare(task.backend.native, row, op, goal))
                 task._invalidate_observations()
                 watch.stage = "placement_dispatch"
                 check(_displays(w) == screens, "display layout changed", "window_changed")
-                check(_grid(source, w.hwnd, op, before, goal, screens) == grid,
-                      "target DPI changed before dispatch", "window_changed")
-                _, current = _evidence(w, source, watch)
+                if showing:
+                    _, current = _state_sample(w, source, watch)
+                else:
+                    check(_grid(source, w.hwnd, op, before, goal, screens) == grid,
+                          "target DPI changed before dispatch", "window_changed")
+                    _, current, _ = _evidence(w, source, watch)
                 check(current == before, "placement changed before dispatch", "window_changed")
                 # A native list and its owner/title checks can block. Keep the
                 # original request and revalidate its inputs on the far side.
                 check(_displays(w) == screens, "display layout changed", "window_changed")
-                check(_window_dpi(source, w.hwnd) == grid,
-                      "target DPI changed before dispatch", "window_changed")
+                if not showing:
+                    check(_window_dpi(source, w.hwnd) == grid,
+                          "target DPI changed before dispatch", "window_changed")
+                _allow_state(w, watch, op)
+                if iconic:
+                    check(task._restore_records.get(w.scope[0]) == iconic,
+                          "restore record expired", "window_changed")
+                task._restore_records.pop(w.scope[0], None)
                 watch.remaining()
                 _state(task)
                 entered = True
@@ -252,10 +375,10 @@ def placement(w, op, mode, x, y, width, height, timeout_ms):
                     # Only this call's own disposition can prove non-delivery.
                     refused = native_error.disposition == (1, 1)
                     raise
-                _confirm(w, source, watch, screens, goal)
+                after = _confirm(w, source, watch, screens, goal, showing)
                 _state(task)
                 watch.remaining()
-        report.update(status="verified", delivery="confirmed", dispatch_started=True, after=goal)
+        report.update(status="verified", delivery="confirmed", dispatch_started=True, after=after)
         return report
     except BaseException as exc:
         uncertain = entered and not refused
