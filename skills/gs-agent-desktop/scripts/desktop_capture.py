@@ -190,9 +190,12 @@ def _ordered(task):
     return rows
 
 
-def _read_display(task, display, expected, watch):
+def _read_display(task, display, expected, watch, *, layout=None):
     rows = _ordered(task)
-    check(expected in rows, "recheck the selected display", "window_changed")
+    # A mosaic authorizes a specific *ordered* topology. Two matching
+    # samples from another layout cannot authorize an intermediate grab.
+    check(layout is None or rows == layout, "display inventory changed", "window_changed")
+    check(expected == _display(display) and expected in rows, "recheck the selected display", "window_changed")
     target = _Screen(0, rows.index(expected))
     watch.remaining()
     watch.stage = "display_capture"

@@ -154,7 +154,7 @@ def desktop(task, displays, authorized, timeout_ms):
                 watch.remaining()
                 check(tuple(map(_display, displays)) == _ordered(task) == expected,
                       "display inventory changed", "window_changed")
-                frame = _read_display(task, record, current, watch)
+                frame = _read_display(task, record, current, watch, layout=expected)
                 x,y,w,h = frame.bounds
                 _blit(frame, (0,0,w,h), pixels, width, (x-x0,y-y0), watch.remaining)
             png = _encode(pixels, width, height, watch.remaining)
