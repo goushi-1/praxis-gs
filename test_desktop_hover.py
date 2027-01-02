@@ -172,6 +172,45 @@ class Hover(unittest.TestCase):
     def test_late_owner_read_cannot_confirm_hover(self):
         self._late_guard_read(True)
 
+    def test_drift_without_input_tick_during_final_projection(self):
+        self.allow()
+        observations = []
+        def hit(*args):
+            if self.b.pointer_state.call_count >= 2 and not self.b.pointer_move.called:
+                observations.append(self.cursor)
+                self.cursor = (-459, 63)
+            return ("inside_window", (421, (100, 8)))
+        self.b.point_hit.side_effect = hit
+        self.reject("input_conflict")
+        self.assertTrue(observations and self.task.paused)
+        self.assertFalse(self.task._unconfirmed_dispatch)
+        self.assertEqual(self.cursor, (-459, 63))
+
+    def test_busy_at_end_of_preflight_keeps_authorization_separate(self):
+        self.allow()
+        def pointer(*args):
+            if self.b.point_hit.call_count >= 3 and not self.b.pointer_move.called:
+                raise d.TaskError("input_conflict", "pointer captured")
+            return self.cursor
+        self.b.pointer_state.side_effect = pointer
+        self.reject("input_conflict")
+        self.assertTrue(self.task.paused)
+
+    def test_last_pointer_check_cannot_renew_budget(self):
+        self.allow()
+        now = [2.0]
+        def pointer(*args):
+            if self.b.point_hit.call_count >= 3 and not self.b.pointer_move.called:
+                now[0] += 0.012
+            return self.cursor
+        self.b.pointer_state.side_effect = pointer
+        # If the unsafe implementation sends first, still advance the mock
+        # deadline. The delivery and zero-send assertions must then fail.
+        def clock():
+            return now[0] + (0.012 if self.b.pointer_move.called else 0)
+        with patch.object(hover.time, "perf_counter", side_effect=clock):
+            self.reject("timeout", timeout_ms=10)
+
     def test_user_intervened_before_dispatch(self):
         self.allow()
         self.b.pointer_state.side_effect = [self.origin, (-457,64)]
@@ -256,8 +295,16 @@ class Hover(unittest.TestCase):
 
     def test_position_rollback(self):
         self.allow()
-        self.b.pointer_state.side_effect = [self.origin, self.origin, self.expected, self.expected, self.origin]
+        seen = []
+        def after_move(*args):
+            if not self.b.pointer_move.called:
+                return self.origin
+            value = self.expected if len(seen) < 2 else self.origin
+            seen.append(value)
+            return value
+        self.b.pointer_state.side_effect = after_move
         self.reject("verification_failed", True)
+        self.assertEqual(seen, [self.expected, self.expected, self.origin])
 
     def test_unverified_target_after_move(self):
         self.allow()

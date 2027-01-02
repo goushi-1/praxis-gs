@@ -121,6 +121,10 @@ def hover(w, where, point, space, mode, timeout_ms):
             _recheck_point(w, source, second, budget)
             guard("dispatch")
             budget.remaining()
+            # A blocking element/owner probe can outlive a pointer change
+            # which does not advance GetLastInputInfo.
+            check(before == _cursor(source, w), "pointer moved", "input_conflict", conflict_reason="pointer_changed")
+            check(time.perf_counter() < end, "hover deadline", "timeout")
             w._approved("hover")
             _state(task)
             require(first[0][3])
