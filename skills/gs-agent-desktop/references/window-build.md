@@ -67,6 +67,12 @@ AdResult ad_gs_set_mixed_v1(const struct AdAdapter *adapter, const char *ref_id,
 
 不切前台、不移动鼠标、不模拟按键。应用处理通知时仍可能主动弹窗或激活，操作期间要监测前台事件。未知、超时或部分完成均先核对实际结果，不回滚或再点一次。同编号同名控件和自绘滚动区域须使用下方独立入口。禁用或身份不明时停止。其他摘要的自建库、官方 DLL 和批处理脚本沿用 Python 的保守检查。
 
+### 列表项可见性
+
+[上游 Windows 角色映射](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/windows/src/tree/roles.rs)把 ListItem 记为 `option`，并根据 Selection 模式区分 `listbox` 与 `list`。写入仍需核实 UIA ListItem 和直接的 List 父级。
+
+继续使用 ABI 7 的引用动作 13 和[上游 ScrollTo](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/windows/src/actions/scroll_into_view.rs)。[节点序列化](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/core/src/tree/node_presentation.rs)允许省略空状态列表。对屏外列表项使用系统 UI Automation 的 GetCurrentPropertyValueEx，忽略默认值，独立核验 IsOffscreen 与 VirtualizedItem 模式标记。仅当 [CheckNotSupported](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomation-checknotsupported) 核实了 WPF 可返回的系统保留值，才允许缺少 VirtualizedItem 可用性布尔值。仍需 [GetCurrentPattern](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationelement-getcurrentpattern) 成功确认无 VirtualizedItem 接口，且 ScrollItem 标记与可读取的模式接口均存在。IsOffscreen 必须为显式布尔值。按 Windows SDK UIAutomationClient.h 校验类型与祖先，释放临时 VARIANT 和模式接口。保留窗口、输入、权限、时间及回执保护。DLL、构建与许可证保持原样。
+
 ### 明确指定的子窗口和自绘区域
 
 ```c

@@ -25,6 +25,8 @@ python -I -B scripts/native_controls.py --app Demo.exe --window-id w-123 --pid 4
 
 ## 多步任务与节点编辑
 
+对文档中有唯一 ID、完整父链及可靠屏外标记的列表项，可以先用 [win.scroll_to](references/task-flow.md#后台滚动到列表项) 预览。后台请求必须在同一列表内证实目标已进入可见区域，不能用滚轮或焦点切换补发。
+
 应用内翻页和功能键可用 [win.press](references/task-flow.md#应用内翻页与功能键) 预览。实际输入需要明确的前台授权、当前焦点和可核验的预期效果。切勿用按键代替未获授权的关闭、删除、发送或生成操作。
 
 按键、展开或清空后需要确认效果时，先读[动作回执与暂停恢复](references/task-flow.md#动作回执与暂停恢复)。对已授权的单项操作可用 `perform(..., expect=...)` 声明同窗可见结果。发生中断先看 `task.inspect_interruption()`，分开判断是否进入派发、是否送达、界面效果和用户接管。原生跳过且目标已满足时禁止补发。只读复核不会重发或解除暂停。送达未知、身份失效、未决断点或未获交还时都不能继续。

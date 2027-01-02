@@ -452,3 +452,18 @@ result = win.press(field, "ctrl+pagedown", mode="foreground",
 新增 PageUp、PageDown 和 F1 至 F12 中原先缺少的功能键。F2 保留原有路径。新增键在发送前复查整窗、唯一焦点节点、控件及祖先、GUI 线程输入状态和效果前提。目标消失、身份不明、用户接管、已有菜单或拖拽时停止。拒绝 Alt+F4、Ctrl+F4 及其修饰键扩展。Delete、Backspace、持续按下、全局快捷键和任意按键序列不在本入口的支持范围。超时或送达不明先核实，禁止重放。
 
 键名按 [上游 Windows 键位映射](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/windows/src/input/keyboard/keyboard_map.rs) 对照。继续使用随包 ABI 7，未新增外部依赖。本次键盘发送仅用模拟后端验证，实机物理输入和各应用快捷键的效果尚待验证。
+
+### 后台滚动到列表项
+
+在已核实窗口实例和文档标题的任务中，使用列表项的 AutomationId 和快照里实际的角色。Windows 适配器将 UIA ListItem 映射为 `option`，父列表对应 `list` 或 `listbox`。仅有相同的角色名不足以授权操作。先读取目标，不使用旧快照引用。成功只表示目标进入列表可见区域，不表示选中、打开或保存。
+
+```python
+row = {"id": item_id, "role": "option"}
+preview = win.scroll_to(row)
+# 仅在任务已授权滚动这个列表时执行一次
+receipt = win.scroll_to(row, mode="background")
+```
+
+`perform(row, "scroll_to", mode="background", expect={"visible": True})` 使用相同验收。能力查询只读，不承诺系统一定提供运行时证据。写前独立查两次新鲜整窗视图，核对界面自动化列表项与父链。要求全局唯一、未受保护、非虚拟化且有 ScrollTo 能力。允许目标项本身在屏外，若父列表被隐藏、折叠、禁用或裁剪，仍会拒绝。树项和普通点击不享有此例外。已核实处于列表内部时不派发。
+
+一次后台请求后，在原时限内用两次相隔至少 130 毫秒的新观察复核同一实例、屏外读数及矩形包含关系。缺少可核实的控件实例、状态或几何证据时不能确认成功。发生接管或回滚即暂停。送达未知不能通过界面读数补足，不自动重试，不转前台。已确认送达的交还沿用任务回执规则。旧回调入口不允许操作屏外项。

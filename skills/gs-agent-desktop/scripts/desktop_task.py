@@ -142,6 +142,40 @@ def _inside(box, area):
     return a <= x and b <= y and x+w <= a+u and y+h <= b+v
 
 
+# The Windows adapter projects UIA ListItem as option, and a selectable
+# List as listbox. A projected role alone never proves a UIA control type.
+_LIST_ROWS = ("option", "listitem", "list_item")
+
+
+def _list_viewport(view, path, node):
+    """Check both the exposed state and the clipping ancestors of a semantic list row."""
+    view._require_global()
+    check(view.root is None and not view.partial and len(path) >= 2
+          and node["role"] in _LIST_ROWS and node["parent_role"] in ("list", "listbox")
+          and node["id_kind"] == "automation_id" and node["id"] == node["automation_id"]
+          and node["id"] and view._find({"id":node["id"]}) == (path,)
+          and "ScrollTo" in node["actions"], "unproven list row", "unavailable")
+    chain = [view._nodes[path[:i]] for i in range(len(path)+1)]
+    check(path not in view._redacted and not any(_protected(n) for n in chain),
+          "protected list item", "permission")
+    for index, current in enumerate(chain):
+        flags = current.get("states", [])
+        check(type(flags) is list and all(type(v) is str for v in flags)
+              and not {"disabled","hidden","collapsed","haspopup"}.intersection(flags)
+              and (index == len(path) or "offscreen" not in flags),
+              "unusable list or item", "unavailable")
+    # ABI 7 omits empty state vectors. Absence cannot prove visibility.
+    # A successful write also requires the independent UIA read in Receipt.
+    viewport = _box(chain[-2].get("bounds"))
+    frame = _box(chain[0].get("bounds"))
+    check(_inside(viewport, frame), "missing or clipped list bounds", "unavailable")
+    if "offscreen" in node["states"]:
+        check(not _inside(node["bounds"], viewport), "contradictory item geometry", "unavailable")
+        return False
+    return (node["visible"] and _inside(node["bounds"], viewport)
+            and all(_inside(node["bounds"], _box(parent.get("bounds"))) for parent in chain[:-2]))
+
+
 def _protected(node):
     return bool(set(node.get("states", ())) & {"password", "protected", "sensitive"}
                 or node.get("is_password") or node.get("role") in ("password", "password_field"))
@@ -668,6 +702,11 @@ class Windows:
 
     def snapshot(self, hwnd, depth, root, ms):
         return self.native._read("snapshot", self.observe, hwnd, depth, root.encode() if root else None, ms)
+
+    def list_identity(self, view, path, remaining):
+        item = view._values(path)
+        return runtime_chain(int(view.scope[0][2:]), view.scope[2], item["automation_id"],
+                             item["name"], remaining, list_offscreen="offscreen" in item["states"])
 
     def control_identity(self, view, path, remaining):
         node = view._values(path)
@@ -1433,7 +1472,8 @@ class Window:
     @contextmanager
     def _watch(self, headed, receipt=None, *, reviewing=False):
         self.verify()
-        monitor_input = headed or reviewing or (receipt is not None and (receipt.clearing or receipt.toggle is not None))
+        monitor_input = headed or reviewing or (receipt is not None and (
+            receipt.clearing or receipt.toggle is not None or receipt.verb == "scroll_to"))
         try:
             tick = self.backend.input_tick() if monitor_input else None
             if monitor_input and type(tick) is not int:
@@ -1603,6 +1643,15 @@ class Window:
         except (ValueError, OSError, C.ArgumentError) as exc:
             raise TaskError(_native_error(exc),"capability batch could not be verified") from exc
 
+    def scroll_to(self, where, *, mode="read", timeout_ms=3000):
+        """Bring one uniquely identified list item into view without activating its window."""
+        return self.perform(where, "scroll_to", mode=mode, timeout_ms=timeout_ms)
+
+    def _revealable(self, where):
+        return bool(self.title and set(where) in ({"id", "role"}, {"id", "role", "name"})
+                    and where["id"] and where["role"] in _LIST_ROWS
+                    and callable(getattr(self.backend, "list_identity", None)))
+
     def _key_target(self, where):
         View._validate(where)
         check(self.title and set(where) in ({"id","role"}, {"id","role","name"})
@@ -1699,7 +1748,7 @@ class Window:
                 view = batch
                 _make_action(verb, value)
                 _, node, _ = self._resolve(view, where, verb, value, expected, plain,
-                                           clearing=clearing, flipping=flipping)
+                                           clearing=clearing, flipping=flipping, reveal=True)
             if mode == "read":
                 return result("planned", "preview_only")
             if batch is None:
@@ -1708,12 +1757,17 @@ class Window:
             else:
                 front = view._context[0]
             ready = bool(front) and (front == self.hwnd) == (mode == "foreground")
+            semantic_scroll = verb == "scroll_to" and self._revealable(where)
+            if semantic_scroll and (mode != "background" or plain or expected is not None):
+                return result("policy_denied", "background_list_target_required",
+                              policy_checked=True, policy_allowed=False)
             route = _route(node, verb, mode, ready, value)
             if not ready and batch is None:
                 task._invalidate_observations()
             if route["status"] == "available":
                 route.update(observation=view.observation,
-                             requires_verifier=verb in ("click", "right_click", "scroll", "scroll_to", "key"))
+                             requires_verifier=verb in ("click", "right_click", "scroll", "key")
+                             or (verb == "scroll_to" and not semantic_scroll))
             return result(**route)
         except (ValueError, OSError, KeyError, TypeError, AttributeError, C.ArgumentError) as exc:
             code = _native_error(exc) if isinstance(exc, (ValueError, OSError)) else "unavailable"
@@ -1729,16 +1783,22 @@ class Window:
                       "input_conflict":"policy_denied", "unsupported":"unsupported"}.get(code)
             return result(status or "insufficient_evidence", code, recheck_before_retry=code=="unknown")
 
-    @staticmethod
-    def _resolve(view, where, verb, value, expected, plain, *, panel=False, clearing=False, flipping=False):
+    def _resolve(self, view, where, verb, value, expected, plain, *,
+                 panel=False, clearing=False, flipping=False, reveal=False):
         """Shared target evidence. A projected node is never a write authorization."""
         path = view._one(where,full=True)
         node = view._values(path)
         chain = [*_ancestors(view._nodes, path), view._nodes[path]]
         check(not any(_protected(n) for n in chain), "protected control", "permission")
         ref = view._ref(path)
-        check(node["visible"] and not any(BLOCKED.intersection(n.get("states",())) for n in chain),
-              "control not available", "unavailable")
+        if verb == "scroll_to" and reveal and self._revealable(where):
+            # A bound semantic list item can be outside its viewport. No other
+            # action, legacy callback or hidden ancestor inherits this exception.
+            check(_list_viewport(view, path, node) is node["visible"],
+                  "inconsistent list item visibility", "unavailable")
+        else:
+            check(node["visible"] and not any(BLOCKED.intersection(n.get("states",())) for n in chain),
+                  "control not available", "unavailable")
         if not panel:
             view._require_global()
         if flipping:
@@ -1775,9 +1835,9 @@ class Window:
                   "no selection interface", "unsupported")
         return path, node, ref
 
-    def _callback_identity(self, view, path, remaining):
+    def _callback_identity(self, view, path, remaining, *, list_item=False):
         """A qualified ref or matching projection alone cannot survive a journal hook."""
-        read = getattr(self.backend, "control_identity", None)
+        read = getattr(self.backend, "list_identity" if list_item else "control_identity", None)
         check(callable(read), "no runtime control identity", "unavailable")
         chain = read(view, path, remaining)
         check(type(chain) is tuple and len(path)+1 <= len(chain) <= 65
@@ -1855,6 +1915,14 @@ class Window:
                       "toggle supplies its own exact postcondition", "policy_denied")
                 if mode != "read":
                     expect = {}  # Internal goal only. User predicates still require positive evidence.
+            revealing = (verb == "scroll_to" and self._revealable(where)
+                         and verify is None and before_send is None and observe is None)
+            if revealing and mode != "read":
+                check(mode == "background" and not plain and expected is None
+                      and (expect is None or type(expect) is dict and set(expect) == {"visible"}
+                           and expect["visible"] is True),
+                      "only semantic background reveal is supported", "policy_denied")
+                expect = {"visible":True}
             if expect is not None:
                 check(record is not None and verify is None and before_send is None and local is None
                       and field_panel is None and _saving is None and not t.counts["save_pending"],
@@ -1921,7 +1989,8 @@ class Window:
                 view = self.inspect(timeout_ms=record.remaining() if expect is not None else remaining())
                 with t.timed("locate"):
                     path, node, ref = self._resolve(view, where, verb, value, expected, plain,
-                                                    panel=field_panel is not None, clearing=clearing, flipping=flipping)
+                                                    panel=field_panel is not None, clearing=clearing, flipping=flipping,
+                                                    reveal=revealing)
                     if verb=="set_value":
                         if field_panel is not None:
                             from desktop_series import _field_probe, _fields, _confirm
@@ -1950,6 +2019,11 @@ class Window:
                     if mode=="read":
                         return dict(status="planned", delivery="not_sent", node={k:node[k] for k in DEFAULT_FIELDS})
                     if expect is not None:
+                        if revealing and node["visible"]:
+                            record.before(view, where, guard, unchanged=True)
+                            guard()
+                            record.remaining()
+                            return dict(status="already", delivery="not_sent")
                         record.before(view, where, guard)
                         if navigation:
                             key_proof = self._key_proof(view, path, record, guard)
@@ -2019,17 +2093,18 @@ class Window:
                         check(_fields(self, [proof_row], before_read=remaining)[0] == local_before,
                               "field changed in callback", "window_changed")
                     guard()
-                if navigation:
-                    # The focused selection can change without a foreground
+                if navigation or revealing:
+                    # Focus or a list binding can change without a foreground
                     # switch. Re-read it and the unsatisfied effect using a
                     # new qualified reference under the original deadline.
                     guard()
                     fresh = self.inspect(timeout_ms=record.remaining(for_dispatch=True))
-                    new_path, current, ref = self._resolve(fresh, where, verb, value, expected, plain)
+                    new_path, current, ref = self._resolve(
+                        fresh, where, verb, value, expected, plain, reveal=revealing)
                     _require_route(current, verb, mode, value)
                     check(new_path == path and all(
                         view._values(path[:i], EXPECT_FIELDS) == fresh._values(path[:i], EXPECT_FIELDS)
-                        for i in range(len(path)+1)), "keyboard target changed", "window_changed")
+                        for i in range(len(path)+1)), "effect target changed", "window_changed")
                     record.before(fresh, where, guard)
                     view = fresh
                 if expect is not None:
@@ -2037,8 +2112,6 @@ class Window:
                     if navigation:
                         check(key_proof == self._key_proof(view, path, record, guard),
                               "keyboard focus or ancestor changed", "window_changed")
-                        check(not t.counts["save_pending"] and not t._pending_recovery
-                              and not t._unconfirmed_dispatch, "pending operation", "permission")
                 else:
                     self._dispatch_identity()
                 # An identical editor slot can switch records during the new
@@ -2049,6 +2122,9 @@ class Window:
                 guard("dispatch")
                 check(view._current() and not t.paused, "preflight changed", "window_changed")
                 check(t.write, "task is no longer writable", "permission")
+                if navigation or revealing:
+                    check(not t.counts["save_pending"] and not t._pending_recovery
+                          and not t._unconfirmed_dispatch, "pending operation", "permission")
                 if headed:
                     self._approved(verb)
                 remaining()

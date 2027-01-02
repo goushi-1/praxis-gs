@@ -12,6 +12,7 @@ from uuid import UUID
 
 _PTR = C.c_void_p
 _INT = C.c_int32
+_NOT_SUPPORTED = object()
 
 
 class _Variant(C.Structure):
@@ -73,7 +74,55 @@ def _runtime(ole, element):
         _function(ole, "SafeArrayDestroy", _INT, _PTR)(array)
 
 
-def runtime_chain(hwnd, pid, automation_id, name, remaining):
+def _boolean(ole, element, prop, *, client=None):
+    """Read a VT_BOOL without substituting a provider default for missing evidence."""
+    clear = _function(ole, "VariantClear", _INT, C.POINTER(_Variant))
+    value = _Variant()
+    read = _method(element, 11, _INT, _INT, C.POINTER(_Variant))  # GetCurrentPropertyValueEx
+    try:
+        _require(read(element, prop, 1, C.byref(value)) == 0)
+        if prop == 30109 and client and value.vt == 13 and value.text:
+            # Only UIA's own NotSupported sentinel allows a direct pattern probe.
+            # An arbitrary IUnknown, empty VARIANT or failed read is not evidence.
+            marker = _INT()
+            check = _method(client, 53, _Variant, C.POINTER(_INT))  # CheckNotSupported
+            _require(check(client, value, C.byref(marker)) == 0 and marker.value == 1)
+            return _NOT_SUPPORTED
+        _require(value.vt == 11)
+        state = C.c_int16.from_buffer(value, _Variant.text.offset).value
+        _require(state in (-1, 0))
+        return state == -1
+    finally:
+        _require(clear(C.byref(value)) >= 0)
+
+
+def _pattern(element, pattern):
+    """Query without invoking the pattern. A provider error is never an absence."""
+    handle = _PTR()
+    current = _method(element, 16, _INT, C.POINTER(_PTR))  # GetCurrentPattern
+    try:
+        _require(current(element, pattern, C.byref(handle)) == 0)
+        return bool(handle)
+    finally:
+        if handle:
+            _release(handle)
+
+
+def _list_patterns(client, ole, element, remaining):
+    # WPF may return UIA's reserved sentinel for the availability *property*
+    # on a realized item. Require both independent interface results regardless.
+    remaining()
+    flag = _boolean(ole, element, 30109, client=client)
+    _require(flag is False or flag is _NOT_SUPPORTED)
+    remaining()
+    _require(not _pattern(element, 10020))  # VirtualizedItem
+    remaining()
+    _require(_boolean(ole, element, 30035))  # IsScrollItemPatternAvailable
+    remaining()
+    _require(_pattern(element, 10017))  # ScrollItem
+
+
+def runtime_chain(hwnd, pid, automation_id, name, remaining, *, list_offscreen=None):
     """Only the unique UIA key from the current, complete window is eligible."""
     key = automation_id or name
     _require(type(key) is str and key and "\0" not in key and len(key) <= 4096)
@@ -126,6 +175,14 @@ def runtime_chain(hwnd, pid, automation_id, name, remaining):
             remaining()
             _require(_read(cursor, 20, _INT) == pid and _read(cursor, 28, _INT)
                      and not _read(cursor, 35, _INT))
+            if list_offscreen is not None:
+                if not chain:
+                    _require(_read(cursor, 21, _INT) == 50007)  # ListItem, never TreeItem
+                    _list_patterns(client, ole, cursor, remaining)
+                elif len(chain) == 1:
+                    _require(_read(cursor, 21, _INT) == 50008)  # List
+                remaining()
+                _require(_boolean(ole, cursor, 30022) is (False if chain else list_offscreen))
             rid = _runtime(ole, cursor)
             _require(rid not in chain)
             chain.append(rid)
