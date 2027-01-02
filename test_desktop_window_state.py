@@ -53,6 +53,214 @@ class StateChanges(unittest.TestCase):
         self.assertEqual((err.exception.code, err.exception.info["delivery"]), (code,"not_sent"))
         self.assertFalse(self.calls)
 
+    def test_new_issue_supersedes_unused_record(self):
+        old = self.key()
+        current = self.key()
+        self.reject("window_changed", self.t.restore_minimized, record=old, mode="background")
+        self.assertEqual(self.t.restore_minimized(dict(current))["status"], "planned")
+
+    def test_reissued_record_cannot_revive_consumed_copy(self):
+        row = self.b.dll[9]
+        previous = self.key()
+        self.b.dll[9] = row
+        self.assertEqual(self.t.restore_minimized(previous, mode="background")["after"], "normal")
+        current = self.key()
+        self.b.dll[9] = row
+        with self.assertRaises(d.TaskError) as err:
+            self.t.restore_minimized(dict(previous), mode="background")
+        self.assertEqual((err.exception.code, err.exception.info["delivery"]), ("window_changed", "not_sent"))
+        self.assertEqual(self.calls, ["restore"])
+        self.assertTrue(self.b.states[9]["minimized"])
+        self.assertEqual(self.t.restore_minimized(current, mode="background")["after"], "normal")
+        self.assertEqual(self.calls, ["restore", "restore"])
+
+    def test_independent_issue_in_another_task(self):
+        key = self.key()
+        with d.DesktopTask(write=True, backend=self.b) as task:
+            issued = task.inventory("demo.exe")["windows"][0]["restore"]
+            self.reject("window_changed", task.restore_minimized, record=key, mode="background")
+            self.assertEqual(task.restore_minimized(issued)["status"], "planned")
+
+    def test_restore_record_cannot_attach_after_state_change(self):
+        row = self.b.dll[9]
+        key = self.key()
+        self.b.states[9]["minimized"] = False
+        self.b.dll[9] = row
+        self.reject("window_changed", self.t.attach_exact, record=key)
+        valid = self.t.inventory("demo.exe")["windows"][0]["exact"]
+        self.assertEqual(self.t.attach_exact(valid).scope, self.w.scope)
+
+    def test_new_title_then_old_title_does_not_restore_record(self):
+        row = self.b.dll[9]
+        current = self.key()
+        for title in ("other", "fixture"):
+            self.b.dll[9] = dict(row, title=title)
+            self.t.windows("demo.exe")
+        self.reject("window_changed", self.t.restore_minimized, record=current)
+
+    def test_reading_normal_invalidates_previous_record(self):
+        current = self.key()
+        self.b.states[9]["minimized"] = False
+        self.w.verify()
+        self.b.states[9]["minimized"] = True
+        self.reject("window_changed", self.t.restore_minimized, record=current)
+
+    def _omission(self, listing):
+        row = self.b.dll[9]
+        old = self.w.inspect()
+        current = self.key()
+        self.assertFalse(listing("demo.exe"))
+        self.assertFalse(old._current())
+        self.assertNotIn("w-9", self.t._retired)
+        self.b.dll[9] = row
+        self.assertEqual(self.t.restore_minimized(current, mode="background")["after"], "normal")
+        self.assertEqual(self.calls, ["restore"])
+        self.w.verify()
+
+    def test_iconic_omission_in_ordinary_list(self):
+        self._omission(self.t.windows)
+
+    def test_iconic_omission_in_exact_list(self):
+        self._omission(self.t.exact_windows)
+
+    def test_omitted_then_destroyed(self):
+        self.key()
+        self.assertFalse(self.t.exact_windows("demo.exe"))
+        self.assertNotIn("w-9", self.t._retired)
+        del self.b.hosts[9]
+        self.assertFalse(self.t.windows("demo.exe"))
+        self.assertIn("w-9", self.t._retired)
+        self.assertNotIn("w-9", self.t._restore_records)
+
+    def test_omitted_and_replaced(self):
+        self.key()
+        self.b.hosts[9] = (100, 11)
+        self.assertFalse(self.t.windows("demo.exe"))
+        self.assertIn("w-9", self.t._retired)
+
+    def test_omitted_with_temporarily_unreadable_owner(self):
+        current = self.key()
+        with patch.object(self.b, "window", side_effect=PermissionError()):
+            self.assertFalse(self.t.windows("demo.exe"))
+        self.assertNotIn("w-9", self.t._retired)
+        self.reject("window_changed", self.t.restore_minimized, record=current)
+        fresh = self.key()
+        self.assertEqual(self.t.restore_minimized(fresh)["status"], "planned")
+
+    def _iconic_drift(self, op, *, cycle=2, before=False):
+        # The nested w.verify sees the contradiction, the next read matches
+        # again. Neither equal endpoints nor a successful post can erase it.
+        self.b.states[9]["minimized"] = op == "restore"
+        read = self.b.window
+        title = self.b.window_title
+        rounds, samples = [], []
+        def facts(hwnd):
+            pair, row = read(hwnd)
+            if hwnd == 9 and len(rounds) == cycle and not samples:
+                samples.append(row["minimized"])
+                row["minimized"] = not row["minimized"]
+            return pair, row
+        def note(hwnd):
+            if hwnd == 9 and bool(self.calls) != before:
+                rounds.append(hwnd)
+            return title(hwnd)
+        with patch.object(self.b, "window", facts), patch.object(self.b, "window_title", note):
+            with self.assertRaises(d.TaskError) as exc:
+                self.w.window_op(op, mode="background")
+        self.assertEqual(len(samples), 1)
+        self.assertNotIn("w-9", self.t._retired)
+        self.assertEqual(exc.exception.info["dispatch_started"], not before)
+        self.assertEqual(exc.exception.info["delivery"], "not_sent" if before else "unknown")
+        if not before:
+            self.assertTrue(self.t.paused and self.t._unconfirmed_dispatch)
+            with self.assertRaises(d.TaskError):
+                self.w.window_op(op, mode="background")
+        self.assertEqual(self.calls, [] if before else [op])
+
+    def test_restore_contradiction_prior_to_post(self):
+        self._iconic_drift("restore", cycle=1, before=True)
+
+    def test_minimize_rejects_first_sample_rollback(self):
+        self._iconic_drift("minimize", cycle=1)
+
+    def test_minimize_rejects_intermediate_rollback(self):
+        self._iconic_drift("minimize")
+
+    def test_restore_rejects_intermediate_rollback(self):
+        self._iconic_drift("restore")
+
+    def _between_rounds(self, op, old):
+        # End of pre-transition round already witnesses target. If an
+        # observation then goes back to old, a later success is too late.
+        original = self.b.window
+        self.b.states[9]["minimized"] = old
+        trace = []
+        def facts(hwnd):
+            pair, row = original(hwnd)
+            if self.calls and hwnd == 9:
+                row["minimized"] = old if len(trace) in (0, 1, 3) else not old
+                trace.append(row["minimized"])
+            return pair, row
+        with patch.object(self.b, "window", facts):
+            with self.assertRaises(d.TaskError) as exc:
+                self.w.window_op(op, mode="background")
+        self.assertEqual(trace[:4], [old, old, not old, old])
+        self.assertEqual(exc.exception.info["delivery"], "unknown")
+        self.assertTrue(self.t.paused and self.t._unconfirmed_dispatch)
+        self.assertEqual(self.calls, [op])
+        self.assertNotIn("w-9",self.t._retired)
+
+    def test_restore_rejects_early_reverse(self):
+        self._between_rounds("restore", True)
+
+    def test_minimize_rejects_early_reverse(self):
+        self._between_rounds("minimize", False)
+
+    def _reverse_from_first_owner_read(self, op, rollback):
+        old = op == "restore"
+        self.b.states[9]["minimized"] = old
+        read, wait = self.b.window, place._Watch.wait
+        armed, after_sample, contradicted = [], [], []
+        def prepare(*args):
+            armed.append(True)
+            return self.prepare(*args)
+        def delay(watch, seconds):
+            if self.calls:
+                after_sample.append(True)
+            return wait(watch, seconds)
+        def facts(hwnd):
+            pair, row = read(hwnd)
+            if (hwnd == 9 and armed and not contradicted and
+                    (after_sample if rollback else not self.calls)):
+                row["minimized"] = not row["minimized"]
+                contradicted.append(row["minimized"])
+            return pair, row
+        with patch.object(place, "_prepare_show", prepare), patch.object(self.b, "window", facts), \
+                patch.object(place._Watch, "wait", delay):
+            with self.assertRaises(d.TaskError) as exc:
+                self.w.window_op(op, mode="background")
+        self.assertEqual(contradicted, [old if rollback else not old])
+        self.assertEqual(self.calls, [op] if rollback else [])
+        self.assertEqual(exc.exception.info["delivery"], "unknown" if rollback else "not_sent")
+        self.assertEqual(exc.exception.info["dispatch_started"], rollback)
+        self.assertNotIn("w-9", self.t._retired)
+        if rollback:
+            self.assertTrue(self.t.paused and self.t._unconfirmed_dispatch)
+            self.t.resume(inspected=True)
+            self.assertTrue(self.t.paused)
+
+    def test_minimize_first_owner_disagrees(self):
+        self._reverse_from_first_owner_read("minimize", False)
+
+    def test_restore_first_owner_disagrees(self):
+        self._reverse_from_first_owner_read("restore", False)
+
+    def test_minimize_first_owner_reports_rollback(self):
+        self._reverse_from_first_owner_read("minimize", True)
+
+    def test_restore_first_owner_reports_rollback(self):
+        self._reverse_from_first_owner_read("restore", True)
+
     def test_move_requires_normal_candidate(self):
         self.b.is_normal = False
         self.reject("unavailable",self.w.window_op,operation="move",x=-300,y=70,mode="background")
@@ -318,6 +526,35 @@ class LiveState(unittest.TestCase):
                 self.assertEqual(calls.call_count,2)
             self.assertEqual(b.placement()["before"],other)
             self.assertEqual([w.inspect().one({"id":"171"})["value"] for w in (a,b)], docs)
+
+    def test_same_title_restore_is_task_local_and_single_issue(self):
+        with self.fixture("pair") as (task, exe, _, proc, _):
+            a, b = _windows(task, exe.name)
+            peer = b.placement()["before"]
+            def issue(t):
+                rows = t.inventory(exe.name, pid=proc.pid)["windows"]
+                return next(r["restore"] for r in rows if r["window_id"] == a.scope[0])
+            with patch.object(place, "_prepare_show", wraps=place._prepare_show) as prepare:
+                a.window_op("minimize", mode="background")
+                first = issue(task)
+                with d.DesktopTask() as other:
+                    other_key = issue(other)
+                    with self.assertRaises(d.TaskError):
+                        other.restore_minimized(first)
+                    self.assertEqual(other.restore_minimized(other_key)["status"], "planned")
+                self.assertEqual(task.restore_minimized(first, mode="background")["after"], "normal")
+                with self.assertRaises(d.TaskError):
+                    task.attach_exact(first)
+                a.window_op("minimize", mode="background")
+                fresh = issue(task)
+                with self.assertRaises(d.TaskError) as exc:
+                    task.restore_minimized(first, mode="background")
+                self.assertEqual(exc.exception.info["delivery"], "not_sent")
+                self.assertEqual(prepare.call_count, 3)
+                self.assertTrue(task.backend.inventory_source.iconic(a.hwnd))
+                self.assertEqual(task.restore_minimized(fresh, mode="background")["after"], "normal")
+                self.assertEqual(prepare.call_count, 4)
+            self.assertEqual(b.placement()["before"], peer)
 
     def test_inactive_iconic_from_new_inventory(self):
         with self.programs("minimized", write=True) as (task, app, _, _):

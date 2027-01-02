@@ -935,9 +935,37 @@ class DesktopTask:
         if error is not None:
             raise error
 
+    def _omitted_window(self, wid):
+        """An iconic frame can still belong to the bound instance without a DLL row."""
+        hwnd = int(wid[2:])
+        bound = self.instances.get(wid)
+        if not bound or hwnd not in self._inventory_classes or wid in self._retired:
+            self._retire_window(hwnd)
+            return
+        from desktop_inventory import _exists, _provider, _read_owner
+        self._invalidate_observations(hwnd)
+        try:
+            source = _provider(self)
+            if not _exists(source, hwnd):
+                self._retire_window(hwnd)
+                return
+            # Do not synthesize an accessible record. Recheck PID/TID, image,
+            # creation, class and title even if a restore was already issued.
+            with self._identity_check(hwnd):
+                self._verified_scope(*bound[:3])
+                self._note_title(hwnd, self.backend.window_title(hwnd))
+                _, facts = _read_owner(self, source, hwnd, details=True)
+            if facts["minimized"] is not True:
+                self._retire_window(hwnd)
+        except (OSError, TaskError, C.ArgumentError) as exc:
+            self._restore_records.pop(wid, None)
+            # Scope/class checks retire positive contradictions themselves.
+            # A missing read cannot validate a restore or poison other rows.
+            if _native_error(exc) not in ("window_changed", "permission", "unavailable"):
+                raise
+
     def _window_rows(self, app, *, exact=False):
-        # Only a successful list is evidence of disappearance. Include direct
-        # bindings that have never been through exact_windows().
+        # Include direct bindings that have never been through exact_windows().
         watched = set(self._listed.get(app.casefold(), ()))
         for receipt in (self._interruption, self._guarded):
             if receipt and receipt.identity[0][1].casefold() == app.casefold():
@@ -951,7 +979,7 @@ class DesktopTask:
                 self._invalidate_observations(int(wid[2:]))
             raise
         for wid in watched - listed:
-            self._retire_window(int(wid[2:]))
+            self._omitted_window(wid)
         for row in rows:
             wid = row["window_id"]
             hwnd = int(wid[2:])
@@ -960,6 +988,9 @@ class DesktopTask:
         return rows
 
     def _note_title(self, hwnd, observed):
+        wid = f"w-{hwnd}"
+        if wid in self._restore_records and observed != self._restore_records[wid]["title"]:
+            self._restore_records.pop(wid)
         for receipt in (self._interruption, self._guarded):
             if (receipt and receipt.identity[0][0] == f"w-{hwnd}" and receipt.identity[1] is not None
                     and observed is not None and receipt.identity[1] != observed):
@@ -988,6 +1019,7 @@ class DesktopTask:
         """Invalidate the handle, not the grants for other windows in this app."""
         wid = f"w-{hwnd}"
         self._retired.add(wid)
+        self._restore_records.pop(wid, None)
         self.grants.difference_update(
             grant for grant in tuple(self.grants)
             if grant[0] == "window" and grant[1][0][0] == wid)
@@ -1161,10 +1193,10 @@ class DesktopTask:
                         check(stamp == scope[3], "stale window or process", "window_changed")
                     row["thread_id"] = scope[-1]
                     seen[wid] = scope
-                if selected is None:
-                    self._listed[app.casefold()] = set(seen)
-                else:
-                    self._listed.setdefault(app.casefold(), set()).update(seen)
+                # Keep watching omitted iconic HWNDs for real disappearance.
+                tracked = self._listed.setdefault(app.casefold(), set())
+                tracked.difference_update(self._retired)
+                tracked.update(seen)
                 self.instances.update(seen)
                 return rows
         except (ValueError, OSError) as exc:
@@ -1176,11 +1208,13 @@ class DesktopTask:
         """Re-enumerate the chosen instance. Metadata is evidence, never a writable handle."""
         self.ready()
         check(type(record) is dict and type(record.get("app")) is str, "expected an exact window record")
+        check("restore_id" not in record, "restore-only record", "window_changed")
         rows = self._exact_rows(record["app"], record.get("window_id"))
         return self._bind_exact(record, rows, depth)
 
     def _bind_exact(self, record, rows, depth):
         """Compare a fresh exact list or inventory selection with the original instance."""
+        check("restore_id" not in record, "restore-only record", "window_changed")
         keys = ("window_id", "app", "pid", "thread_id", "process_instance", "title")
         matches = [r for r in rows if all(r[k] == record.get(k) for k in keys)]
         check(len(matches)==1, "exact window changed", "window_changed")

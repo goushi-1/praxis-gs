@@ -196,9 +196,27 @@ def restore_minimized(task, record, mode, timeout_ms):
     return placement(target, "restore", mode, None, None, None, None, timeout_ms, iconic=dict(record))
 
 
-def _state_sample(w, source, watch, *, awaiting=None):
+def _iconic_guard(w, goal=None):
+    """One preflight sample, or one continuous post-dispatch transition."""
+    previous = None
+    target = {"minimized": True, "restored": False}.get(goal)
+
+    def observe(iconic):
+        nonlocal previous
+        check(type(iconic) is bool, "missing minimized state", "unavailable")
+        if previous is not None and previous != iconic and iconic is not target:
+            w.task._invalidate_observations(w.hwnd)
+            raise TaskError("verification_failed" if goal else "unavailable",
+                            "window state reversed during verification")
+        previous = iconic
+
+    return observe
+
+
+def _state_sample(w, source, watch, *, awaiting=None, observe=None):
     """Iconic HWNDs can disappear from the ABI list without leaving the session."""
-    with _require_main(w.task, w.hwnd, allowed=(None, "minimized")):
+    with _require_main(w.task, w.hwnd, allowed=(None, "minimized"),
+                       observe_iconic=observe or _iconic_guard(w)):
         watch.remaining()
         w.verify()
         _, facts = _read_owner(w.task, source, w.hwnd, details=True)
@@ -275,6 +293,9 @@ def _confirm(w, source, watch, screens, goal, showing):
     """Require two matching independent samples, not just a successful native return."""
     watch.stage = "placement_verify"
     due = verified = None
+    # Even an old-state round can see the transition during its final
+    # owner check. Such evidence can veto rollback, never prove success.
+    observe = _iconic_guard(w, goal) if showing else None
     while True:
         # Bound the whole second observation from below. A slow owner/title
         # check after the rectangle was read cannot age that rectangle into
@@ -282,7 +303,8 @@ def _confirm(w, source, watch, screens, goal, showing):
         started = time.perf_counter()
         check(_displays(w) == screens, "display layout changed", "window_changed")
         if showing:
-            _, observed = _state_sample(w, source, watch, awaiting=goal if due is None else None)
+            _, observed = _state_sample(w, source, watch, awaiting=goal if due is None else None,
+                                        observe=observe)
         else:
             _, observed, _ = _evidence(w, source, watch)
         check(_displays(w) == screens, "display layout changed", "window_changed")
@@ -336,6 +358,9 @@ def placement(w, op, mode, x, y, width, height, timeout_ms, *, iconic=None):
                     grid = _grid(source, w.hwnd, op, before, goal, screens)
                     watch.remaining()
                 report.update(target=goal, status="planned", route=route)
+                if iconic:
+                    check(task._restore_records.get(w.scope[0]) == iconic,
+                          "restore record expired", "window_changed")
                 if not writing:
                     return report
                 _state(task)
@@ -365,9 +390,9 @@ def placement(w, op, mode, x, y, width, height, timeout_ms, *, iconic=None):
                 if iconic:
                     check(task._restore_records.get(w.scope[0]) == iconic,
                           "restore record expired", "window_changed")
-                task._restore_records.pop(w.scope[0], None)
                 watch.remaining()
                 _state(task)
+                task._restore_records.pop(w.scope[0], None)
                 entered = True
                 try:
                     invoke()

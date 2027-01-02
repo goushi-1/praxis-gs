@@ -7,6 +7,7 @@ import ctypes as C
 from pathlib import Path
 import os
 import re
+import secrets
 import time
 
 from desktop_task import TaskError, Windows, _creation_stamp, _native_error, _process_exited, _timeout, check
@@ -42,12 +43,12 @@ _main_checks = ContextVar("desktop_main_checks", default=())
 
 
 @contextmanager
-def _require_main(task, hwnd, *, allowed=(None,)):
+def _require_main(task, hwnd, *, allowed=(None,), observe_iconic=None):
     """Check even owner reads made by a nested exact list or identity check."""
     # One journal per evidence round, never per task lifetime. Include
     # nested reads on this exact window without mixing in other tasks.
     frames = set()
-    token = _main_checks.set((*_main_checks.get(), (task, hwnd, allowed, frames)))
+    token = _main_checks.set((*_main_checks.get(), (task, hwnd, allowed, frames, observe_iconic)))
     try:
         yield frames
     finally:
@@ -343,11 +344,15 @@ def _read_owner(task, source, hwnd, *, details=False):
             if observed:
                 facts = facts.copy()
                 rect = facts.pop("frame_rect")
-            for bound_task, target, allowed, frames in _main_checks.get():
+            if not facts["minimized"]:
+                task._restore_records.pop(f"w-{hwnd}", None)
+            for bound_task, target, allowed, frames, observe_iconic in _main_checks.get():
                 if bound_task is task and target == hwnd:
                     # Usability and geometry are not proof of replacement.
                     check(facts["enabled"] and _condition(facts) in allowed,
                           "window no longer a main candidate", "unavailable")
+                    if observe_iconic is not None:
+                        observe_iconic(facts["minimized"])
                     if observed:
                         check(type(rect) is tuple and len(rect) == 4 and all(type(n) is int for n in rect),
                               "invalid window rectangle", "unavailable")
@@ -643,9 +648,11 @@ def inventory(task, app, pid, tray, titles, timeout_ms):
                 scope = (r["window_id"], r["app"], r["pid"], stamps[r["pid"]], r["thread_id"])
                 task.instances.setdefault(r["window_id"], scope)
                 task._inventory_classes[int(r["window_id"][2:])] = r["inventory_class"]
-                if "exact" in row:
-                    task._listed.setdefault(r["app"].casefold(), set()).add(r["window_id"])
-                else:
+                task._listed.setdefault(r["app"].casefold(), set()).add(r["window_id"])
+                if "restore" in row:
+                    # A copy can preview this issue. Neither a later census
+                    # nor the same document in another task can reissue it.
+                    r["restore_id"] = secrets.token_hex(16)
                     task._restore_records[r["window_id"]] = dict(r)
         budget()
         return dict(status=status, next_check=_NEXT.get(status, "inspect_window_evidence"),
