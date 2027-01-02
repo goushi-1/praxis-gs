@@ -123,7 +123,7 @@ def exposed(view, root):
 
 没有可靠图源时，给 [semantic_index](../scripts/desktop_graph.py) 传入明确的画布根。保留可见 `switch` 及描述，`unresolved` 中的 `item` 仅是本次 `items` 下标。对字面“甲 → 乙”提示只统计同范围内组名的匹配数。返回歧义、缺失、未验证、提示冲突或未知。即使两个名称各匹配一次，也不创建连线。用已核实版本的工作流数据核对端口、方向和组关系，不能凭距离、名称或排列猜测。详见[图源绑定](task-flow.md)。
 
-[物理坐标](physical-points.md)可核对客户区、窗口与屏幕的转换及实际窗口归属。
+[物理坐标](physical-points.md)可核对客户区、窗口与屏幕的转换及实际窗口归属。需要判断物理点是否属于具体控件时，参阅[只读核对具体控件](physical-points.md#只读核对具体控件)。
 
 ## 像素输入前的只读检查
 
