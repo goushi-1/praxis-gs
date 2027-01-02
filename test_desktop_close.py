@@ -114,6 +114,28 @@ class CleanClose(unittest.TestCase):
         self.assertNotIn(CLEAN[0], repr(err.exception.info))
         self.assertNotIn(CLEAN[1], repr(err.exception.info))
 
+    def test_disabled_after_last_title_before_close(self):
+        title = self.b.window_title
+        changed = []
+        probes = []
+        def document():
+            probes.append(1)
+            return CLEAN
+        def modal(hwnd):
+            if len(probes) == 3 and hwnd == self.w.hwnd:
+                changed.append(hwnd)
+                self.b.states[hwnd]["enabled"] = False
+            return title(hwnd)
+        with patch.object(self.b, "window_title", modal):
+            self.reject("unavailable", document)
+        self.assertEqual(changed, [self.w.hwnd])
+        self.assertEqual(self.released, 1)
+        self.assertFalse(self.t.paused or self.t._unconfirmed_dispatch)
+        self.assertNotIn(self.w.scope[0], self.t._retired)
+        self.b.states[self.w.hwnd]["enabled"] = True
+        self.assertEqual(self.request()["status"], "exited")
+        self.assertEqual(self.calls, [self.w.hwnd])
+
     def test_read_only_preview(self):
         self.t.write = False
         row = self.request(mode="read", authorized=False)

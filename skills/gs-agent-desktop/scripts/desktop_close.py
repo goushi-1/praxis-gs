@@ -2,7 +2,7 @@
 from contextlib import contextmanager, nullcontext
 import ctypes as C
 
-from desktop_inventory import _Win32, _function, _handles, _provider, _read_owner, _same_token, _win_error, require_candidate
+from desktop_inventory import _Win32, _function, _handles, _provider, _read_owner, _require_main, _same_token, _win_error, require_candidate
 from desktop_lifecycle import _Watch, _state
 from desktop_task import TaskError, _exclusive, _native_error, check
 
@@ -154,9 +154,12 @@ def close_app(w, mode, authorized, document_state, timeout_ms):
             check(owners == expected, "application window set changed", "window_changed")
             if helper is not None:
                 _check_ime(w, source, helper)
-            require_candidate(task, dict(window_id=w.scope[0], pid=pair[0], thread_id=pair[1], title=w.title),
-                              task._inventory_classes[w.hwnd])
-            w.verify()
+            # A dialog can disable the target during the final title query.
+            # Apply the main-window gate to the nested owner read as well.
+            with _require_main(task, w.hwnd):
+                require_candidate(task, dict(window_id=w.scope[0], pid=pair[0], thread_id=pair[1], title=w.title),
+                                  task._inventory_classes[w.hwnd])
+                w.verify()
             if exited():
                 raise _ProcessGone("window_changed", "original process exited")
             watch.remaining()
