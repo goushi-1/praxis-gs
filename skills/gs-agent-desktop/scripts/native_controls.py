@@ -47,6 +47,14 @@ class _ExactWindow(C.Structure):
                 ("instance", C.c_char_p), ("accessible", C.c_bool)]
 
 
+def _exact_input(row):
+    # Owned ctypes copies. No borrowed pointers survive the native list free.
+    record = _Window(row["window_id"].encode(), row["title"].encode(), row["app"].encode(),
+                     row["pid"], (C.c_double * 4)(*row["bounds"]), True, row["focused"])
+    return _ExactWindow(2, C.sizeof(_ExactWindow), record,
+                        row["process_instance"].encode(), True)
+
+
 class _Display(C.Structure):
     _fields_ = [("version", C.c_uint32), ("size", C.c_uint32), ("id", C.c_char_p),
                 ("bounds", C.c_double * 4), ("primary", C.c_bool), ("scale", C.c_double)]

@@ -98,7 +98,9 @@ def analyze(skill):
                     bindings.add("ad_" + ast.literal_eval(node.args[1]))
     assert bindings <= exports, bindings - exports
     assert bindings & REQUESTED == {"ad_list_displays", "ad_list_surfaces_exact", "ad_list_apps",
-                                    "ad_launch_app_exact", "ad_window_op_exact"}
+                                    "ad_launch_app_exact", "ad_window_op_exact", "ad_screenshot_window_exact"}
+    assert {"ad_image_buffer_" + suffix for suffix in ("data", "size", "format", "width", "height",
+                                                      "scale_factor", "free")} <= bindings
     assert "ad_release_exact_window_fields" in bindings
     assert {"ad_app_list_count", "ad_app_list_get", "ad_app_list_free"} <= bindings
     return dict(sha256=hashlib.sha256(data).hexdigest(), bytes=len(data), exports=len(exports),
@@ -216,6 +218,14 @@ def exercise(root, scripts, dll, total):
                 cases[key] = error.code
             else:
                 raise AssertionError(key)
+        # Even an explicit capture request needs an independently bound window.
+        try:
+            unbound.screenshot(authorized=True)
+        except d.TaskError as error:
+            assert error.info["delivery"] == "not_sent" and error.code == "unavailable"
+            cases["capture_missing"] = error.code
+        else:
+            raise AssertionError("unbound capture")
     assert not events and total() == 1, (events, total())
     print(json.dumps(dict(result, python=sys.version.split()[0], cli_found=False, child_processes=total()-1,
                           subprocess_or_network_events=events, cases=cases)))

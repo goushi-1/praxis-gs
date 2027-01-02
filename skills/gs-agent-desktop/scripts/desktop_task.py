@@ -1659,6 +1659,11 @@ class Window:
             delay = min(.20, delay*1.7)
             self.task.counts["relocations"] += 1
 
+    def screenshot(self, *, authorized=False, timeout_ms=5000):
+        """Read one exact frame into memory, never fall back to the display."""
+        from desktop_capture import screenshot
+        return screenshot(self, authorized, timeout_ms)
+
     def read_plain(self, where):
         """Exact, background-only field query. No persistent refs or writes."""
         from desktop_series import read_plain
