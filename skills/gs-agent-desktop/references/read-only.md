@@ -141,7 +141,7 @@ def exposed(view, root):
 | `ad_mouse_event_with_modifiers` | 否 | 否 | 未验证 |
 | `ad_mouse_wheel` | 否 | 否 | 未验证 |
 | `ad_drag` | 否 | 否 | 未验证 |
-| `ad_screenshot` | 否 | 否 | 未验证 |
+| `ad_screenshot` | 是 | 是 | [指定显示器](window-capture.md)仅模拟，未读取真实桌面 |
 | `ad_screenshot_window_exact` | 是 | 是 | [读入内存](window-capture.md)，仅限明确授权的精确窗口，实窗待验收 |
 | `ad_window_op_exact` | 是 | 是 | [窗口外框](window-placement.md)的后台移动及调整大小。其他状态操作另行验收。 |
 | `ad_launch_app_exact` | 是 | 是 | [独立授权启动](application-lifecycle.md)，自建新进程、单实例转交和无窗超时。只读查询不会启动应用 |

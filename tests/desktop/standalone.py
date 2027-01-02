@@ -98,7 +98,8 @@ def analyze(skill):
                     bindings.add("ad_" + ast.literal_eval(node.args[1]))
     assert bindings <= exports, bindings - exports
     assert bindings & REQUESTED == {"ad_list_displays", "ad_list_surfaces_exact", "ad_list_apps",
-                                    "ad_launch_app_exact", "ad_window_op_exact", "ad_screenshot_window_exact"}
+                                    "ad_launch_app_exact", "ad_window_op_exact", "ad_screenshot_window_exact",
+                                    "ad_screenshot"}
     assert {"ad_image_buffer_" + suffix for suffix in ("data", "size", "format", "width", "height",
                                                       "scale_factor", "free")} <= bindings
     assert "ad_release_exact_window_fields" in bindings
@@ -196,6 +197,13 @@ def exercise(root, scripts, dll, total):
     # Public Python endpoints must not need a launcher to diagnose an absent
     # file or to enforce task scope. No command is ever authorized here.
     with d.DesktopTask() as task:
+        try:
+            task.screenshot({})
+        except d.TaskError as error:
+            assert error.code == "permission" and error.info["delivery"] == "not_sent"
+            cases["screen_denied"] = error.code
+        else:
+            raise AssertionError("no screen capture authorization")
         for key, fn in (("absent_exe", task.attach_running), ("read_only", task.launch)):
             try:
                 fn(root / "absent.exe", title="standalone")
