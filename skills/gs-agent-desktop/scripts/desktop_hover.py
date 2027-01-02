@@ -119,11 +119,14 @@ def hover(w, where, point, space, mode, timeout_ms):
             check(first == second, "target moved or was replaced", "window_changed")
             check(before == _cursor(source, w), "pointer moved", "input_conflict", conflict_reason="pointer_changed")
             _recheck_point(w, source, second, budget)
-            guard("dispatch")
+
+            def final_pointer():
+                # A programmatic move need not advance the system input tick.
+                check(before == _cursor(source, w), "pointer moved", "input_conflict",
+                      conflict_reason="pointer_changed")
+
             budget.remaining()
-            # A blocking element/owner probe can outlive a pointer change
-            # which does not advance GetLastInputInfo.
-            check(before == _cursor(source, w), "pointer moved", "input_conflict", conflict_reason="pointer_changed")
+            guard("dispatch", final_probe=final_pointer)
             check(time.perf_counter() < end, "hover deadline", "timeout")
             w._approved("hover")
             _state(task)

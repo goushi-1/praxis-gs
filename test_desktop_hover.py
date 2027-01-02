@@ -211,6 +211,30 @@ class Hover(unittest.TestCase):
         with patch.object(hover.time, "perf_counter", side_effect=clock):
             self.reject("timeout", timeout_ms=10)
 
+    def _takeover_in_pointer_read(self, change):
+        self.allow()
+        noticed = []
+        def read(*args):
+            if self.b.point_hit.call_count >= 3 and not self.b.pointer_move.called:
+                noticed.append(True)
+                change()
+            return self.cursor
+        self.b.pointer_state.side_effect = read
+        self.reject("input_conflict")
+        self.assertTrue(noticed and self.task.paused)
+        self.assertFalse(self.task._unconfirmed_dispatch)
+        self.assertEqual(self.cursor, self.origin)
+
+    def test_new_input_in_last_pointer_read(self):
+        def interrupt():
+            self.b.tick += 1
+        self._takeover_in_pointer_read(interrupt)
+
+    def test_new_foreground_in_last_pointer_read(self):
+        def switch():
+            self.b.active = 21
+        self._takeover_in_pointer_read(switch)
+
     def test_user_intervened_before_dispatch(self):
         self.allow()
         self.b.pointer_state.side_effect = [self.origin, (-457,64)]

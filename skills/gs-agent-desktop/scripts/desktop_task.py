@@ -1876,13 +1876,17 @@ class Window:
                 receipt.note_conflict(first["signal"], reviewing=reviewing,
                                       thread_changed=first.get("thread_changed",False))
 
-        def check_now(next_stage=None):
+        def check_now(next_stage=None, *, final_probe=None):
             nonlocal stage
             if not conflict.is_set():
                 sample()
             if not conflict.is_set():
                 self.verify()
-                if reviewing or receipt is not None and (next_stage=="dispatch" or done.is_set()):
+                # A guarded Win32 probe may block even after verification.
+                # Sample the original input context after it, before dispatch.
+                if final_probe is not None:
+                    final_probe()
+                if final_probe is not None or reviewing or receipt is not None and (next_stage=="dispatch" or done.is_set()):
                     sample()
             if conflict.is_set():
                 pause()
