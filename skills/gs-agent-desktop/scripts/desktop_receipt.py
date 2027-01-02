@@ -60,6 +60,7 @@ class Receipt:
         self.goal = None
         self.anchor = None
         self._field_proof = None
+        self.toggle = None
         self.samples = 0
         self._snapshots = set()
         self.effect = "unverified"
@@ -134,6 +135,16 @@ class Receipt:
             key, desired = required[self.verb]
             check(expect.get(key)==desired, "cannot substitute for the action's own effect")
         self.goal = deepcopy((target,expect))
+        self.order.append("plan")
+        self.remaining()
+
+    def plan_toggle(self, where, expected, timeout_ms):
+        from desktop_task import _timeout
+        from desktop_series import _Toggle
+        self.ms = _timeout(timeout_ms)
+        self.end = self.began + self.ms / 1000
+        self.goal = (deepcopy(where), {})
+        self.toggle = _Toggle(expected)
         self.order.append("plan")
         self.remaining()
 
@@ -300,6 +311,8 @@ class Receipt:
         if self.anchor is None:
             self.anchor = identity
         self._require_identity(identity == self.anchor, "effect ownership changed")
+        if self.toggle is not None:
+            return self.toggle.sample(self, view, path, node, guard)
         if not node["visible"]:
             return False
         if self.verb == "set_value":

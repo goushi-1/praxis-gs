@@ -513,6 +513,152 @@ class FieldPanel:
         return item
 
 
+class _Toggle:
+    """One binary inversion under the ABI 7 panel lease. No generic Toggle or mixed action."""
+    def __init__(self, expected):
+        self.expected = expected
+        self.ticket = None
+
+    @staticmethod
+    def wire(expected):
+        return "uncheck" if expected is True else "check"
+
+    @staticmethod
+    def request(win, where, mode, value, expected, plain, panel):
+        View._validate(where)
+        check(mode in ("read", "background") and value is None and plain is False and panel is None,
+              "toggle requires an independent background checkbox", "policy_denied", evidence="toggle_route")
+        check(win.title and set(where) == {"id", "role", "name"} and where["role"] == "checkbox"
+              and where["name"] and where["id"].isascii() and where["id"].isdigit()
+              and 0 < len(where["id"]) <= 10 and str(int(where["id"])) == where["id"]
+              and 0 < int(where["id"]) <= 0x7fffffff and type(expected) is bool,
+              "bind the title, exact checkbox and expected boolean", "unavailable", evidence="toggle_target")
+        check(callable(getattr(win.backend, "series", None)) and callable(getattr(win.backend, "window_title", None)),
+              "bound panel reader required", "unsupported")
+
+    @staticmethod
+    def projected(view, path, node):
+        from desktop_task import BLOCKED
+        check(node["id_kind"] == "automation_id" and node["id"] == node["automation_id"]
+              and view._one({"id":node["id"]}, full=True) == path
+              and node["role"] == "checkbox" and node["visible"] and node["bounds"]
+              and "Toggle" in node["actions"] and not view._nodes[path].get("children")
+              and not any(BLOCKED.intersection(view._nodes[path[:i]].get("states", ()))
+                          for i in range(len(path)+1))
+              and not {"mixed", "indeterminate", "partially_checked"}.intersection(node["states"])
+              and not {"checked", "unchecked"}.issubset(node["states"]),
+              "binary checkbox evidence required", "unavailable", evidence="toggle_state")
+        # Absence of checked alone is never used for a dispatch or an effect.
+        return "checked" in node["states"]
+
+    def sample(self, receipt, view, path, node, guard):
+        win = receipt.window
+        projected = self.projected(view, path, node)
+        def current():
+            guard()
+            receipt.remaining()
+            check(view._current(), "superseded checkbox observation", "window_changed")
+
+        current()
+        query = dict(id=node["id"], role="checkbox", name=node["name"])
+        data = _local(win, 4, [query], before_read=current)
+        targets = data.get("targets") if type(data) is dict else None
+        check(type(targets) is list and len(targets) == 1 and type(targets[0]) is dict,
+              "missing native checkbox", "unavailable")
+        target, = targets
+        _note_checks(win, targets)
+        x, y, width, height = node["bounds"]
+        seconds, ticks = divmod(win.scope[3], 10_000_000)
+        chain = target.get("ancestors")
+        check(all(type(target.get(k)) is int and target[k] > 0 for k in
+                  ("window","pid","thread","hwnd","parent","id"))
+              and type(chain) is list and len(chain) <= 8
+              and all(type(h) is int and h > 0 for h in chain)
+              and target["parent"] == (chain[0] if chain else win.hwnd)
+              and target.get("instance") == f"windows-proc-v1:{seconds}:{ticks}"
+              and target["window"] == win.hwnd and target["pid"] == win.scope[2]
+              and target["thread"] == win.scope[-1] and target.get("app") == win.scope[1]
+              and target.get("kind") == "checkbox" and str(target.get("class")).casefold() == "button"
+              and type(target.get("style")) is int and target["style"] & 15 == 3
+              and type(target.get("title")) is str and target["title"]
+              and str(target["id"]) == node["id"] and target.get("name") == node["name"]
+              and target.get("rect") == [x,y,x+width,y+height]
+              and type(target.get("checked")) is bool, "incomplete binary checkbox proof", "unavailable")
+        if self.ticket is not None:
+            receipt._require_identity(_fingerprint([target]) == _fingerprint([self.ticket]),
+                                      "checkbox changed")
+        current()
+        check(target["checked"] is projected, "conflicting checkbox readings",
+              "verification_failed" if receipt.started else "window_changed")
+        if self.ticket is None:
+            check(not receipt.started, "missing checkbox precondition", "unavailable")
+            self.ticket = target.copy()
+        return target["checked"] is not self.expected
+
+    def send(self, receipt, view, guard):
+        # ABI 7 compares the *whole* ticket again after phase 1 and notifies
+        # once only for an actual transition. No reentrant adapter calls here.
+        win = receipt.window
+        task = win.task
+        want = not self.expected
+        ticket = self.ticket
+        check(ticket and ticket["checked"] is self.expected, "stale checkbox", "window_changed")
+        phase = 0
+        fault = None
+
+        def event(index, step):
+            nonlocal phase, fault
+            if fault is not None:
+                return 0
+            try:
+                check(index == 0 and step == phase and step in (0,1,2), "unexpected toggle phase", "unknown")
+                guard()
+                if step == 1:
+                    win._native_gate(view)
+                    guard("dispatch")
+                    check(task.write and not task.counts["save_pending"] and not task._unconfirmed_dispatch
+                          and not task._pending_recovery, "toggle authorization changed", "permission")
+                    receipt.remaining(for_dispatch=True)
+                    task._observations.pop(win.hwnd, None)
+                    task.counts["background"] += 1
+                    receipt.order.append("dispatch")
+                    receipt.started = True
+                phase += 1
+                return 1
+            except BaseException as exc:
+                fault = exc
+                return 0
+
+        row = dict(hwnd=ticket["hwnd"], target=ticket, want=want)
+        try:
+            reply = win.backend.series(win.scope, 1, dict(rows=[row]), event)
+        finally:
+            if fault is not None:
+                raise fault
+        check(phase == 3 and type(reply) is dict and type(reply.get("writes")) is int
+              and reply["writes"] == 1 and reply.get("targets") == [dict(ticket, checked=want)]
+              and reply["targets"][0]["checked"] is want, "incomplete native toggle result", "unknown")
+        receipt.delivery = "acknowledged"
+
+
+def _note_checks(win, targets):
+    # A different panel read may have seen the replacement before recovery.
+    for action in (win.task._guarded, win.task._interruption):
+        flip = getattr(action, "toggle", None)
+        if flip is None or flip.ticket is None or action.identity[0] != win.scope:
+            continue
+        original = flip.ticket
+        for item in targets:
+            if (type(item) is dict and item.get("instance") == original["instance"]
+                    and item.get("pid") == win.scope[2] and item.get("window") == win.hwnd
+                    and item.get("kind") == "checkbox" and type(item.get("hwnd")) is int
+                    and item["hwnd"] > 0 and type(item.get("id")) is int
+                    and ((item["id"] == original["id"] and item["hwnd"] != original["hwnd"])
+                         or (item["hwnd"] == original["hwnd"] and item["id"] != original["id"]))):
+                action.retire()
+                win.task._invalidate_observations(win.hwnd)
+
+
 class CheckboxPanel:
     """An explicit list of auto-checkboxes on one verified window. Reads do not mutate."""
     def __init__(self, win, handles):
@@ -537,6 +683,7 @@ class CheckboxPanel:
             check(len(tickets)==len(selectors) and all(
                 str(t["id"])==q["id"] and t["name"]==q["name"] for t,q in zip(tickets,selectors)),
                 "checkbox mismatch","window_changed")
+            _note_checks(win, tickets)
             panel = cls(win,[t["hwnd"] for t in tickets])
             check(panel._tickets == tickets,"panel changed during discovery","window_changed")
             return panel
@@ -582,6 +729,7 @@ class CheckboxPanel:
         check(tuple(t["hwnd"] for t in tickets) == self.handles and all(
               t["pid"] == w.scope[2] and t["window"] == w.hwnd and t["kind"] == "checkbox"
               and type(t["checked"]) is bool for t in tickets), "native target mismatch","window_changed")
+        _note_checks(w, tickets)
         if self._identity is not None:
             check(_fingerprint(tickets) == self._identity, "rediscover panel", "window_changed")
         w.task.counts["panel_reads"] += 1
