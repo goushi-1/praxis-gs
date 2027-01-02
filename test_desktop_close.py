@@ -387,6 +387,117 @@ class CleanClose(unittest.TestCase):
         self.assertFalse(self.t._window_checks or self.t._surface_checks)
         self.assertEqual(self.released, 1)
 
+    def _during_listing(self, source, *, preview=False, kind="replacement", at=2, self_owned=True):
+        from contextlib import ExitStack
+        from desktop_inventory import _owner_readers
+
+        b, task = self.b, self.t
+        self.ime()
+        held = task.native.windows
+        reads, observed = [], []
+
+        def state():
+            reads.append(1)
+            if len(reads) != at:
+                return CLEAN
+            with ExitStack() as restore:
+                for mapping in (b.hosts, b.states, b.names, b.dll, b.rows, b.listed):
+                    restore.enter_context(patch.dict(mapping))
+                if source == "inventory":
+                    if kind != "stable":
+                        b.remove(17)
+                    if kind == "incomplete":
+                        restore.enter_context(patch.object(b, "skipped", 1))
+                    if kind == "other":
+                        b.add(29, pid=200, tid=18)
+                    opts = {"pid":200 if kind == "other" else 100}
+                    if kind == "all":
+                        opts.clear()
+                    report = task.inventory("demo.exe", **opts)
+                    observed.append((report["complete"], [r["window_id"] for r in report["windows"]]))
+                else:
+                    if kind != "omitted":
+                        b.add(27 if kind == "other" else 17, pid=200, tid=18)
+                    if not self_owned:
+                        other = restore.enter_context(d.DesktopTask(backend=fixture.Application()))
+                        other.backend.add(17, pid=200, tid=18)
+                        rows = other.windows("demo.exe")
+                    elif source == "task":
+                        rows = task.windows("demo.exe")
+                    else:
+                        rows = held("demo.exe", exact=source == "exact")
+                    observed.append([(r["window_id"],r["pid"]) for r in rows if r["pid"] != 100])
+            return CLEAN
+
+        mode = "read" if preview else "background"
+        with patch.object(close, "_default_ime", return_value=17):
+            if self_owned and kind in ("replacement", "absent", "all"):
+                with self.assertRaises(d.TaskError) as error:
+                    self.request(state, mode=mode)
+                self.assertEqual(error.exception.info["delivery"], "not_sent")
+                self.assertFalse(error.exception.info["dispatch_started"] or self.calls or self.finished)
+            else:
+                response = self.request(state, mode=mode)
+                self.assertEqual(response["status"], "planned" if preview else "exited")
+                self.assertEqual(self.calls, [] if preview else [9])
+        if source == "inventory":
+            expected = {"stable":["w-9","w-17"], "other":["w-29"]}.get(kind, ["w-9"])
+            self.assertEqual(observed, [(kind != "incomplete", expected)])
+        else:
+            expected = [] if kind == "omitted" else [("w-27" if kind == "other" else "w-17", 200)]
+            self.assertEqual(observed, [expected])
+        self.assertFalse(task._window_checks or task._surface_checks or _owner_readers.get())
+        # A confirmed exit retires its own window. A refused preview or
+        # write must not permanently retire either HWND.
+        self.assertEqual("w-9" in task._retired, self.finished)
+        self.assertNotIn("w-17", task._retired)
+        self.assertEqual(self.released, 1)
+
+    def test_other_pid_reuses_helper_in_held_adapter(self):
+        self._during_listing("ordinary")
+
+    def test_other_pid_reuses_helper_in_held_adapter_preview(self):
+        self._during_listing("ordinary", preview=True)
+
+    def test_other_pid_reuses_helper_in_held_exact(self):
+        self._during_listing("exact")
+
+    def test_other_pid_reuses_helper_in_held_exact_preview(self):
+        self._during_listing("exact", preview=True)
+
+    def test_other_pid_reuses_helper_in_task_list(self):
+        self._during_listing("task", at=1)
+
+    def test_other_pid_reuses_helper_in_task_list_preview(self):
+        self._during_listing("task", preview=True, at=3)
+
+    def test_helper_absent_from_full_process_inventory(self):
+        self._during_listing("inventory", kind="absent")
+
+    def test_helper_absent_from_full_process_preview(self):
+        self._during_listing("inventory", kind="absent", preview=True)
+
+    def test_helper_absent_when_application_filter_covers_all_instances(self):
+        self._during_listing("inventory", kind="all", at=3)
+
+    def test_other_pid_inventory_does_not_cover_this_hidden_helper(self):
+        self._during_listing("inventory", kind="other")
+
+    def test_abi_omission_is_not_a_complete_hidden_window_census(self):
+        self._during_listing("ordinary", kind="omitted")
+
+    def test_incomplete_inventory_does_not_prove_helper_loss(self):
+        self._during_listing("inventory", kind="incomplete")
+
+    def test_only_a_different_hwnd_in_another_pid(self):
+        self._during_listing("exact", kind="other")
+
+    def test_same_hwnd_reported_in_different_task(self):
+        self._during_listing("ordinary", self_owned=False)
+
+    def test_stable_complete_inventory_is_allowed(self):
+        self._during_listing("inventory", kind="stable")
+
     def test_surface_helper_thread_changed_then_restored(self):
         self._nested_ime("thread")
 

@@ -78,9 +78,9 @@ _owner_readers = ContextVar("desktop_owner_samples", default=())
 
 
 @contextmanager
-def _observe_owners(task, remember):
-    """Include intermediate PID/TID reads before filtering, even if enumeration aborts."""
-    token = _owner_readers.set((*_owner_readers.get(), (task, remember)))
+def _observe_owners(task, remember, *, census=None):
+    """Report individual owner probes separately from a completed system census."""
+    token = _owner_readers.set((*_owner_readers.get(), (task, remember, census)))
     try:
         yield
     finally:
@@ -88,7 +88,7 @@ def _observe_owners(task, remember):
 
 
 def _notify_owner(task, hwnd, pair, class_name=None):
-    for owner, remember in _owner_readers.get():
+    for owner, remember, _ in _owner_readers.get():
         if owner is task:
             remember(hwnd, pair, class_name)
 
@@ -664,6 +664,13 @@ def inventory(task, app, pid, tray, titles, timeout_ms):
                 task._inventory_classes[int(r["window_id"][2:])] = r["inventory_class"]
                 task._listed.setdefault(r["app"].casefold(), set()).add(r["window_id"])
         budget()
+        # Only a complete, in-scope Win32 census can establish an omission.
+        # A native visible-window list or partial walk contributes positives only.
+        if complete:
+            for owner, _, census in _owner_readers.get():
+                if owner is task and census is not None:
+                    census(selected, pairs)
+            budget()
         return dict(status=status, next_check=_NEXT.get(status, "inspect_window_evidence"),
                     apps=apps, windows=windows, candidate_ids=candidates, skipped=skipped,
                     complete=complete, delivery="not_sent")

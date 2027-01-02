@@ -119,12 +119,21 @@ def _single(w, watch):
 def _preflight(w, watch, writing, document_state, exited):
     """Nested lists and owner probes can disprove safety, never authorize closing."""
     task = w.task
-    seen, non_ime = set(), set()
+    seen, foreign, non_ime = set(), set(), set()
     unavailable = False
+    continuous = None
 
     def listed(wid, pid):
-        if pid == w.scope[2]:
-            seen.add(wid)
+        # Even a list filtered to another process can disprove ownership
+        # of this exact HWND. Do not infer absence from a projected list.
+        (seen if pid == w.scope[2] else foreign).add(wid)
+
+    def census(selected, pairs):
+        nonlocal continuous
+        if selected(w.scope[1], w.scope[2]):
+            # Include the first census, before the default helper is known.
+            owned = {hwnd for hwnd, pair in pairs.items() if pair[0] == w.scope[2]}
+            continuous = owned if continuous is None else continuous & owned
 
     def observed(hwnd, pair, facts):
         nonlocal unavailable
@@ -193,7 +202,7 @@ def _preflight(w, watch, writing, document_state, exited):
     task._window_checks.add(listed)
     task._surface_checks.add(surfaces)
     try:
-        with _observe_facts(task, observed), _observe_owners(task, owner_sample):
+        with _observe_facts(task, observed), _observe_owners(task, owner_sample, census=census):
             check(w.hwnd != watch.front, "background close requires an inactive window", "policy_denied")
             helper = _single(w, watch)
             before = _clean(document_state)
@@ -230,7 +239,9 @@ def _preflight(w, watch, writing, document_state, exited):
             watch.remaining()
         # Evidence is scoped to this request. A current clean result cannot
         # cancel an observed disabled main frame or a transient second window.
-        changed = not seen <= {f"w-{hwnd}" for hwnd in expected} or helper in non_ime
+        allowed = {f"w-{hwnd}" for hwnd in expected}
+        changed = (not seen <= allowed or not foreign.isdisjoint(allowed) or helper in non_ime
+                   or continuous is None or not expected.keys() <= continuous)
         if unavailable or changed or unresolved:
             task._invalidate_observations(w.hwnd)
             if unresolved:
