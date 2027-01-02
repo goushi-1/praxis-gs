@@ -8,7 +8,7 @@ from desktop_inventory import _Win32, _provider, _require_main
 from desktop_lifecycle import _Watch
 from desktop_placement import _displays, _frame, _physical, _rect
 from desktop_points import _Point, _client, _contains, _fixed_frame, _hit, _sample
-from desktop_task import BLOCKED, TaskError, _native_error, check
+from desktop_task import BLOCKED, TaskError, _ancestors, _native_error, check
 
 
 def _element_at(pid, screen, remaining):
@@ -79,6 +79,9 @@ def _read_hit(w, source, where, point, space, watch):
           "require an independent unique control key", "unavailable")
     check(item["ref_id"] and item["visible"] and not BLOCKED.intersection(item["states"])
           and path not in view._redacted, "target is not a visible unprotected element", "unavailable")
+    check(not any(BLOCKED.intersection(parent.get("states", ())) for parent in _ancestors(view._nodes, path)),
+          "control has an inactive ancestor", "unavailable")
+    view._ref(path)
     rect = _rect(item["bounds"])
     left, top, width, height = rect
     x, y = (left + width//2, top + height//2) if point is None else point
@@ -99,9 +102,7 @@ def _read_hit(w, source, where, point, space, watch):
     return projected, path, item["role"], item["automation_id"], item["name"], rect, chain
 
 
-def hit_test(w, where, point, space, timeout_ms):
-    """Check a selector against a pixel twice. Never create a transferable dispatch grant."""
-    watch = _Watch(w.task, timeout_ms)
+def _arguments(w, where, point, space):
     check(w._exact and w.title and w.hwnd in w.task._inventory_classes,
           "bind an exact inventory window first", "unavailable")
     check(type(where) is dict and where, "need a stable selector")
@@ -110,6 +111,12 @@ def hit_test(w, where, point, space, timeout_ms):
           (type(point) in (list,tuple) and len(point) == 2
            and all(type(v) is int and -(2**31) <= v < 2**31 for v in point)),
           "provide a physical point or use the screen-space center")
+
+
+def hit_test(w, where, point, space, timeout_ms):
+    """Check a selector against a pixel twice. Never create a transferable dispatch grant."""
+    watch = _Watch(w.task, timeout_ms)
+    _arguments(w, where, point, space)
     source = _provider(w.task)
     try:
         with watch, w.task.timed("control_hit"), _physical(source), _fixed_frame(w) as require:

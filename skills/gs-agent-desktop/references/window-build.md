@@ -281,3 +281,5 @@ try {
 [物理坐标](physical-points.md)复用窗口枚举与现有像素 DPI 核验。通过系统 ClientToScreen 和 ScreenToClient 双向核对，结合 WindowFromPhysicalPoint 和 GA_ROOT 验证物理点的窗口归属。无新增 DLL 导出或第三方依赖。
 
 控件级命中检查复用 [PR #14 的运行时父链读取](https://github.com/goushi-1/praxis-gs/blob/8cd1876eec36f55c0385241640d357f8e91b412f/skills/gs-agent-desktop/scripts/desktop_identity.py)。按 Windows SDK 10.0.26100 的 UIAutomationClient.h 调用 ElementFromPoint，POINT 按值传递。每次调用结束释放 COM 客户端、命中对象和运行时标识数组。没有新增随包 DLL 导出。
+
+窗口悬停仅复用现有窗口和控件核验通路。前台指针按 Windows API 的物理像素读取和定位，调用方与目标的完整性比较参考上游 [Windows 权限判断](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/windows/src/input/elevation.rs)。仅查询当前进程和目标进程的完整性级别。句柄按次关闭，不申请提权。随包 ABI 7 DLL、补丁和许可保持原样。

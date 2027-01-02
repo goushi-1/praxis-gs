@@ -739,6 +739,7 @@ class DesktopTask:
         self._pending_steps = None
         self.grants = set()
         self._foreground_limits = {}
+        self._pointer_pending = False
         self._last_launch = None
         self._launch_pending = False
         self._placement_pending = False
@@ -1300,7 +1301,7 @@ class DesktopTask:
         self.ready()
         check(self.write and authorized is True and window.task is self and scope in ("window","app","task")
               and isinstance(actions,(list,tuple,set)) and actions
-              and set(actions)<=FOREGROUND|{"activate", "maximize"}, "explicit foreground grant required", "permission")
+              and set(actions)<=FOREGROUND|{"activate", "maximize", "hover"}, "explicit foreground grant required", "permission")
         window.verify()
         for a in actions:
             grant = (scope, window.grant_key(scope), a)
@@ -1321,6 +1322,8 @@ class DesktopTask:
         return dict(previous_delivery="unknown", request_delivery="not_sent", recheck_before_retry=True)
 
     def _needs_reconciliation(self):
+        if self._pointer_pending:
+            return True
         active = self._interruption
         return (self._launch_pending or self._placement_pending
                 or (active is not None and active.started and active.goal is not None))
@@ -1481,6 +1484,11 @@ class Window:
     def _background_context(self):
         context = self._interaction_context()
         return context if context and context[0] != self.hwnd else None
+
+    def hover(self, where, *, point=None, space="screen", mode="read", timeout_ms=3000):
+        """Observe the hit or explicitly move to the proven foreground target once."""
+        from desktop_hover import hover
+        return hover(self, where, point, space, mode, timeout_ms)
 
     def hit_test(self, where, *, point=None, space="screen", timeout_ms=3000):
         """Compare the physical hit and a unique UIA control twice. No input or grant."""
@@ -1796,12 +1804,12 @@ class Window:
             raise error from exc
 
     @contextmanager
-    def _guard(self, headed, receipt=None, *, reviewing=False):
+    def _guard(self, headed, receipt=None, *, reviewing=False, exit_probe=None):
         try:
             with _exclusive():
                 self.task._guarded = receipt
                 try:
-                    with self._watch(headed, receipt, reviewing=reviewing) as check_now:
+                    with self._watch(headed, receipt, reviewing=reviewing, exit_probe=exit_probe) as check_now:
                         yield check_now
                 finally:
                     self.task._guarded = None
@@ -1811,7 +1819,7 @@ class Window:
             raise
 
     @contextmanager
-    def _watch(self, headed, receipt=None, *, reviewing=False):
+    def _watch(self, headed, receipt=None, *, reviewing=False, exit_probe=None):
         self.verify()
         monitor_input = headed or reviewing or (receipt is not None and receipt.clearing)
         try:
@@ -1869,19 +1877,29 @@ class Window:
             # Publish on the owner thread, including when the guarded read
             # raised before the next poll. Do not replace that exception.
             self.task.paused = True
+            if first["signal"][0] == "foreground_changed" and not first.get("counted"):
+                self.task.counts["focus_changes"] += 1
+                first["counted"] = True
             if first.get("thread_changed"):
                 self.task._owner_changed(self.hwnd)
             if receipt is not None:
                 receipt.note_conflict(first["signal"], reviewing=reviewing,
                                       thread_changed=first.get("thread_changed",False))
 
-        def check_now(next_stage=None):
+        def check_now(next_stage=None, *, final_probe=None):
             nonlocal stage
             if not conflict.is_set():
                 sample()
             if not conflict.is_set():
                 self.verify()
-                if reviewing or receipt is not None and (next_stage=="dispatch" or done.is_set()):
+                # A guarded Win32 probe may block even after verification.
+                # Sample the original input context after it, before dispatch.
+                if final_probe is not None:
+                    final_probe()
+                # The watcher has joined for the final verify. Even actions
+                # without a Receipt must sample again after this blocking read.
+                if (done.is_set() or final_probe is not None or reviewing
+                        or (receipt is not None and next_stage == "dispatch")):
                     sample()
             if conflict.is_set():
                 pause()
@@ -1905,9 +1923,9 @@ class Window:
             watcher.join()
             if conflict.is_set():
                 pause()
-                if first["signal"][0]=="foreground_changed":
-                    self.task.counts["focus_changes"] += 1
-        check_now()
+        # Only a normal exit may confirm a result. The interaction lock
+        # and the original foreground/thread/input baseline are still live.
+        check_now(final_probe=exit_probe)
 
     def capabilities(self, requests, *, view=None, timeout_ms=3000):
         """Read-only, one complete observation or no results. Never accepts callbacks."""
