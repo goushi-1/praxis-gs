@@ -1480,6 +1480,11 @@ class Window:
         from desktop_hit import hit_test
         return hit_test(self, where, point, space, timeout_ms)
 
+    def selection(self, where, *, expected, plain, timeout_ms=3000):
+        """Inspect a validated ordinary EDIT range without changing focus or selecting text."""
+        from desktop_selection import selection
+        return selection(self, where, expected, plain, timeout_ms)
+
     def point(self, x, y, *, space="client", timeout_ms=3000):
         """Convert one physical point and inspect window-level hit evidence, without input."""
         from desktop_points import point
