@@ -121,6 +121,8 @@ def screenshot(w, authorized, timeout_ms):
             with _physical(source):
                 screens = _displays(w)
                 before = _sample(w, source, watch)
+                check(screens == _displays(w), "display changed before capture", "window_changed")
+                watch.remaining()
                 exact = nc._exact_input(before[0])
                 watch.stage = "window_capture"
                 png, width, height, scale = _copy_image(w.backend.native, exact, watch.remaining)
@@ -129,7 +131,8 @@ def screenshot(w, authorized, timeout_ms):
                 _validate_png(png, width, height, watch.remaining)
                 candidates = [frame for frame in before[3] if frame[2:] == (width, height)]
                 check(len(candidates) == 1, "unproven capture coordinates", "unavailable")
-                check(screens == _displays(w) and before == _sample(w, source, watch),
+                check(screens == _displays(w) and before == _sample(w, source, watch)
+                      and screens == _displays(w),
                       "display, frame or window changed during capture", "window_changed")
                 watch.remaining()
         return Capture(w.scope[0], candidates[0], scale, png)

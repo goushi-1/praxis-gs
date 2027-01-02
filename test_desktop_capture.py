@@ -163,6 +163,27 @@ class ExactFrame(unittest.TestCase):
         self.change = lambda: self.backend.set_frame((-490, 30, 280, 130))
         self.denied("window_changed")
 
+    def test_layout_changed_during_pre_capture_enumeration(self):
+        windows = self.backend.windows
+        def switch(*args, **kwargs):
+            result = windows(*args, **kwargs)
+            self.backend.monitors[0]["scale"] = 1.5
+            return result
+        with patch.object(self.backend, "windows", switch):
+            self.denied("window_changed")
+        self.grab.assert_not_called()
+
+    def test_layout_changed_during_final_enumeration(self):
+        windows = self.backend.windows
+        def switch(*args, **kwargs):
+            result = windows(*args, **kwargs)
+            if self.grab.call_count:
+                self.backend.monitors.pop(0)
+            return result
+        with patch.object(self.backend, "windows", switch):
+            self.denied("window_changed")
+        self.assertEqual(self.grab.call_count, 1)
+
     def test_changed_monitor(self):
         self.change = lambda: self.backend.monitors[1].update(scale=1.25)
         self.denied("window_changed")
