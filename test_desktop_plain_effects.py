@@ -281,7 +281,7 @@ class PlainEffects(unittest.TestCase):
                     self.assertNotIn(text, str(row))
                 self.assertEqual(len(self.b.log),1)
                 self.assertFalse(row["retired"])
-        self.assertEqual(len(self.b.reads), 15)
+        self.assertEqual([sent for sent, *_ in self.b.reads], [0, 0] + [1] * 14)
 
     def test_local_empty_cannot_override_whole_whitespace(self):
         self.b.on_read = lambda snap: self.b.field(snap).update(value="   ")
@@ -666,7 +666,7 @@ class PlainEffects(unittest.TestCase):
         self.b.change=lambda item: self.clock.sleep(.100) if self.b.log else None
         row=self.stopped(code="unknown",timeout_ms=200)
         self.assertEqual((row["review_error"],row["delivery"],row["samples"]),("timeout","unknown",1))
-        self.assertEqual(len(self.b.reads),2)
+        self.assertEqual([sent for sent, *_ in self.b.reads], [0, 0] + [1])
 
     def test_stability_interval_starts_after_supplement(self):
         def slow(item):
@@ -691,19 +691,19 @@ class PlainEffects(unittest.TestCase):
     def test_a_disappearing_reader_cannot_be_replaced_by_post_state(self):
         self.b.on_send=lambda: setattr(self.b,"local_fields",False)
         self.assertEqual(self.stopped()["cause"],"unavailable")
-        self.assertEqual(len(self.b.reads),1)
+        self.assertEqual([sent for sent, *_ in self.b.reads], [0, 0])
 
     def test_missing_field_and_nonempty_read_stop_without_another_probe(self):
         self.b.on_send=lambda: setattr(self.b,"change",lambda item: item.update(value="  "))
         row=self.stopped()
         self.assertEqual((row["cause"],row["samples"]),("verification_failed",1))
-        self.assertEqual(len(self.b.reads),2)
+        self.assertEqual([sent for sent, *_ in self.b.reads], [0, 0] + [1])
 
     def test_supplemental_read_never_reuses_a_superseded_view(self):
         self.b.on_send=lambda: setattr(self.b,"change",lambda item: self.w.inspect())
         row=self.stopped()
         self.assertEqual((row["cause"],row["effect"]),("unavailable","unverified"))
-        self.assertEqual(len(self.b.reads),2)
+        self.assertEqual([sent for sent, *_ in self.b.reads], [0, 0] + [1])
 
     def test_stale_input_during_preflight_cannot_dispatch(self):
         self.b.change=lambda item: setattr(self.b,"tick",1)

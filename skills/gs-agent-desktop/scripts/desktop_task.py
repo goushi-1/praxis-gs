@@ -2037,16 +2037,24 @@ class Window:
                     if navigation:
                         check(key_proof == self._key_proof(view, path, record, guard),
                               "keyboard focus or ancestor changed", "window_changed")
-                        check(not t.counts["save_pending"] and not t._pending_recovery
-                              and not t._unconfirmed_dispatch, "pending operation", "permission")
+                        # Runtime ancestry and GUI focus queries may block.
+                        # Bind the result back to the original document.
+                        record._current()
                 else:
                     self._dispatch_identity()
                 # An identical editor slot can switch records during the new
                 # snapshot, field probe or exact-window enumeration. Keep the
                 # early veto and close the interval on the dispatch side too.
+                if expect is not None and record.clearing:
+                    view, ref = record.confirm_old_text(view, path, ref, where, expected, guard)
                 if field_panel is not None:
                     field_panel._check_record(required=view._limited)
                 guard("dispatch")
+                if expect is not None:
+                    t.ready()
+                    check(not t.counts["save_pending"] and t._pending_recovery is None
+                          and not t._unconfirmed_dispatch and not t._needs_reconciliation(),
+                          "pending operation", "permission")
                 check(view._current() and not t.paused, "preflight changed", "window_changed")
                 check(t.write, "task is no longer writable", "permission")
                 if headed:
