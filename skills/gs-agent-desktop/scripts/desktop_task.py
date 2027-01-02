@@ -1294,7 +1294,7 @@ class DesktopTask:
         self.ready()
         check(self.write and authorized is True and window.task is self and scope in ("window","app","task")
               and isinstance(actions,(list,tuple,set)) and actions
-              and set(actions)<=FOREGROUND|{"activate", "maximize", "hover"}, "explicit foreground grant required", "permission")
+              and set(actions)<=FOREGROUND|{"activate", "maximize", "hover", "mouse_move"}, "explicit foreground grant required", "permission")
         window.verify()
         for a in actions:
             grant = (scope, window.grant_key(scope), a)
@@ -1477,6 +1477,11 @@ class Window:
     def _background_context(self):
         context = self._interaction_context()
         return context if context and context[0] != self.hwnd else None
+
+    def mouse_move(self, x, y, *, space="client", mode="read", timeout_ms=3000):
+        """Inspect the coordinate or move once within the authorized foreground client."""
+        from desktop_hover import mouse_move
+        return mouse_move(self, x, y, space, mode, timeout_ms)
 
     def hover(self, where, *, point=None, space="screen", mode="read", timeout_ms=3000):
         """Observe the hit or explicitly move to the proven foreground target once."""

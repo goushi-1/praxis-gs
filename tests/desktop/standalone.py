@@ -227,6 +227,13 @@ def exercise(root, scripts, dll, total):
             cases["hover_denied"] = error.code
         else:
             raise AssertionError("read-only hover")
+        try:
+            d.Window(task, ("w-1", app, 1, 1, 1), 16, "standalone").mouse_move(5, 6, mode="foreground")
+        except d.TaskError as error:
+            assert error.code == "permission" and error.info["delivery"] == "not_sent"
+            cases["move_denied"] = error.code
+        else:
+            raise AssertionError("read-only pointer move")
         # This unbound object cannot access the host or use an application fallback.
         unbound = d.Window(task, ("w-1", app, 1, 1, 1), 16, "standalone")
         for key, call in (("frame_missing", unbound.placement),

@@ -4,11 +4,11 @@ import os
 import time
 
 from background_controls import _GuiThreadInfo
-from desktop_hit import _arguments, _read_hit, _recheck_point
+from desktop_hit import _arguments, _element_at, _read_hit, _recheck_point
 from desktop_inventory import _Win32, _function, _provider
 from desktop_lifecycle import _state
 from desktop_placement import _physical
-from desktop_points import _Point, _fixed_frame
+from desktop_points import _Point, _fixed_frame, _point_arguments, _sample
 from desktop_task import TaskError, _native_error, _timeout, check
 
 
@@ -85,8 +85,47 @@ class _Budget:
     def remaining(self):
         self.guard()
         left = self.end - time.perf_counter()
-        check(left > 0, "hover deadline", "timeout")
+        check(left > 0, "pointer movement deadline", "timeout")
         return max(1, int(left*1000))
+
+
+def _pixel_target(w, source, sample, budget):
+    position, owner = sample[:2]
+    check(position["client"] is not None, "non-client pointer move refused", "policy_denied")
+    check(position["hit"] == "inside_window" and owner,
+          "unverified pointer target", "unavailable", evidence=position["hit"])
+    # The caller selected a position, not a control. Never return a runtime
+    # identifier, promote it into an element reference or infer a field name.
+    at = _element_at if isinstance(source, _Win32) else source.pixel_target
+    runtime = at(w.scope[2], position["screen"], budget.remaining)
+    check(type(runtime) is tuple and 1 <= len(runtime) <= 128 and all(type(v) is int for v in runtime),
+          "no reliable element at the destination", "unavailable")
+    budget.remaining()
+    return runtime
+
+
+def mouse_move(w, x, y, space, mode, timeout_ms):
+    """A position inside the bound client's area, never a click or a window activation."""
+    w.task.ready()
+    end = time.perf_counter() + _timeout(timeout_ms) / 1000
+    check(type(mode) is str and mode in ("read", "foreground"), "explicit foreground only", "policy_denied")
+    if mode == "read":
+        return dict(w.point(x, y, space=space, timeout_ms=timeout_ms), status="observed", dispatch_started=False)
+    _state(w.task)
+    w._approved("mouse_move")
+    _point_arguments(w, x, y, space)
+
+    def probe(source, budget):
+        sample = _sample(w, source, budget, space, x, y)
+        return sample, _pixel_target(w, source, sample, budget)
+
+    def recheck(source, result, budget):
+        sample, runtime = result
+        check(_pixel_target(w, source, sample, budget) == runtime,
+              "pointer destination changed", "window_changed")
+        _recheck_point(w, source, result, budget)
+
+    return _move(w, "mouse_move", end, probe, recheck)
 
 
 def hover(w, where, point, space, mode, timeout_ms):
@@ -101,24 +140,36 @@ def hover(w, where, point, space, mode, timeout_ms):
     _state(task)
     w._approved("hover")
     _arguments(w, where, point, space)
+
+    def probe(source, budget):
+        return _read_hit(w, source, where, point, space, budget)
+
+    def recheck(source, result, budget):
+        _recheck_point(w, source, result, budget)
+
+    return _move(w, "hover", end, probe, recheck)
+
+
+def _move(w, operation, end, probe, recheck):
+    task = w.task
     source = _provider(task)
     started = False
-    stage = "hover_preflight"
+    stage = operation + "_preflight"
     try:
-        with _physical(source), _fixed_frame(w) as require, w._guard(True) as guard, task.timed("hover"):
+        with _physical(source), _fixed_frame(w) as require, w._guard(True) as guard, task.timed(operation):
             budget = _Budget(end, guard)
             budget.remaining()
             before = _cursor(source, w)
-            first = _read_hit(w, source, where, point, space, budget)
+            first = probe(source, budget)
             require(first[0][3])
             screen = first[0][0]["screen"]
             task._invalidate_observations()
             move = _prepare(source, w)
-            stage = "hover_dispatch"
-            second = _read_hit(w, source, where, point, space, budget)
+            stage = operation + "_dispatch"
+            second = probe(source, budget)
             check(first == second, "target moved or was replaced", "window_changed")
             check(before == _cursor(source, w), "pointer moved", "input_conflict", conflict_reason="pointer_changed")
-            _recheck_point(w, source, second, budget)
+            recheck(source, second, budget)
 
             def final_pointer():
                 # A programmatic move need not advance the system input tick.
@@ -127,15 +178,15 @@ def hover(w, where, point, space, mode, timeout_ms):
 
             budget.remaining()
             guard("dispatch", final_probe=final_pointer)
-            check(time.perf_counter() < end, "hover deadline", "timeout")
-            w._approved("hover")
+            check(time.perf_counter() < end, "pointer movement deadline", "timeout")
+            w._approved(operation)
             _state(task)
             require(first[0][3])
             if before == screen:
                 return dict(status="already", delivery="not_sent", dispatch_started=False, screen=screen)
             started = True
             move(*screen)
-            stage = "hover_verify"
+            stage = operation + "_verify"
             guard("verify")
             task._invalidate_observations()
             due = None
@@ -143,12 +194,12 @@ def hover(w, where, point, space, mode, timeout_ms):
                 sampled = time.perf_counter()
                 budget.remaining()
                 check(_cursor(source, w) == screen, "cursor position changed", "verification_failed")
-                check(_read_hit(w, source, where, point, space, budget) == first,
-                      "hover target changed", "window_changed")
-                _recheck_point(w, source, first, budget)
+                check(probe(source, budget) == first,
+                      "pointer target changed", "window_changed")
+                recheck(source, first, budget)
                 check(_cursor(source, w) == screen, "cursor moved during readback", "verification_failed")
                 _state(task)
-                w._approved("hover")
+                w._approved(operation)
                 budget.remaining()
                 require(first[0][3])
                 if due is None:
@@ -158,7 +209,7 @@ def hover(w, where, point, space, mode, timeout_ms):
                 delay = min(due - time.perf_counter(), budget.remaining()/1000)
                 if delay > 0:
                     time.sleep(delay)
-        check(time.perf_counter() < end, "hover deadline", "timeout")
+        check(time.perf_counter() < end, "pointer movement deadline", "timeout")
         return dict(status="position_verified", delivery="acknowledged", dispatch_started=True,
                     screen=screen, application_effect="unverified")
     except BaseException as exc:
@@ -169,8 +220,8 @@ def hover(w, where, point, space, mode, timeout_ms):
             raise
         failure = exc if isinstance(exc, TaskError) else TaskError(_native_error(exc), "cannot verify pointer position")
         failure.info.setdefault("stage", stage)
-        failure.info.update(operation="hover", dispatch_started=started,
+        failure.info.update(operation=operation, dispatch_started=started,
                             delivery="unknown" if started else "not_sent", recheck_before_retry=started)
         if started:
-            failure.info["recovery"] = "Inspect the cursor and application. Do not replay a possible hover."
+            failure.info["recovery"] = "Inspect the cursor and application. Do not replay a possible pointer move."
         raise failure from None

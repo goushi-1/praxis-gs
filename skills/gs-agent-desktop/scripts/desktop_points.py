@@ -121,13 +121,17 @@ def _sample(w, source, watch, space, x, y):
     return result, identity, screens, area, client, normal
 
 
-def point(w, x, y, space, timeout_ms):
-    watch = _Watch(w.task, timeout_ms)
+def _point_arguments(w, x, y, space):
     check(w._exact and w.title and w.hwnd in w.task._inventory_classes,
           "bind an exact inventory window first", "unavailable")
     check(type(space) is str and space in ("screen", "window", "client")
           and all(type(v) is int and -(2**31) <= v < 2**31 for v in (x,y)),
           "expected a point in signed physical pixels")
+
+
+def point(w, x, y, space, timeout_ms):
+    watch = _Watch(w.task, timeout_ms)
+    _point_arguments(w, x, y, space)
     try:
         with watch, w.task.timed("point"):
             source = _provider(w.task)
