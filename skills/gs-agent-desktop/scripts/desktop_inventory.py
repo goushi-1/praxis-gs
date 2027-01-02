@@ -74,8 +74,28 @@ def _note_process(task, pid, name, stamp=None):
             _retire(task, int(wid[2:]))
 
 
+_owner_readers = ContextVar("desktop_owner_samples", default=())
+
+
+@contextmanager
+def _observe_owners(task, remember):
+    """Include intermediate PID/TID reads before filtering, even if enumeration aborts."""
+    token = _owner_readers.set((*_owner_readers.get(), (task, remember)))
+    try:
+        yield
+    finally:
+        _owner_readers.reset(token)
+
+
+def _notify_owner(task, hwnd, pair, class_name=None):
+    for owner, remember in _owner_readers.get():
+        if owner is task:
+            remember(hwnd, pair, class_name)
+
+
 def _note_owner(task, hwnd, pair, class_name=None):
     """Record a contradiction for this HWND. A lack of evidence proves no replacement."""
+    _notify_owner(task, hwnd, pair, class_name)
     bound = task.instances.get(f"w-{hwnd}") if task is not None else None
     if not bound:
         return False
@@ -319,6 +339,7 @@ def _exists(source, hwnd):
 
 def _failed_owner(task, hwnd, exc):
     """Apply to the actual HWND visited, including callbacks outside the result filter."""
+    _notify_owner(task, hwnd, None)
     if task is not None and f"w-{hwnd}" in task.instances:
         if _native_error(exc) == "window_changed":
             _retire(task, hwnd)

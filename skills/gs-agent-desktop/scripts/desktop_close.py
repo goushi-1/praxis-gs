@@ -3,8 +3,8 @@ import re
 from contextlib import contextmanager, nullcontext
 import ctypes as C
 
-from desktop_inventory import (_Win32, _condition, _exists, _function, _handles, _observe_facts, _provider,
-                               _read_owner, _require_main, _same_token, _win_error, require_candidate)
+from desktop_inventory import (_Win32, _condition, _exists, _function, _handles, _observe_facts, _observe_owners,
+                               _provider, _read_owner, _require_main, _same_token, _win_error, require_candidate)
 from desktop_lifecycle import _Watch, _state
 from desktop_task import TaskError, _exclusive, _native_error, check
 
@@ -135,7 +135,15 @@ def _preflight(w, watch, writing, document_state, exited):
             if not _inert_ime(w, pair, facts):
                 non_ime.add(hwnd)
 
+    helper = None
     unresolved = False
+
+    def owner_sample(hwnd, pair, name):
+        # The auxiliary HWND is never attached as a task target. Remember
+        # negative evidence even inside a filtered or interrupted owner walk.
+        if hwnd == helper or (pair and pair[0] == w.scope[2]):
+            if pair != (w.scope[2], w.scope[4]) or name not in (None, "IME"):
+                non_ime.add(hwnd)
 
     def surfaces(scope, items):
         nonlocal unresolved
@@ -149,14 +157,23 @@ def _preflight(w, watch, writing, document_state, exited):
             candidates = {(row["surface_id"], row.get("kind")) for row in items
                           if row.get("pid") == pid and row.get("surface_id") != w.scope[0]
                           and re.fullmatch(r"w-[1-9][0-9]{0,19}", row.get("surface_id") or "")}
-            if not candidates:
+            if not candidates and helper is None:
                 return
             source = _provider(task)
-            frames = _handles(task, source, {pid}, set(), watch.remaining)
+            ids = {w.hwnd}
+            if helper is not None:
+                ids.add(helper)
+            frames = _handles(task, source, {pid}, ids, watch.remaining)
             for hwnd, pair in frames.items():
                 listed(f"w-{hwnd}", pair[0])
-            if frames.get(w.hwnd) != (pid, w.scope[4]):
+            if any(frames.get(hwnd) != (pid, w.scope[4]) for hwnd in ids):
                 unresolved = True
+            elif helper is not None:
+                # Even a menu-only result may have caused this enumeration.
+                # Recheck the exemption now, not after the callback returns.
+                watch.remaining()
+                _check_ime(w, source, helper)
+                watch.remaining()
             for key, kind in candidates:
                 if kind != "window":
                     continue
@@ -176,7 +193,7 @@ def _preflight(w, watch, writing, document_state, exited):
     task._window_checks.add(listed)
     task._surface_checks.add(surfaces)
     try:
-        with _observe_facts(task, observed):
+        with _observe_facts(task, observed), _observe_owners(task, owner_sample):
             check(w.hwnd != watch.front, "background close requires an inactive window", "policy_denied")
             helper = _single(w, watch)
             before = _clean(document_state)

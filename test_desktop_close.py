@@ -334,6 +334,133 @@ class CleanClose(unittest.TestCase):
         item.update(class_name="IME", owner_id="w-9", enabled=False, visible=False, nonempty=False)
         return item
 
+    def _nested_ime(self, change, *, mode="background", kind="window", catch=False):
+        helper = self.ime()
+        calls = []
+        seen = []
+        stable = change == "stable"
+        rows = [dict(pid=100, kind=kind, surface_id="w-17" if kind == "window" else "w-44")]
+        handles = self.b.handles
+
+        def listing(*args):
+            result = handles(*args)
+            seen.append(result.get(17))
+            return result
+
+        def document():
+            calls.append(1)
+            if len(calls) == 2:
+                mutation = {"visible":True} if change == "visible" else {}
+                if change == "owner":
+                    mutation["owner_id"] = "w-10"
+                if change == "enabled":
+                    mutation["enabled"] = True
+                pair = {"thread":(100,9), "pid":(202,8)}.get(change, (100,8))
+                with patch.dict(helper, mutation), patch.dict(self.b.hosts, {17:pair}), \
+                        patch.object(self.b, "handles", side_effect=listing), \
+                        patch.object(self.b, "_surfaces", create=True, return_value=rows):
+                    if change == "missing":
+                        del self.b.hosts[17]
+                    default = 18 if change == "not_default" else 17
+                    with patch.object(close, "_default_ime", return_value=default):
+                        try:
+                            report = self.w.process_surfaces()
+                            self.assertEqual(report["items"], rows)
+                        except d.TaskError:
+                            if not catch:
+                                raise
+            return CLEAN
+
+        with patch.object(close, "_default_ime", return_value=17):
+            if stable:
+                result = self.request(document, mode=mode)
+                self.assertEqual(result["status"], "exited" if mode == "background" else "planned")
+                self.assertEqual(self.calls, [9] if mode == "background" else [])
+            else:
+                with self.assertRaises(d.TaskError) as caught:
+                    self.request(document, mode=mode)
+                error = caught.exception.info
+                self.assertFalse(error["dispatch_started"])
+                self.assertEqual(error["delivery"], "not_sent")
+                self.assertFalse(self.calls or self.finished)
+        self.assertTrue(seen)
+        self.assertFalse(self.t._window_checks or self.t._surface_checks)
+        self.assertEqual(self.released, 1)
+
+    def test_surface_helper_thread_changed_then_restored(self):
+        self._nested_ime("thread")
+
+    def test_surface_helper_thread_changed_in_preview(self):
+        self._nested_ime("thread", mode="read")
+
+    def test_menu_probe_cannot_hide_helper_thread_change(self):
+        self._nested_ime("thread", kind="menu")
+
+    def test_menu_probe_cannot_hide_helper_thread_change_in_preview(self):
+        self._nested_ime("thread", kind="menu", mode="read")
+
+    def test_surface_helper_becomes_visible(self):
+        self._nested_ime("visible")
+
+    def test_surface_helper_becomes_enabled(self):
+        self._nested_ime("enabled", mode="read")
+
+    def test_surface_helper_has_other_owner(self):
+        self._nested_ime("owner", kind="menu")
+
+    def test_surface_helper_has_different_pid(self):
+        self._nested_ime("pid", kind="menu")
+
+    def test_surface_helper_no_longer_present(self):
+        self._nested_ime("missing", kind="menu")
+
+    def test_surface_caught_change_of_default_helper(self):
+        self._nested_ime("not_default", catch=True)
+
+    def test_surface_stable_helper_and_menu_preview(self):
+        self._nested_ime("stable", mode="read", kind="menu")
+
+    def test_surface_stable_helper_observed(self):
+        self._nested_ime("stable")
+
+    def test_ime_owner_conflict_seen_before_a_nested_listing_aborts(self):
+        from desktop_inventory import _note_owner, _owner_readers
+
+        self.ime()
+        probes = []
+
+        def document():
+            probes.append(1)
+            if len(probes) == 2:
+                def partial(*args):
+                    _note_owner(self.t, 17, (100, 9))
+                    raise PermissionError()
+                with patch.object(self.b, "handles", side_effect=partial):
+                    try:
+                        self.t.inventory("demo.exe", pid=100)
+                    except d.TaskError:
+                        pass
+            return CLEAN
+
+        with patch.object(close, "_default_ime", return_value=17):
+            self.reject("ambiguous", document)
+        self.assertFalse(_owner_readers.get())
+        self.assertFalse(self.t._retired)
+        self.assertEqual(self.released, 1)
+
+    def test_owner_conflict_in_another_task_does_not_revoke_ime_exception(self):
+        from desktop_inventory import _note_owner, _owner_readers
+
+        self.ime()
+        with d.DesktopTask(backend=fixture.Application()) as other:
+            def document():
+                _note_owner(other, 17, (100, 9))
+                return CLEAN
+            with patch.object(close, "_default_ime", return_value=17):
+                self.assertEqual(self.request(document)["status"], "exited")
+        self.assertEqual(self.calls, [9])
+        self.assertFalse(_owner_readers.get())
+
     def test_only_a_proven_inert_default_ime_is_permitted(self):
         self.ime()
         with patch.object(close, "_default_ime", return_value=17) as default:
