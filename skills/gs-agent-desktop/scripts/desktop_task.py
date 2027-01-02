@@ -730,6 +730,7 @@ class DesktopTask:
         self._restore_records = {}
         self._document_tracks = WeakSet()
         self._windows = {}
+        self._pixel_frames = []
         self._observations = {}
         self._observation_contexts = {}
         self._observed_titles = {}
@@ -1059,6 +1060,12 @@ class DesktopTask:
         bound = self.instances.get(wid)
         if not bound:
             return
+        # Keep decoded physical bounds before filters or a later matching
+        # list can hide a transient move. Ordinary projections omit this key.
+        if "bounds" in row:
+            for target, frames in self._pixel_frames:
+                if wid == target:
+                    frames.add(_box(row["bounds"]))
         # The ordinary and exact projections both contain the title.
         # A later return to this title cannot renew a document credential.
         self._note_title(int(wid[2:]), row.get("title"))
@@ -1875,6 +1882,9 @@ class Window:
             # Publish on the owner thread, including when the guarded read
             # raised before the next poll. Do not replace that exception.
             self.task.paused = True
+            if first["signal"][0] == "foreground_changed" and not first.get("counted"):
+                self.task.counts["focus_changes"] += 1
+                first["counted"] = True
             if first.get("thread_changed"):
                 self.task._owner_changed(self.hwnd)
             if receipt is not None:
@@ -1891,7 +1901,10 @@ class Window:
                 # Sample the original input context after it, before dispatch.
                 if final_probe is not None:
                     final_probe()
-                if final_probe is not None or reviewing or receipt is not None and (next_stage=="dispatch" or done.is_set()):
+                # The watcher has joined for the final verify. Even actions
+                # without a Receipt must sample again after this blocking read.
+                if (done.is_set() or final_probe is not None or reviewing
+                        or (receipt is not None and next_stage == "dispatch")):
                     sample()
             if conflict.is_set():
                 pause()
@@ -1915,8 +1928,6 @@ class Window:
             watcher.join()
             if conflict.is_set():
                 pause()
-                if first["signal"][0]=="foreground_changed":
-                    self.task.counts["focus_changes"] += 1
         check_now()
 
     def capabilities(self, requests, *, view=None, timeout_ms=3000):
