@@ -7,6 +7,8 @@ using System.Threading;
 
 class InventoryWindows {
     const string U = "user32.dll";
+    [DllImport(U)] static extern uint MsgWaitForMultipleObjectsEx(
+        uint count, IntPtr handles, uint timeout, uint mask, uint flags);
     const string ClassName = "GsInventoryFixture";
     static readonly IntPtr Z = IntPtr.Zero;
     static readonly IntPtr module = GetModuleHandle(null);
@@ -69,6 +71,16 @@ class InventoryWindows {
                 main=Window("one",0,4,Z);
                 Window("two",0,4,Z);
                 Window("owned",0,4,main);
+            } else if (scenario=="family" || scenario=="family-idle") {
+                main=Window("one",0,4,Z);
+                var peer=Window("two",0,4,Z);
+                var child=Window("owned",0,4,main);
+                Window("nested",0,4,child);
+                Window("unrelated",0,4,peer);
+                var control=CreateWindowEx(0,"STATIC","unused",0x50000000,
+                                           1,1,50,24,child,new IntPtr(33),module,Z);
+                if (control==Z) return 5;
+                File.WriteAllText("control", control.ToInt64().ToString());
             } else if (scenario=="helper") {
                 Window("tool",0x80,4,Z);
             } else if (scenario=="hidden" || scenario=="tray") {
@@ -94,7 +106,11 @@ class InventoryWindows {
                     hidden=true;
                     File.WriteAllText("hidden","yes");
                 }
-                Thread.Sleep(5);
+                if (scenario=="family") {
+                    // Wake on messages, as a normal interactive window would.
+                    // Keep the original polling loop for the family-idle control.
+                    if (MsgWaitForMultipleObjectsEx(0,Z,5,0x04FF,4)==0xffffffff) return 9;
+                } else Thread.Sleep(5);
             }
         } finally {
             if (registered && !Shell_NotifyIcon(2,ref icon)) File.WriteAllText("remove-failed","icon");

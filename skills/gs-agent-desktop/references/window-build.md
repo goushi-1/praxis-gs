@@ -18,6 +18,8 @@ CC Switch 安装整个技能目录。对 Windows x64 Python 3.11+，直接使用
 
 这是 Praxis GS 基于上游的独立构建。只从可信仓库安装。摘要可发现文件缺失、损坏或脚本与库版本不一致。若脚本和库同时被替换，单靠随包摘要无法证明来源。系统策略拒绝加载、运行库缺失或平台不支持时应报告错误。不要关闭保护、忽略校验或重放已派发的操作。
 
+[界面归属](surface-ownership.md)沿用现有 ad_list_surfaces_exact 及列表释放接口。对照[上游界面枚举](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/windows/src/tree/surface_inventory.rs)的窗口号与进程级种类。独立核对 Win32 GW_OWNER、EnumChildWindows 和 GetAncestor(GA_PARENT)。没有修改 DLL、ABI、构建输入或许可证。
+
 ## 能力边界
 
 [上游 v1.4.1 快照入口](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/ffi/src/commands/snapshot.rs#L98-L110) 在构造 `SnapshotArgs` 时将 `window_id` 固定为空。[本地补丁](../scripts/window_snapshot.patch) 给同一实现增加两个独立的 Windows 导出，原有 `ad_snapshot` 和 ABI 7 的签名保持不变。
