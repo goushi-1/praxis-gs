@@ -1458,13 +1458,20 @@ class Window:
                 receipt.note_conflict(first["signal"], reviewing=reviewing,
                                       thread_changed=first.get("thread_changed",False))
 
-        def check_now(next_stage=None):
+        def check_now(next_stage=None, *, final_probe=None):
             nonlocal stage
             if not conflict.is_set():
                 sample()
             if not conflict.is_set():
                 self.verify()
-                if reviewing or receipt is not None and (next_stage=="dispatch" or done.is_set()):
+                # A guarded Win32 probe may block even after verification.
+                # Sample the original input context after it, before dispatch.
+                if final_probe is not None:
+                    final_probe()
+                # The watcher has joined for the final verify. Even actions
+                # without a Receipt must sample again after this blocking read.
+                if (done.is_set() or final_probe is not None or reviewing
+                        or (receipt is not None and next_stage == "dispatch")):
                     sample()
             if conflict.is_set():
                 pause()
@@ -1572,6 +1579,19 @@ class Window:
         except (ValueError, OSError, C.ArgumentError) as exc:
             raise TaskError(_native_error(exc),"capability batch could not be verified") from exc
 
+    def _clear_request(self, where, mode, value, expected, plain, panel):
+        """The same exact target and policy for individual, batched and actual clears."""
+        check(mode in ("read","background") and panel is None and value is None,
+              "clear is a standalone background action without a replacement value",
+              "policy_denied", evidence="clear_route")
+        View._validate(where)
+        check(self.title and set(where) in ({"id","role"},{"id","role","name"})
+              and where["id"] and where["role"], "bind the document, ID and role",
+              "unavailable", evidence="clear_target")
+        check(plain is True and type(expected) is str,
+              "declare plain text and provide the expected value", "unavailable",
+              evidence="plain_precondition")
+
     def capability(self, where, verb, *, mode="background", value=None, expected=None,
                    plain=False, timeout_ms=3000, field_panel=None):
         """Single explicit route. Always take a fresh observation for an eligible probe."""
@@ -1602,6 +1622,10 @@ class Window:
                 return result("permission", "write_required")
             if type(verb) is str and verb in _HELD:
                 return result("policy_denied", "held_input", policy_checked=True, policy_allowed=False)
+            clearing = type(verb) is str and verb == "clear"
+            if clearing:
+                self._clear_request(where, mode, value, expected, plain, field_panel)
+                verb, value = "set_value", ""
             if type(verb) is not str or verb not in KINDS:
                 return result("unsupported", "verb", adapter_supported=False)
             if mode == "foreground":
@@ -1610,7 +1634,8 @@ class Window:
                     return result("insufficient_evidence", "background_field_required")
             if batch is None:
                 end = time.monotonic() + _timeout(timeout_ms)/1000
-                self.perform(where, verb, mode="read", value=value, expected=expected, plain=plain,
+                self.perform(where, "clear" if clearing else verb, mode="read",
+                             value=None if clearing else value, expected=expected, plain=plain,
                              timeout_ms=timeout_ms, field_panel=field_panel)
                 view = self.latest
                 node = view.one(where)
@@ -1621,7 +1646,8 @@ class Window:
                 # in-memory row. Do not start a rounded per-item timer here.
                 view = batch
                 _make_action(verb, value)
-                _, node, _ = self._resolve(view, where, verb, value, expected, plain)
+                _, node, _ = self._resolve(view, where, verb, value, expected, plain,
+                                           clearing=clearing)
             if mode == "read":
                 return result("planned", "preview_only")
             if batch is None:
@@ -1652,7 +1678,7 @@ class Window:
             return result(status or "insufficient_evidence", code, recheck_before_retry=code=="unknown")
 
     @staticmethod
-    def _resolve(view, where, verb, value, expected, plain, *, panel=False):
+    def _resolve(view, where, verb, value, expected, plain, *, panel=False, clearing=False):
         """Shared target evidence. A projected node is never a write authorization."""
         path = view._one(where,full=True)
         node = view._values(path)
@@ -1663,6 +1689,9 @@ class Window:
               "control not available", "unavailable")
         if not panel:
             view._require_global()
+        if clearing:
+            check(node["id_kind"] and view._one({"id":where["id"]}, full=True) == path,
+                  "need one independent field ID", "unavailable", evidence="clear_target")
         if verb=="set_value":
             check(plain is True and isinstance(expected,str),
                   "declare plain text and provide the expected value", "unavailable",
@@ -1705,7 +1734,10 @@ class Window:
         t = self.task
         t.ready()
         was_paused = t.paused
-        record = None if mode=="read" else Receipt(self,mode,verb)
+        # The bundled Windows implementation of Clear is precisely SetValue("").
+        # Keep the wire verb on the receipt so a different native action cannot count.
+        action = "set_value" if type(verb) is str and verb == "clear" else verb
+        record = None if mode=="read" else Receipt(self,mode,action)
         try:
             result = self._perform(where, verb, mode, value, expected, plain, verify, observe, timeout_ms,
                                    before_send, local, field_panel, _saving, expect, record)
@@ -1727,7 +1759,8 @@ class Window:
                 # after a fresh readback. This is not an acknowledged write.
                 t.paused = True
             t._last_receipt = record.report(continued=_saving is None)
-            if expect is not None:
+            # A built-in action can declare its own goal inside _perform.
+            if record.goal is not None:
                 result["receipt"] = t.last_receipt()
         return result
 
@@ -1742,6 +1775,14 @@ class Window:
             check(mode=="read" or (t.write and not t.paused), "read-only or paused task", "permission")
             check(not (type(verb) is str and verb in _HELD), "held input is forbidden",
                   "policy_denied", evidence="held_input")
+            clearing = type(verb) is str and verb == "clear"
+            if clearing:
+                self._clear_request(where, mode, value, expected, plain, field_panel)
+                check(all(option is None for option in (verify, observe, before_send, local, _saving, expect)),
+                      "clear supplies its own exact postcondition", "policy_denied")
+                verb, value = "set_value", ""
+                if mode != "read":
+                    expect = {"value":""}
             if expect is not None:
                 check(record is not None and verify is None and before_send is None and local is None
                       and field_panel is None and _saving is None and not t.counts["save_pending"],
@@ -1798,7 +1839,7 @@ class Window:
                 view = self.inspect(timeout_ms=record.remaining() if expect is not None else remaining())
                 with t.timed("locate"):
                     path, node, ref = self._resolve(view, where, verb, value, expected, plain,
-                                                    panel=field_panel is not None)
+                                                    panel=field_panel is not None, clearing=clearing)
                     if verb=="set_value":
                         if field_panel is not None:
                             from desktop_series import _field_probe, _fields, _confirm
@@ -1867,6 +1908,7 @@ class Window:
                     if proof_row is None:
                         original = self._callback_identity(view, path, remaining)
                     remaining()
+                dispatch_probe = None
                 guard("before_send")
                 if refresh:
                     before_send()
@@ -1901,9 +1943,20 @@ class Window:
                 # An identical editor slot can switch records during the new
                 # snapshot, field probe or exact-window enumeration. Keep the
                 # early veto and close the interval on the dispatch side too.
+                if expect is not None and record.clearing:
+                    def final_text():
+                        nonlocal view, ref
+                        view, ref = record.confirm_old_text(view, path, ref, where, expected, guard)
+
+                    dispatch_probe = final_text
                 if field_panel is not None:
                     field_panel._check_record(required=view._limited)
-                guard("dispatch")
+                guard("dispatch", final_probe=dispatch_probe)
+                if expect is not None:
+                    t.ready()
+                    check(not t.counts["save_pending"] and t._pending_recovery is None
+                          and not t._unconfirmed_dispatch and not t._needs_reconciliation(),
+                          "pending operation", "permission")
                 check(view._current() and not t.paused, "preflight changed", "window_changed")
                 check(t.write, "task is no longer writable", "permission")
                 if headed:
@@ -1999,6 +2052,11 @@ class Window:
             if error is exc:
                 raise
             raise error from exc
+
+    def clear(self, where, *, expected, plain, mode="read", timeout_ms=3000):
+        """Clear one known plain field with exact, stable readback. No keys or clipboard."""
+        return self.perform(where, "clear", expected=expected, plain=plain, mode=mode,
+                            timeout_ms=timeout_ms)
 
     def replace_text(self, where, old, new, *, mode="read", timeout_ms=3000, save=None, **hooks):
         """Caller must first verify the field is plain text. No clipboard or simulated typing."""

@@ -205,7 +205,7 @@ class Receipt:
         target = self.goal[0]["id"]
         return any(item["id"] == target and item["proof"] != self._field_proof for item in fields)
 
-    def _plain_value(self, view, node, guard):
+    def _plain_value(self, view, node, guard, *, final_read=False):
         """Join an exact, read-only UIA sample to this observation, never to the cached tree."""
         from desktop_task import TaskError, check
         whole = node["value"]
@@ -232,7 +232,8 @@ class Receipt:
 
         checkpoint()
         try:
-            item = _fields(self.window, [row], before_read=checkpoint)[0]
+            item = _fields(self.window, [row], before_read=checkpoint,
+                           dispatch_view=view if final_read else None)[0]
         except TaskError as exc:
             if exc.code == "input_conflict":
                 raise
@@ -240,7 +241,9 @@ class Receipt:
             raise TaskError(exc.code, "could not confirm the original plain editor") from None
         except (OSError, RuntimeError, TypeError, ValueError, KeyError, AttributeError):
             raise TaskError("unavailable", "could not read the original plain editor") from None
-        if self.started:
+        # Once bound, a second pre-send read is a comparison, not a
+        # replacement binding, even on an adapter without task callbacks.
+        if self.started or self._field_proof is not None:
             self._require_identity(self._field_proof == item["proof"], "editor replaced")
         checkpoint()
         # An omitted value never proves a match. The independent sample must
@@ -248,9 +251,32 @@ class Receipt:
         expected = self.goal[1]["value"] if whole is None else whole
         check(item["value"] == expected, "conflicting text readings",
               "verification_failed" if self.started else "window_changed")
-        if not self.started:
+        if self._field_proof is None:
             self._field_proof = item["proof"]
         return item["value"]
+
+    def confirm_old_text(self, view, path, ref, where, expected, guard):
+        """Finish the document check before taking independent old-value evidence."""
+        from desktop_task import EXPECT_FIELDS, _require_route, check
+        guard()
+        self.remaining(for_dispatch=True)
+        if self._field_proof is not None:
+            value = self._plain_value(view, view._values(path), guard, final_read=True)
+            check(value == expected, "text changed before clear", "window_changed")
+            return view, ref
+
+        # Without a bound exact reader, use a fresh whole observation and
+        # its own qualified reference. Never switch readers mid-request.
+        fresh = self.window.inspect(timeout_ms=self.remaining(for_dispatch=True))
+        new_path, node, new_ref = self.window._resolve(
+            fresh, where, "set_value", "", expected, True, clearing=True)
+        _require_route(node, "set_value", self.mode, "")
+        check(new_path == path and all(
+            view._values(path[:i], EXPECT_FIELDS) == fresh._values(path[:i], EXPECT_FIELDS)
+            for i in range(len(path)+1)), "clear target changed", "window_changed")
+        self.before(fresh, where, guard)
+        check(self._field_proof is None, "editor evidence changed", "window_changed")
+        return fresh, new_ref
 
     def _matches(self, view, guard):
         from desktop_task import BLOCKED, check, digest
