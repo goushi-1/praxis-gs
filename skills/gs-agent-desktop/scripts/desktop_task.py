@@ -719,6 +719,7 @@ class DesktopTask:
         self._inventory_classes = {}
         self._document_tracks = WeakSet()
         self._window_checks = set()
+        self._surface_checks = set()
         self._windows = {}
         self._observations = {}
         self._observation_contexts = {}
@@ -1380,6 +1381,10 @@ class Window:
                 items = self.backend.native._surfaces(self.scope[2])
         except (ValueError, OSError) as exc:
             raise TaskError(_native_error(exc), "surface enumeration failed") from exc
+        # The native allocation has been released. A document callback can
+        # close a transient frame as soon as this public query returns.
+        for observe in tuple(self.task._surface_checks):
+            observe(self.scope, items)
         self.verify()
         return dict(scope="process", pid=self.scope[2], owner_window=None, items=items)
 

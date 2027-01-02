@@ -199,6 +199,76 @@ class CleanClose(unittest.TestCase):
     def test_identically_named_other_process_not_counted(self):
         self._transient("other")
 
+    def _semantic_query(self, mode, other_pid):
+        pid = 200 if other_pid else self.w.scope[2]
+        def clean():
+            surface = dict(surface_id="w-10", kind="window", pid=pid, title="other")
+            if not other_pid:
+                self.b.add(10)
+            try:
+                with patch.object(self.t.backend.native, "_surfaces", return_value=[surface], create=True):
+                    seen = (peer if other_pid else self.w).process_surfaces()
+                    self.assertEqual(seen["items"][0]["surface_id"], "w-10")
+            finally:
+                if not other_pid:
+                    self.b.remove(10)
+            return CLEAN
+        if other_pid:
+            self.b.add(10, pid=pid)
+            peer = self.t.attach_exact(self.t.inventory("demo.exe", pid=pid)["windows"][0]["exact"])
+            self.assertEqual(self.request(clean, mode=mode)["status"], "exited")
+            self.assertEqual(self.calls, [9])
+        else:
+            self.reject("ambiguous", clean, mode=mode)
+            self.assertFalse(self.finished)
+
+    def test_window_in_nested_surface_query_blocks_close(self):
+        self._semantic_query("background", False)
+
+    def test_window_in_nested_surface_query_blocks_preview(self):
+        self._semantic_query("read", False)
+
+    def test_window_in_other_pid_surface_query_is_not_a_sibling(self):
+        self._semantic_query("background", True)
+
+    def test_menu_and_child_labels_do_not_become_top_level(self):
+        def clean():
+            rows = [dict(surface_id=key, pid=100, kind=kind) for key,kind in
+                    [("menu-3", "menu"), ("w-44", "menu"), ("w-55", "window")]]
+            # Neither a menu key nor the supposed child appears in EnumWindows.
+            with patch.object(self.b.native, "_surfaces", return_value=rows, create=True):
+                self.assertEqual(self.w.process_surfaces()["items"], rows)
+            return CLEAN
+        # 55 is a live child in this PID but not a top-level window.
+        handles = self.b.handles
+        def top(*args):
+            return {h:pair for h,pair in handles(*args).items() if h != 55}
+        with patch.dict(self.b.hosts, {55:(100,8)}), patch.object(self.b, "handles", side_effect=top):
+            self.assertEqual(self.request(clean)["status"], "exited")
+        self.assertEqual(self.calls, [9])
+
+    def test_unconfirmed_frame_during_surface_query_blocks_close(self):
+        def clean():
+            with patch.object(self.b.native, "_surfaces", create=True,
+                              return_value=[dict(surface_id="w-55", pid=100, kind="window")]):
+                self.w.process_surfaces()
+            return CLEAN
+        self.reject("unavailable", clean)
+        self.assertFalse(self.finished)
+
+    def test_caught_surface_owner_failure_does_not_authorize_close(self):
+        def clean():
+            with patch.object(self.b.native, "_surfaces", create=True,
+                              return_value=[dict(surface_id="w-55", pid=100, kind="window")]), \
+                    patch.object(self.b, "handles", side_effect=PermissionError()):
+                try:
+                    self.w.process_surfaces()
+                except d.TaskError:
+                    pass
+            return CLEAN
+        self.reject("unavailable", clean)
+        self.assertFalse(self.finished)
+
     def test_previously_held_listing_during_clean_probe(self):
         listing = self.t.native.windows
         def clean():
@@ -227,6 +297,7 @@ class CleanClose(unittest.TestCase):
             self.request(Mock(side_effect=KeyboardInterrupt()))
         self.assertEqual((self.calls, self.released), ([], 1))
         self.assertFalse(self.t._window_checks)
+        self.assertFalse(self.t._surface_checks)
         self.assertEqual(self.request()["status"], "exited")
 
     def test_read_only_preview(self):

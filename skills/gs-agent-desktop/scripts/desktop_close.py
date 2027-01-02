@@ -1,8 +1,9 @@
 """One ordinary close request to an exact, clean, single-window application."""
+import re
 from contextlib import contextmanager, nullcontext
 import ctypes as C
 
-from desktop_inventory import (_Win32, _condition, _function, _handles, _observe_facts, _provider,
+from desktop_inventory import (_Win32, _condition, _exists, _function, _handles, _observe_facts, _provider,
                                _read_owner, _require_main, _same_token, _win_error, require_candidate)
 from desktop_lifecycle import _Watch, _state
 from desktop_task import TaskError, _exclusive, _native_error, check
@@ -134,7 +135,46 @@ def _preflight(w, watch, writing, document_state, exited):
             if not _inert_ime(w, pair, facts):
                 non_ime.add(hwnd)
 
+    unresolved = False
+
+    def surfaces(scope, items):
+        nonlocal unresolved
+        if scope[2] != w.scope[2]:
+            return
+        # A semantic kind alone does not establish top-level membership.
+        # Confirm with Win32 while the frame is still observable, under
+        # the original deadline. Do not retain titles or other surface data.
+        pid = w.scope[2]
+        try:
+            candidates = {(row["surface_id"], row.get("kind")) for row in items
+                          if row.get("pid") == pid and row.get("surface_id") != w.scope[0]
+                          and re.fullmatch(r"w-[1-9][0-9]{0,19}", row.get("surface_id") or "")}
+            if not candidates:
+                return
+            source = _provider(task)
+            frames = _handles(task, source, {pid}, set(), watch.remaining)
+            for hwnd, pair in frames.items():
+                listed(f"w-{hwnd}", pair[0])
+            if frames.get(w.hwnd) != (pid, w.scope[4]):
+                unresolved = True
+            for key, kind in candidates:
+                if kind != "window":
+                    continue
+                watch.remaining()
+                hwnd = int(key[2:])
+                if hwnd not in frames:
+                    # A live child is excluded by EnumWindows. A frame
+                    # that vanished before this check cannot be cleared.
+                    if (hwnd >= 1 << 64 or not _exists(source, hwnd)
+                            or _read_owner(task, source, hwnd)[0][0] != pid):
+                        unresolved = True
+        except BaseException:
+            # The outer application callback may choose to catch this error.
+            unresolved = True
+            raise
+
     task._window_checks.add(listed)
+    task._surface_checks.add(surfaces)
     try:
         with _observe_facts(task, observed):
             check(w.hwnd != watch.front, "background close requires an inactive window", "policy_denied")
@@ -174,14 +214,17 @@ def _preflight(w, watch, writing, document_state, exited):
         # Evidence is scoped to this request. A current clean result cannot
         # cancel an observed disabled main frame or a transient second window.
         changed = not seen <= {f"w-{hwnd}" for hwnd in expected} or helper in non_ime
-        if unavailable or changed:
+        if unavailable or changed or unresolved:
             task._invalidate_observations(w.hwnd)
+            if unresolved:
+                raise TaskError("unavailable", "could not verify process surface ownership")
             if unavailable:
                 raise TaskError("unavailable", "main window became unavailable")
             raise TaskError("ambiguous", "additional application window observed")
         watch.remaining()
         return invoke
     finally:
+        task._surface_checks.remove(surfaces)
         task._window_checks.remove(listed)
 
 
