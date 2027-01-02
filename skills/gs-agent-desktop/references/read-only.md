@@ -151,3 +151,5 @@ def exposed(view, root):
 | `ad_set_clipboard` | 否 | 否 | 未验证 |
 | `ad_find_exact` | 否 | 否 | 未验证 |
 | `ad_execute_action_with_policy` | 否 | 否 | 未验证 |
+
+使用[内存裁剪和多屏拼接](window-capture.md)时，分别核对已取得图像和屏幕授权范围。区域裁剪不会从桌面补取任何像素。

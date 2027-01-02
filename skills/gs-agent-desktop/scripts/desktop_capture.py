@@ -16,8 +16,17 @@ _MAX_BYTES = _MAX_PIXELS = 64 * 1024 * 1024
 _SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
+class _Regions:
+    __slots__ = ()
+
+    def crop(self, x, y, width, height, *, timeout_ms=5000):
+        """Extract a region of this image without capturing any additional pixels."""
+        from desktop_regions import crop
+        return crop(self, x, y, width, height, timeout_ms)
+
+
 @dataclass(frozen=True, slots=True)
-class Capture:
+class Capture(_Regions):
     window_id: str
     bounds: tuple[int, int, int, int]
     scale: float
@@ -25,7 +34,7 @@ class Capture:
 
 
 @dataclass(frozen=True, slots=True)
-class DisplayCapture:
+class DisplayCapture(_Regions):
     display_id: str
     bounds: tuple[int, int, int, int]
     scale: float
@@ -41,7 +50,7 @@ def _valid(ok):
     check(ok, "invalid or unavailable capture", "unavailable")
 
 
-def _validate_png(png, width, height, remaining):
+def _validate_png(png, width, height, remaining, consume=None):
     """Check the complete native WIC frame, including compressed row sizes and CRCs."""
     _valid(0 < width <= _MAX_PIXELS and 0 < height <= _MAX_PIXELS // width)
     _valid(len(png) <= _MAX_BYTES and png.startswith(_SIGNATURE))
@@ -67,6 +76,8 @@ def _validate_png(png, width, height, remaining):
                 block = stream.decompress(data, min(1 << 20, row_size * height - produced + 1))
                 _valid(not stream.unused_data and produced + len(block) <= row_size * height)
                 _valid(all(f <= 4 for f in block[(-produced) % row_size::row_size]))
+                if consume is not None:
+                    consume(block, row_size, 4 if color == 6 else 3)
                 produced += len(block)
                 data = stream.unconsumed_tail
         elif kind == b"IEND":
@@ -179,6 +190,26 @@ def _ordered(task):
     return rows
 
 
+def _read_display(task, display, expected, watch, *, layout=None):
+    rows = _ordered(task)
+    # A mosaic authorizes a specific *ordered* topology. Two matching
+    # samples from another layout cannot authorize an intermediate grab.
+    check(layout is None or rows == layout, "display inventory changed", "window_changed")
+    check(expected == _display(display) and expected in rows, "recheck the selected display", "window_changed")
+    target = _Screen(0, rows.index(expected))
+    watch.remaining()
+    watch.stage = "display_capture"
+    png, width, height, scale = _copy_image(task.backend.native, target, watch.remaining)
+    watch.stage = "display_verify"
+    watch.remaining()
+    _validate_png(png, width, height, watch.remaining)
+    check(rows == _ordered(task) and expected == _display(display)
+          and (width, height) == expected[1][2:] and scale == expected[2],
+          "display geometry, scale or order changed", "window_changed")
+    watch.remaining()
+    return DisplayCapture(expected[0], expected[1], scale, png)
+
+
 def screenshot_display(task, display, authorized, timeout_ms):
     watch = _Watch(task, timeout_ms)
     check(authorized is True, "full display capture requires authorization", "permission")
@@ -186,20 +217,7 @@ def screenshot_display(task, display, authorized, timeout_ms):
     try:
         with watch, task.timed("display_capture"):
             with _physical(_provider(task)):
-                rows = _ordered(task)
-                check(expected in rows, "recheck the selected display", "window_changed")
-                target = _Screen(0, rows.index(expected))
-                watch.remaining()
-                watch.stage = "display_capture"
-                png, width, height, scale = _copy_image(task.backend.native, target, watch.remaining)
-                watch.stage = "display_verify"
-                watch.remaining()
-                _validate_png(png, width, height, watch.remaining)
-                check(rows == _ordered(task) and expected == _display(display)
-                      and (width, height) == expected[1][2:] and scale == expected[2],
-                      "display geometry, scale or order changed", "window_changed")
-                watch.remaining()
-        return DisplayCapture(expected[0], expected[1], scale, png)
+                return _read_display(task, display, expected, watch)
     except (OSError, ValueError, C.ArgumentError, zlib.error, struct.error, OverflowError) as exc:
         task._invalidate_observations()
         if isinstance(exc, TaskError):

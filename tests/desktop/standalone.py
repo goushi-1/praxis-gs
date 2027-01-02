@@ -198,6 +198,13 @@ def exercise(root, scripts, dll, total):
     # file or to enforce task scope. No command is ever authorized here.
     with d.DesktopTask() as task:
         try:
+            task.virtual_desktop([])
+        except d.TaskError as error:
+            assert error.code == "permission" and error.info["delivery"] == "not_sent"
+            cases["virtual_denied"] = error.code
+        else:
+            raise AssertionError("no virtual desktop capture authorization")
+        try:
             task.screenshot({})
         except d.TaskError as error:
             assert error.code == "permission" and error.info["delivery"] == "not_sent"

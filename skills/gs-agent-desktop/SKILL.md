@@ -7,7 +7,7 @@ description: "Windows 桌面自动化、运行应用和窗口枚举、隐藏与�
 
 ## 安装后直接使用
 
-在授权范围内需要读取窗口像素时，先精确绑定主窗，再按[窗口截图](references/window-capture.md)取得内存 PNG。不可将截图作为输入权限或实际命中的依据。只有已授权查看整块屏幕时才使用 `task.screenshot`，它可能包含其他应用及通知。
+在授权范围内需要读取窗口像素时，先精确绑定主窗，再按[窗口截图](references/window-capture.md)取得内存 PNG。不可将截图作为输入权限或实际命中的依据。只有已授权查看整块屏幕时才使用 `task.screenshot`，它可能包含其他应用及通知。对已授权的图像可用 `frame.crop` 在内存裁剪。仅在获准读取所有屏幕时可用 `task.virtual_desktop` 顺序拼接。
 
 调整已核实主窗口的位置、大小或显示状态时，先查看[窗口操作](references/window-placement.md)。仅将本任务最新签发的最小化记录用于 `task.restore_minimized`。即使通过同进程另一窗口的 `process_surfaces()` 看到目标改名，也须重新取证，恢复原标题不能恢复旧记录。执行后重新读取清单。最大化须已在前台且已获对应授权。用 `win.window_op` 预览，任务授权后才指定后台写入。未知结果不重发。
 
