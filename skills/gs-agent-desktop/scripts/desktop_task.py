@@ -234,7 +234,8 @@ class View:
         parents = _ancestors(self._nodes, path)
         states = n.get("states") or []
         actions = n.get("available_actions") or []
-        hidden = any({"hidden", "offscreen"}.intersection(q.get("states", [])) for q in [*parents, n])
+        hidden = any(q.get("visible") is False or {"hidden", "offscreen"}.intersection(q.get("states", []))
+                     for q in [*parents, n])
         secret = path in self._redacted
         labels = ["" if path[:i] in self._redacted else _label(p) for i, p in enumerate(parents)]
         groups = [i for i,p in enumerate(parents) if p.get("role") in {"group", "grouping", "region"}]
