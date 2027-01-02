@@ -123,6 +123,8 @@ def exposed(view, root):
 
 没有可靠图源时，给 [semantic_index](../scripts/desktop_graph.py) 传入明确的画布根。保留可见 `switch` 及描述，`unresolved` 中的 `item` 仅是本次 `items` 下标。对字面“甲 → 乙”提示只统计同范围内组名的匹配数。返回歧义、缺失、未验证、提示冲突或未知。即使两个名称各匹配一次，也不创建连线。用已核实版本的工作流数据核对端口、方向和组关系，不能凭距离、名称或排列猜测。详见[图源绑定](task-flow.md)。
 
+[物理坐标](physical-points.md)可核对客户区、窗口与屏幕的转换及实际窗口归属。
+
 ## 像素输入前的只读检查
 
 在 125% 显示缩放的独立测试中，未声明 DPI 感知的测试窗口把目标客户区点 (52, 50) 收成了 (41, 40)。已有像素操作入口会在派发前比对 [GetDpiForWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getdpiforwindow) 与 [GetScaleFactorForMonitor](https://learn.microsoft.com/en-us/windows/win32/api/shellscalingapi/nf-shellscalingapi-getscalefactorformonitor)，同时复核所在显示器。不一致或无法验证时停止。保护范围为 Python 入口的图案选择、点击和拖拽，不改变 DLL、进程 DPI 或系统设置。混合 DPI、窗口跨屏和调用期间动态缩放仍需单独验证。

@@ -13,6 +13,8 @@ description: "Windows 桌面自动化、运行应用和窗口枚举、隐藏与�
 
 已有实例优先用 `task.attach_running` 只读附加。未指定窗口 ID 时，附加前按原范围复查唯一性。任务已授权启动可信的本地 EXE 时，使用[应用启动与重定位](references/application-lifecycle.md)中的 `task.launch`。单实例转交需要单独核实已驻留的进程。窗口重建前记录独立文档标识，重建后显式重新定位，排除已见与旧窗共存的窗口。接管或结果未知时停止，禁止自动重启或沿用旧授权。
 
+要转换窗口、客户区、屏幕坐标或排查遮挡，读取 [win.point](references/physical-points.md)。窗口级命中无法证明具体控件命中。
+
 Windows x64 的单次后台按钮点击和复选框操作优先用随包的 [native_controls.py](scripts/native_controls.py)。从当前技能所在目录定位脚本，使用 Python 3.11+ x64。命令中的应用、窗口、PID 和控件名由代理从当前任务和观察结果取得，无需用户配置。无需另外安装 agent-desktop、编译、下载 DLL 或设置环境变量。
 
 ```powershell

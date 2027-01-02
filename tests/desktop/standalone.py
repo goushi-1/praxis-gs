@@ -208,6 +208,7 @@ def exercise(root, scripts, dll, total):
         # This unbound object cannot access the host or use an application fallback.
         unbound = d.Window(task, ("w-1", app, 1, 1, 1), 16, "standalone")
         for key, call in (("frame_missing", unbound.placement),
+                          ("point_missing", lambda: unbound.point(0, 0)),
                           ("frame_write", lambda: unbound.window_op("move", x=0, y=0, mode="background"))):
             try:
                 call()

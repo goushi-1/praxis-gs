@@ -1436,6 +1436,11 @@ class Window:
             with self.task._identity_check(self.hwnd):
                 check(self.task._read_title(self.hwnd) == self.title, "document changed", "window_changed")
 
+    def point(self, x, y, *, space="client", timeout_ms=3000):
+        """Convert one physical point and inspect window-level hit evidence, without input."""
+        from desktop_points import point
+        return point(self, x, y, space, timeout_ms)
+
     def process_surfaces(self):
         """Read PID-scoped candidates. This is not proof that a surface belongs to this window."""
         self.verify()

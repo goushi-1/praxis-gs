@@ -277,3 +277,5 @@ try {
     [Environment]::SetEnvironmentVariable('GS_DESKTOP_LIVE_TEST', $previous, 'Process')
 }
 ```
+
+[物理坐标](physical-points.md)复用窗口枚举与现有像素 DPI 核验。通过系统 ClientToScreen 和 ScreenToClient 双向核对，结合 WindowFromPhysicalPoint 和 GA_ROOT 验证物理点的窗口归属。无新增 DLL 导出或第三方依赖。
