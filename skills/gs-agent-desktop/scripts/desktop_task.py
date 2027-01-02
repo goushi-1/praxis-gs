@@ -718,6 +718,8 @@ class DesktopTask:
         self._listed = {}
         self._inventory_classes = {}
         self._document_tracks = WeakSet()
+        self._window_checks = set()
+        self._surface_checks = set()
         self._windows = {}
         self._observations = {}
         self._observation_contexts = {}
@@ -730,6 +732,7 @@ class DesktopTask:
         self._last_launch = None
         self._launch_pending = False
         self._placement_pending = False
+        self._close_pending = False
         self._paused = False
         self._unconfirmed_dispatch = False
         self._receipt_scope = token_hex(16)
@@ -895,8 +898,8 @@ class DesktopTask:
             return self._window_rows(app)
 
     def _note_windows(self, pairs):
-        """Give live document tickets coexisting HWNDs before selection narrows a list."""
-        if not self._document_tracks:
+        """Give tickets and active preflights all HWNDs before selection narrows a list."""
+        if not self._document_tracks and not self._window_checks:
             return
         # Keep strong references until every original has either consumed
         # this observation or conservatively excluded its unresolved rows.
@@ -907,6 +910,8 @@ class DesktopTask:
         try:
             for wid, pid in pairs:
                 grouped.setdefault(pid, set()).add(wid)
+                for remember in self._window_checks:
+                    remember(wid, pid)
             # Probing twice for one original could straddle its destruction.
             for scope, track in tuple(pending.items()):
                 if track.pid in grouped:
@@ -1242,7 +1247,7 @@ class DesktopTask:
 
     def _needs_reconciliation(self):
         active = self._interruption
-        return (self._launch_pending or self._placement_pending
+        return (self._launch_pending or self._placement_pending or self._close_pending
                 or (active is not None and active.started and active.goal is not None))
 
     def last_receipt(self):
@@ -1305,6 +1310,11 @@ class Window:
         self._subroots = {}
         self._editor_sample = None
         self._coverage_context = None
+
+    def close_app(self, *, mode="read", authorized=False, document_state=None, timeout_ms=5000):
+        """Preview or request a clean, single-window application exit without activation."""
+        from desktop_close import close_app
+        return close_app(self, mode, authorized, document_state, timeout_ms)
 
     def placement(self, *, timeout_ms=3000):
         """Query the current physical outer frame of an inventory-bound main window."""
@@ -1371,6 +1381,10 @@ class Window:
                 items = self.backend.native._surfaces(self.scope[2])
         except (ValueError, OSError) as exc:
             raise TaskError(_native_error(exc), "surface enumeration failed") from exc
+        # The native allocation has been released. A document callback can
+        # close a transient frame as soon as this public query returns.
+        for observe in tuple(self.task._surface_checks):
+            observe(self.scope, items)
         self.verify()
         return dict(scope="process", pid=self.scope[2], owner_window=None, items=items)
 

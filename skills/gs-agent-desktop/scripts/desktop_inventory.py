@@ -74,8 +74,28 @@ def _note_process(task, pid, name, stamp=None):
             _retire(task, int(wid[2:]))
 
 
+_owner_readers = ContextVar("desktop_owner_samples", default=())
+
+
+@contextmanager
+def _observe_owners(task, remember, *, census=None):
+    """Report individual owner probes separately from a completed system census."""
+    token = _owner_readers.set((*_owner_readers.get(), (task, remember, census)))
+    try:
+        yield
+    finally:
+        _owner_readers.reset(token)
+
+
+def _notify_owner(task, hwnd, pair, class_name=None):
+    for owner, remember, _ in _owner_readers.get():
+        if owner is task:
+            remember(hwnd, pair, class_name)
+
+
 def _note_owner(task, hwnd, pair, class_name=None):
     """Record a contradiction for this HWND. A lack of evidence proves no replacement."""
+    _notify_owner(task, hwnd, pair, class_name)
     bound = task.instances.get(f"w-{hwnd}") if task is not None else None
     if not bound:
         return False
@@ -217,7 +237,7 @@ class _Win32:
                 if pid in pids or hwnd in ids:
                     check(hwnd not in result, "duplicate HWND", "ambiguous")
                     result[hwnd] = (pid, tid)
-                if task is not None and task._document_tracks:
+                if task is not None and (task._document_tracks or task._window_checks):
                     # Negative evidence belongs to the pending document, not
                     # to the caller's result filter. Keep it even on abort.
                     task._note_windows(((f"w-{hwnd}", pid),))
@@ -319,11 +339,25 @@ def _exists(source, hwnd):
 
 def _failed_owner(task, hwnd, exc):
     """Apply to the actual HWND visited, including callbacks outside the result filter."""
+    _notify_owner(task, hwnd, None)
     if task is not None and f"w-{hwnd}" in task.instances:
         if _native_error(exc) == "window_changed":
             _retire(task, hwnd)
         else:
             task._invalidate_observations(hwnd)
+
+
+_fact_readers = ContextVar("desktop_owner_facts", default=())
+
+
+@contextmanager
+def _observe_facts(task, remember):
+    """Include nested probes without publishing callbacks on the adapter or task."""
+    token = _fact_readers.set((*_fact_readers.get(), (task, remember)))
+    try:
+        yield
+    finally:
+        _fact_readers.reset(token)
 
 
 def _read_owner(task, source, hwnd, *, details=False):
@@ -335,6 +369,10 @@ def _read_owner(task, source, hwnd, *, details=False):
             pair, facts = source.owner_thread(hwnd), None
         name = facts.get("class_name") if isinstance(facts, dict) else None
         check(not _note_owner(task, hwnd, pair, name), "window identity replaced", "window_changed")
+        if details:
+            for owner, remember in _fact_readers.get():
+                if owner is task:
+                    remember(hwnd, pair, facts)
         if details and hwnd in task._inventory_classes:
             check(type(name) is str and name, "window class unavailable", "unavailable")
         if details:
@@ -626,6 +664,13 @@ def inventory(task, app, pid, tray, titles, timeout_ms):
                 task._inventory_classes[int(r["window_id"][2:])] = r["inventory_class"]
                 task._listed.setdefault(r["app"].casefold(), set()).add(r["window_id"])
         budget()
+        # Only a complete, in-scope Win32 census can establish an omission.
+        # A native visible-window list or partial walk contributes positives only.
+        if complete:
+            for owner, _, census in _owner_readers.get():
+                if owner is task and census is not None:
+                    census(selected, pairs)
+            budget()
         return dict(status=status, next_check=_NEXT.get(status, "inspect_window_evidence"),
                     apps=apps, windows=windows, candidate_ids=candidates, skipped=skipped,
                     complete=complete, delivery="not_sent")
