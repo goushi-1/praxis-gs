@@ -1458,13 +1458,20 @@ class Window:
                 receipt.note_conflict(first["signal"], reviewing=reviewing,
                                       thread_changed=first.get("thread_changed",False))
 
-        def check_now(next_stage=None):
+        def check_now(next_stage=None, *, final_probe=None):
             nonlocal stage
             if not conflict.is_set():
                 sample()
             if not conflict.is_set():
                 self.verify()
-                if reviewing or receipt is not None and (next_stage=="dispatch" or done.is_set()):
+                # A guarded Win32 probe may block even after verification.
+                # Sample the original input context after it, before dispatch.
+                if final_probe is not None:
+                    final_probe()
+                # The watcher has joined for the final verify. Even actions
+                # without a Receipt must sample again after this blocking read.
+                if (done.is_set() or final_probe is not None or reviewing
+                        or (receipt is not None and next_stage == "dispatch")):
                     sample()
             if conflict.is_set():
                 pause()
@@ -1901,6 +1908,7 @@ class Window:
                     if proof_row is None:
                         original = self._callback_identity(view, path, remaining)
                     remaining()
+                dispatch_probe = None
                 guard("before_send")
                 if refresh:
                     before_send()
@@ -1936,10 +1944,14 @@ class Window:
                 # snapshot, field probe or exact-window enumeration. Keep the
                 # early veto and close the interval on the dispatch side too.
                 if expect is not None and record.clearing:
-                    view, ref = record.confirm_old_text(view, path, ref, where, expected, guard)
+                    def final_text():
+                        nonlocal view, ref
+                        view, ref = record.confirm_old_text(view, path, ref, where, expected, guard)
+
+                    dispatch_probe = final_text
                 if field_panel is not None:
                     field_panel._check_record(required=view._limited)
-                guard("dispatch")
+                guard("dispatch", final_probe=dispatch_probe)
                 if expect is not None:
                     t.ready()
                     check(not t.counts["save_pending"] and t._pending_recovery is None
