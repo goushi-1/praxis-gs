@@ -2,7 +2,7 @@
 import ctypes as C
 
 import native_controls as nc
-from desktop_inventory import _Win32, _function, _provider
+from desktop_inventory import _Win32, _function, _provider, _read_owner
 from desktop_lifecycle import _Watch
 from desktop_placement import _displays, _evidence, _physical, _rect
 from desktop_task import TaskError, _native_error, check
@@ -72,7 +72,7 @@ def _hit(source, w, point):
     if ancestor(child, 2) != w.hwnd:  # GA_ROOT, never GA_ROOTOWNER
         return ("obstructed", None)
     # Query only descendants of the exact frame. No names or unrelated HWNDs in results.
-    pair = source.owner_thread(child)
+    pair, _ = _read_owner(w.task, source, child)
     if pair[0] != w.scope[2] or not source.enabled(child) or not source.visible(child):
         return ("unavailable", None)
     try:
@@ -83,8 +83,9 @@ def _hit(source, w, point):
                 return ("dpi_unverified", None)
     except ValueError:
         return ("dpi_unverified", None)
-    check(hit(at) == child and ancestor(child, 2) == w.hwnd and pair == source.owner_thread(child),
-          "point ownership changed", "window_changed")
+    check(hit(at) == child and ancestor(child, 2) == w.hwnd, "point target changed", "window_changed")
+    after, _ = _read_owner(w.task, source, child)
+    check(pair == after, "point ownership changed", "window_changed")
     return ("inside_window", (child, pair))
 
 

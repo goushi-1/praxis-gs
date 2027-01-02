@@ -1,11 +1,16 @@
 """Physical pixel projection. Hit checks never inject input or grant write authority."""
 import os
+from pathlib import Path
 import sys
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import test_desktop_lifecycle as fixtures
 from test_desktop_placement import Frames, _windows, d
+
+
+with patch.object(sys, "path", [str(Path(d.__file__).parent), *sys.path]):
+    import desktop_points as points
 
 
 class Points(unittest.TestCase):
@@ -106,9 +111,57 @@ class Points(unittest.TestCase):
 
     def test_hit_is_not_authorization(self):
         self.assertEqual(self.w.point(1,2)["hit"], "inside_window")
-        with self.assertRaises(d.TaskError) as err:
-            d._require_hit("foreground","click")
-        self.assertEqual(err.exception.info["evidence"], "physical_hit_unverified")
+        self.assertFalse(self.task.grants)
+        # Even an explicit grant cannot turn the earlier window hit into a
+        # current control hit. Exercise the public policy and actual guard.
+        self.b.active = 9
+        with d.DesktopTask(backend=self.b, write=True) as writer:
+            current, = _windows(writer, "demo.exe")
+            writer.allow_foreground(current, actions=["click"], authorized=True)
+            self.assertEqual(current.point(1,2)["hit"], "inside_window")
+            where = {"id":"field0"}
+            cap = current.capability(where, "click", mode="foreground")
+            self.assertEqual((cap["code"], cap["delivery"]), ("physical_hit_unverified","not_sent"))
+            pre = Mock()
+            with self.assertRaises(d.TaskError) as err:
+                current.perform(where, "click", mode="foreground", before_send=pre, verify=lambda n: n["focused"])
+            self.assertEqual(err.exception.info["evidence"], "physical_hit_unverified")
+            self.assertEqual(err.exception.info["delivery"], "not_sent")
+            pre.assert_not_called()
+
+    def _frame_hit(self, owners):
+        # WindowFromPhysicalPoint can return the bound frame itself. The
+        # transient sample then belongs to a tracked HWND, not a random child.
+        api = Mock(spec=points._Win32)
+        api.owner_thread.side_effect = owners
+        api.enabled = api.visible = lambda hwnd: True
+        services = {"GetAncestor": lambda *args: 9, "WindowFromPhysicalPoint": lambda *args: 9}
+        point = dict(screen=(-492,51), client=None, display_scale=1.25)
+        with patch.object(points.C, "WinDLL", create=True), \
+                patch.object(points, "_function", side_effect=lambda _, name, *args: services.get(name)), \
+                patch.object(points.nc, "_dpi_queries", return_value=(None, lambda hwnd: 120, None)), \
+                patch.object(points.nc, "_check_pixel_dpi"):
+            return points._hit(api, self.w, point)
+
+    def _changed_frame(self, *owners):
+        original = self.w.inspect()
+        with self.assertRaises(d.TaskError) as error:
+            self._frame_hit(owners)
+        self.assertEqual(error.exception.code, "window_changed")
+        self.assertFalse(original._current())
+        with self.assertRaises(d.TaskError) as retired:
+            self.w.verify()
+        self.assertEqual(retired.exception.code, "window_changed")
+
+    def test_hit_on_bound_frame_records_first_pid_change(self):
+        self._changed_frame((222,91))
+
+    def test_hit_on_bound_frame_records_second_thread_change(self):
+        self._changed_frame((100,8), (100,91))
+
+    def test_verified_frame_hit_keeps_alias(self):
+        self.assertEqual(self._frame_hit([(100,8), (100,8)]), ("inside_window", (9,(100,8))))
+        self.w.verify()
 
 
 @unittest.skipUnless(sys.platform=="win32" and os.getenv("GS_DESKTOP_LIVE_TEST")=="1",
