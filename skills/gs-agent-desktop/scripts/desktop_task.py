@@ -696,6 +696,10 @@ class _ObservedAdapter:
     def windows(self, *args, **kwargs):
         self._task.ready()
         rows = self._native.windows(*args, **kwargs)
+        # Match NativeControls._list: consume the complete response before
+        # callers narrow their view, including a previously bound method.
+        for row in rows:
+            self._task._listed_owner(row)
         self._task._note_windows((row["window_id"], row["pid"]) for row in rows)
         return rows
 
@@ -953,7 +957,7 @@ class DesktopTask:
             # creation, class and title even if a restore was already issued.
             with self._identity_check(hwnd):
                 self._verified_scope(*bound[:3])
-                self._note_title(hwnd, self.backend.window_title(hwnd))
+                self._read_title(hwnd)
                 _, facts = _read_owner(self, source, hwnd, details=True)
             if facts["minimized"] is not True:
                 self._retire_window(hwnd)
@@ -981,11 +985,13 @@ class DesktopTask:
         for wid in watched - listed:
             self._omitted_window(wid)
         for row in rows:
-            wid = row["window_id"]
-            hwnd = int(wid[2:])
-            self._note_title(hwnd, row.get("title"))
             self._listed_owner(row)
         return rows
+
+    def _read_title(self, hwnd):
+        title = self.backend.window_title(hwnd)
+        self._note_title(hwnd, title)
+        return title
 
     def _note_title(self, hwnd, observed):
         wid = f"w-{hwnd}"
@@ -1026,11 +1032,14 @@ class DesktopTask:
         self._retire_action(hwnd)
 
     def _listed_owner(self, row):
-        """Record positive evidence, without rejecting an unrelated list entry."""
+        """Consume a decoded row, before PID filters or any return to the caller."""
         wid = row["window_id"]
         bound = self.instances.get(wid)
         if not bound:
             return
+        # The ordinary and exact projections both contain the title.
+        # A later return to this title cannot renew a document credential.
+        self._note_title(int(wid[2:]), row.get("title"))
         pid = row.get("pid")
         if type(pid) is not int or not 0 < pid <= 0xffffffff:
             self._invalidate_observations(int(wid[2:]))
@@ -1048,6 +1057,8 @@ class DesktopTask:
         if bound is None or type(owner) is not dict or owner.get("id") != wid:
             return
         hwnd = int(wid[2:])
+        if type(owner.get("title")) is str:
+            self._note_title(hwnd, owner["title"])
         complete = True
         for key, expected in (("pid", bound[2]), ("thread_id", bound[4])):
             if key not in owner:
@@ -1402,7 +1413,7 @@ class Window:
             self.verify()
         if self.title is not None:
             with self.task._identity_check(self.hwnd):
-                check(self.backend.window_title(self.hwnd) == self.title, "document changed", "window_changed")
+                check(self.task._read_title(self.hwnd) == self.title, "document changed", "window_changed")
 
     def process_surfaces(self):
         """Read PID-scoped candidates. This is not proof that a surface belongs to this window."""
@@ -1486,8 +1497,6 @@ class Window:
                   "malformed observation", "unavailable")
             owner = data["window"]
             title = owner.get("title")
-            if type(title) is str:
-                self.task._note_title(self.hwnd, title)
             # A positive mismatch is terminal even if the rest of the snapshot
             # is incomplete. Missing evidence by itself only blocks this read.
             complete = not data.get("identity_unproven")

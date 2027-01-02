@@ -415,10 +415,11 @@ class AdapterEvidence(unittest.TestCase):
         self.assertTrue(all(call.args[-2] == 5 for call in self.api._read.call_args_list))
         self.assertFalse(self.b.log)
 
-    def window_listing(self, *, exact=True, pid=100, token=b"windows-proc-v1:0:200", wid=b"w-9"):
+    def window_listing(self, *, exact=True, pid=100, token=b"windows-proc-v1:0:200", wid=b"w-9",
+                       title=b"fixture"):
         """Feed the bound adapter one well-formed result through its actual list decoder."""
         row = nc._ExactWindow(version=2, size=C.sizeof(nc._ExactWindow), instance=token, accessible=True)
-        row.window = nc._Window(id=wid, pid=pid, app=b"demo.exe", title=b"fixture")
+        row.window = nc._Window(id=wid, pid=pid, app=b"demo.exe", title=title)
         def fetch(handle, app, unused, result):
             C.cast(result, C.POINTER(C.c_void_p))[0] = 123
             return 0
@@ -432,6 +433,39 @@ class AdapterEvidence(unittest.TestCase):
         free.assert_called_once()
         self.assertEqual([(r["window_id"],r["pid"]) for r in rows], [(wid.decode(),pid)])
         return rows
+
+    def _issued_restore(self):
+        self.b.states[9]["minimized"] = True
+        self.b.dll.clear()
+        return self.t.inventory("demo.exe")["windows"][0]["restore"]
+
+    def test_restore_observes_ordinary_title_before_public_projection(self):
+        ticket = self._issued_restore()
+        self.window_listing(exact=False, title=b"temporary")
+        self.window_listing(exact=False)
+        with self.assertRaises(d.TaskError) as blocked:
+            self.t.restore_minimized(ticket)
+        self.assertEqual(blocked.exception.code, "window_changed")
+        self.assertFalse(self.t._retired)
+        self.assertIn(self.grant, self.t.grants)
+
+    def test_restore_observes_exact_title_before_public_projection(self):
+        ticket = self._issued_restore()
+        self.window_listing(title=b"temporary")
+        self.window_listing()
+        self.assertNotIn(ticket["window_id"], self.t._restore_records)
+        self.assertFalse(self.t._retired)
+
+    def test_native_control_snapshot_title_invalidates_only_own_record(self):
+        ticket = self._issued_restore()
+        snapshot = self.api._control_snapshot
+        self.api._read.return_value = dict(window=dict(id="w-10", title="other"))
+        snapshot("w-10", 10)
+        self.assertEqual(self.t._restore_records["w-9"], ticket)
+        self.api._read.return_value = dict(window=dict(id="w-9", title="other"))
+        snapshot("w-9", 9)
+        self.assertNotIn("w-9", self.t._restore_records)
+        self.assertNotIn("w-9", self.t._retired)
 
     def test_ordinary_list_retires_on_transient_creation_change(self):
         notify = self.t._listed_owner

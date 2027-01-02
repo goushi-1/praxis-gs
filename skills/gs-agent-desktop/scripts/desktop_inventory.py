@@ -398,7 +398,7 @@ def require_candidate(task, row, class_name):
         check((pid, thread) == (row["pid"], row["thread_id"]) and facts["class_name"] == class_name,
               "candidate instance changed", "window_changed")
         check(not _condition(facts), "window no longer a main candidate", "unavailable")
-        check(row["title"] and task.backend.window_title(hwnd) == row["title"],
+        check(row["title"] and task._read_title(hwnd) == row["title"],
               "candidate title changed", "window_changed")
         task._inventory_classes[hwnd] = facts["class_name"]
 
@@ -471,8 +471,7 @@ def _inspect(task, source, hwnd, pair, exact, stamp, show_titles):
     # separately; they must not become general-purpose action candidates.
     if (reason == "minimized" and stamp and show_titles and facts["enabled"]
             and (not exact or (exact["pid"] == pid and _same_token(exact["process_instance"], stamp)))):
-        title = task.backend.window_title(hwnd)
-        task._note_title(hwnd, title)
+        title = task._read_title(hwnd)
         after, live = _read_owner(task, source, hwnd, details=True)
         check(after == pair and live == facts, "iconic window changed", "window_changed")
         if title and (not exact or exact["title"] == title):
@@ -481,7 +480,7 @@ def _inspect(task, source, hwnd, pair, exact, stamp, show_titles):
         return dict(row, status=reason)
     if not exact:
         if bound and stamp and task._observed_titles.get(hwnd) is not None:
-            task._note_title(hwnd, task.backend.window_title(hwnd))
+            task._read_title(hwnd)
         return dict(row, status=reason or "unverified")
     if exact["pid"] != pid:
         # A hosted app can legitimately differ from the Win32 frame owner.
@@ -498,10 +497,9 @@ def _inspect(task, source, hwnd, pair, exact, stamp, show_titles):
         return dict(row, status="unverified")
     if not exact["title"]:
         return dict(row, status="untitled")
-    title = task.backend.window_title(hwnd)
+    title = task._read_title(hwnd)
     after, _ = _read_owner(task, source, hwnd)
     check(after == pair, "window changed after title", "window_changed")
-    task._note_title(hwnd, title)
     check(title == exact["title"], "title changed", "window_changed")
     if show_titles:
         row["exact"] = dict(exact, thread_id=thread, inventory_class=facts["class_name"])

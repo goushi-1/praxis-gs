@@ -67,7 +67,7 @@ def _evidence(w, source, watch, *, allow_maximized=False):
         _, facts = _read_owner(task, source, w.hwnd, details=True)
         check(not _condition(facts) and (normal is True or (allow_maximized and normal is False)),
               "require a usable main window", "unavailable")
-        check(w.backend.window_title(w.hwnd) == w.title, "document changed", "window_changed")
+        check(w.task._read_title(w.hwnd) == w.title, "document changed", "window_changed")
         w.verify()
         watch.remaining()
         # GetWindowRect also runs inside owner checks, both before and
@@ -227,8 +227,7 @@ def _state_sample(w, source, watch, *, awaiting=None, observe=None):
             # of the effect. Avoid asking for normal bounds while it minimizes.
             check(_condition(facts) in (None, "minimized") and facts["enabled"],
                   "window unavailable during transition", "unavailable")
-            title = w.backend.window_title(w.hwnd)
-            w.task._note_title(w.hwnd, title)
+            title = w.task._read_title(w.hwnd)
             check(title == w.title, "document changed during transition", "window_changed")
             w.verify()
             watch.remaining()
@@ -238,8 +237,7 @@ def _state_sample(w, source, watch, *, awaiting=None, observe=None):
             return row, "normal" if normal else "maximized"
         check(_condition(facts) == "minimized" and facts["enabled"],
               "unusable iconic window", "unavailable")
-        title = w.backend.window_title(w.hwnd)
-        w.task._note_title(w.hwnd, title)
+        title = w.task._read_title(w.hwnd)
         check(title == w.title, "iconic document changed", "window_changed")
         _, after = _read_owner(w.task, source, w.hwnd, details=True)
         check(after == facts, "iconic window changed", "window_changed")

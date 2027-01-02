@@ -90,6 +90,77 @@ class StateChanges(unittest.TestCase):
         valid = self.t.inventory("demo.exe")["windows"][0]["exact"]
         self.assertEqual(self.t.attach_exact(valid).scope, self.w.scope)
 
+    def _other_title_on_saved_adapter(self, exact, *, issue_first):
+        row = self.b.dll[9]
+        if not issue_first:
+            enumerate_windows = self.t.native.windows
+        current = self.key()
+        if issue_first:
+            enumerate_windows = self.t.native.windows
+        self.b.dll[9] = dict(row, title="unrelated document")
+        seen, = enumerate_windows("demo.exe", exact=exact)
+        self.assertEqual(seen["title"], "unrelated document")
+        self.b.dll[9] = row
+        enumerate_windows("demo.exe", exact=exact)
+        self.reject("window_changed", self.t.restore_minimized, record=current, mode="background")
+        self.assertNotIn("w-9", self.t._retired)
+        fresh = self.key()
+        self.b.dll[9] = row
+        self.assertEqual(self.t.restore_minimized(fresh, mode="background")["after"], "normal")
+        self.assertEqual(self.calls, ["restore"])
+
+    def test_ordinary_adapter_title_before_returning_to_original_document(self):
+        self._other_title_on_saved_adapter(False, issue_first=True)
+
+    def test_exact_adapter_title_before_returning_to_original_document(self):
+        self._other_title_on_saved_adapter(True, issue_first=True)
+
+    def test_adapter_bound_before_restore_record_was_issued(self):
+        self._other_title_on_saved_adapter(True, issue_first=False)
+
+    def test_unchanged_title_on_same_adapter_preserves_current_record(self):
+        row = self.b.dll[9]
+        ticket = self.key()
+        self.b.dll[9] = row
+        for exact in (False, True):
+            self.t.native.windows("demo.exe", exact=exact)
+        self.assertEqual(self.t.restore_minimized(ticket)["status"], "planned")
+        self.assertFalse(self.calls)
+
+    def _filtered_title(self, change):
+        row = self.b.dll[9]
+        current = self.key()
+        self.b.dll[9] = dict(row, title="alternate" if change else row["title"])
+        self.assertFalse(self.t.inventory("demo.exe", pid=201)["windows"])
+        self.b.dll[9] = row
+        if change:
+            self.reject("window_changed", self.t.restore_minimized, record=current, mode="background")
+        else:
+            self.assertEqual(self.t.restore_minimized(current)["status"], "planned")
+            self.assertFalse(self.calls)
+
+    def test_filtered_inventory_still_observed_title_change(self):
+        self._filtered_title(True)
+
+    def test_filtered_inventory_does_not_expire_an_unchanged_title(self):
+        self._filtered_title(False)
+
+    def test_other_window_title_cannot_expire_restore_record(self):
+        row = self.b.dll[9]
+        ticket = self.key()
+        self.b.dll[10] = dict(row, window_id="w-10", title="sibling")
+        self.t.native.windows("demo.exe", exact=True)
+        self.b.dll[9] = row
+        self.assertEqual(self.t.restore_minimized(ticket)["status"], "planned")
+        self.assertFalse(self.calls)
+
+    def test_title_veto_in_final_native_gate_expires_issue(self):
+        ticket = self.key()
+        with patch.dict(self.b.names, {9:"another document"}):
+            self.reject("window_changed", self.w._native_gate)
+        self.reject("window_changed", self.t.restore_minimized, record=ticket)
+        self.assertNotIn(self.w.scope[0], self.t._retired)
+
     def test_new_title_then_old_title_does_not_restore_record(self):
         row = self.b.dll[9]
         current = self.key()
