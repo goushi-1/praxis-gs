@@ -196,32 +196,54 @@ def restore_minimized(task, record, mode, timeout_ms):
     return placement(target, "restore", mode, None, None, None, None, timeout_ms, iconic=dict(record))
 
 
-def _iconic_guard(w, goal=None):
-    """One preflight sample, or one continuous post-dispatch transition."""
-    previous = None
-    target = {"minimized": True, "restored": False}.get(goal)
+class _StateGuard:
+    """Retain the order of all same-window owner probes, including nested reads."""
+    def __init__(self, w, goal=None, origin=None):
+        self.window = w
+        self.goal = goal
+        self.target = {"minimized": True, "restored": False}.get(goal)
+        self.previous = None
+        self.origin = origin
+        self.restored = None
 
-    def observe(iconic):
-        nonlocal previous
+    @property
+    def waiting_for_frame(self):
+        return self.goal == "restored" and self.origin is not None and self.restored is None
+
+    def _reject(self, reason):
+        self.window.task._invalidate_observations(self.window.hwnd)
+        raise TaskError("verification_failed" if self.goal else "unavailable", reason)
+
+    def __call__(self, iconic, rect):
         check(type(iconic) is bool, "missing minimized state", "unavailable")
-        if previous is not None and previous != iconic and iconic is not target:
-            w.task._invalidate_observations(w.hwnd)
-            raise TaskError("verification_failed" if goal else "unavailable",
-                            "window state reversed during verification")
-        previous = iconic
-
-    return observe
+        if self.previous is not None and self.previous != iconic and iconic is not self.target:
+            self._reject("window state reversed during verification")
+        self.previous = iconic
+        if self.goal is None and iconic:
+            # Use the actual pre-dispatch geometry, never a sentinel coordinate.
+            if self.origin is not None and self.origin != rect:
+                self._reject("minimized frame changed before dispatch")
+            self.origin = rect
+        elif self.goal == "restored" and self.origin is not None:
+            if rect is None:
+                self._reject("restore frame evidence unavailable")
+            if self.restored is not None and rect != self.restored:
+                self._reject("restored frame changed during verification")
+            if rect != self.origin:
+                self.restored = rect
 
 
 def _state_sample(w, source, watch, *, awaiting=None, observe=None):
     """Iconic HWNDs can disappear from the ABI list without leaving the session."""
-    with _require_main(w.task, w.hwnd, allowed=(None, "minimized"),
-                       observe_iconic=observe or _iconic_guard(w)):
+    observe = observe or _StateGuard(w)
+    with _require_main(w.task, w.hwnd, allowed=(None, "minimized"), observe_iconic=observe):
         watch.remaining()
         w.verify()
         _, facts = _read_owner(w.task, source, w.hwnd, details=True)
         if (awaiting == "minimized" and not facts["minimized"]
-                or awaiting == "restored" and facts["minimized"]):
+                or awaiting == "restored" and (facts["minimized"] or observe.waiting_for_frame)):
+            # IsIconic can clear while GetWindowRect still reports the exact
+            # minimized bounds. Never start a normal sample on that evidence.
             # ShowWindowAsync may complete between the OS state read and the
             # second, slower ABI list. A pre-transition state is never a sample
             # of the effect. Avoid asking for normal bounds while it minimizes.
@@ -287,13 +309,13 @@ def _prepare_show(w, op):
     return send
 
 
-def _confirm(w, source, watch, screens, goal, showing):
+def _confirm(w, source, watch, screens, goal, showing, origin=None):
     """Require two matching independent samples, not just a successful native return."""
     watch.stage = "placement_verify"
     due = verified = None
     # Even an old-state round can see the transition during its final
     # owner check. Such evidence can veto rollback, never prove success.
-    observe = _iconic_guard(w, goal) if showing else None
+    observe = _StateGuard(w, goal, origin) if showing else None
     while True:
         # Bound the whole second observation from below. A slow owner/title
         # check after the rectangle was read cannot age that rectangle into
@@ -340,8 +362,9 @@ def placement(w, op, mode, x, y, width, height, timeout_ms, *, iconic=None):
             source = _provider(task)
             with _physical(source):
                 screens = _displays(w)
+                preflight = _StateGuard(w) if showing else None
                 if showing:
-                    row, before = _state_sample(w, source, watch)
+                    row, before = _state_sample(w, source, watch, observe=preflight)
                     check(not iconic or before == "minimized", "stale minimized record", "window_changed")
                     goal = _show_goal(op, before)
                 else:
@@ -372,7 +395,7 @@ def placement(w, op, mode, x, y, width, height, timeout_ms, *, iconic=None):
                 watch.stage = "placement_dispatch"
                 check(_displays(w) == screens, "display layout changed", "window_changed")
                 if showing:
-                    _, current = _state_sample(w, source, watch)
+                    _, current = _state_sample(w, source, watch, observe=preflight)
                 else:
                     check(_grid(source, w.hwnd, op, before, goal, screens) == grid,
                           "target DPI changed before dispatch", "window_changed")
@@ -398,7 +421,8 @@ def placement(w, op, mode, x, y, width, height, timeout_ms, *, iconic=None):
                     # Only this call's own disposition can prove non-delivery.
                     refused = native_error.disposition == (1, 1)
                     raise
-                after = _confirm(w, source, watch, screens, goal, showing)
+                after = _confirm(w, source, watch, screens, goal, showing,
+                                 preflight.origin if showing else None)
                 _state(task)
                 watch.remaining()
         report.update(status="verified", delivery="confirmed", dispatch_started=True, after=after)

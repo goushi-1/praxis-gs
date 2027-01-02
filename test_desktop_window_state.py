@@ -363,6 +363,95 @@ class StateChanges(unittest.TestCase):
         self.assertEqual(self.calls, [op])
         self.assertNotIn("w-9",self.t._retired)
 
+    def _restoring(self, scenario):
+        # IsIconic can clear before the old physical rectangle disappears.
+        # Use arbitrary geometry, not a hard-coded Windows sentinel.
+        self.b.states[9]["minimized"] = True
+        origin = (113, 75, 96, 35)
+        target = tuple(self.b.position)
+        read, pause, frame = self.b.window, place._Watch.wait, self.b.frame
+        rounds, probes, samples = [], [], []
+        def wait(watch, seconds):
+            rounds.append(len(probes))
+            return pause(watch, seconds)
+
+        def facts(hwnd):
+            pair, row = read(hwnd)
+            if hwnd != 9:
+                return pair, row
+            rect = origin
+            if self.calls:
+                if scenario != "stuck" and (rounds or scenario in ("rollback", "drift", "immediate")):
+                    rect = target
+                if scenario == "rollback" and len(probes) == 1:
+                    rect = origin
+                if scenario == "drift" and len(probes) == 1:
+                    rect = (target[0]+1, *target[1:])
+                if scenario == "missing" and rounds:
+                    return pair, row
+                if not rounds and scenario == "input":
+                    self.b.tick += 1
+                if not rounds and scenario == "title":
+                    self.b.names[9] = "different"
+                probes.append(rect)
+            row["frame_rect"] = rect
+            return pair, row
+
+        def measure(hwnd):
+            samples.append((len(rounds), place.time.perf_counter()))
+            return frame(hwnd)
+
+        with patch.object(self.b, "window", facts), patch.object(self.b, "frame", measure), \
+                patch.object(place._Watch, "wait", wait):
+            if scenario in ("late", "immediate"):
+                result = self.w.window_op("restore", mode="background")
+                self.assertEqual((result["after"], result["delivery"]), ("normal", "confirmed"))
+                self.assertGreaterEqual(samples[-1][1]-samples[0][1], .130)
+                self.assertEqual(samples[0][0], 1 if scenario == "late" else 0)
+                self.assertFalse(self.t.paused)
+            else:
+                with self.assertRaises(d.TaskError) as caught:
+                    self.w.window_op("restore", mode="background", timeout_ms=240)
+                error = caught.exception
+                self.assertEqual(error.info["delivery"], "unknown")
+                self.assertTrue(self.t.paused and self.t._unconfirmed_dispatch)
+                if scenario == "stuck":
+                    self.assertEqual(error.code, "timeout")
+                    self.assertFalse(samples)
+                if scenario in ("rollback", "drift"):
+                    self.assertEqual(error.code, "verification_failed")
+                    self.assertEqual(probes[0], target)
+                    self.assertNotEqual(probes[1], target)
+                self.t.resume(inspected=True)
+                self.assertTrue(self.t.paused)
+                with self.assertRaises(d.TaskError):
+                    self.w.window_op("restore", mode="background")
+        self.assertEqual(self.calls, ["restore"])
+
+    def test_restored_flag_before_physical_frame_never_ages_into_a_sample(self):
+        self._restoring("late")
+
+    def test_immediate_restored_frame_needs_no_transition_delay(self):
+        self._restoring("immediate")
+
+    def test_stale_minimized_frame_exhausts_original_budget(self):
+        self._restoring("stuck")
+
+    def test_first_restored_owner_rectangle_cannot_revert(self):
+        self._restoring("rollback")
+
+    def test_first_restored_owner_rectangle_cannot_drift(self):
+        self._restoring("drift")
+
+    def test_restore_cannot_drop_previously_available_frame_evidence(self):
+        self._restoring("missing")
+
+    def test_restore_transition_with_input_conflict(self):
+        self._restoring("input")
+
+    def test_restore_transition_with_document_change(self):
+        self._restoring("title")
+
     def test_restore_rejects_early_reverse(self):
         self._between_rounds("restore", True)
 

@@ -351,12 +351,12 @@ def _read_owner(task, source, hwnd, *, details=False):
                     # Usability and geometry are not proof of replacement.
                     check(facts["enabled"] and _condition(facts) in allowed,
                           "window no longer a main candidate", "unavailable")
-                    if observe_iconic is not None:
-                        observe_iconic(facts["minimized"])
                     if observed:
                         check(type(rect) is tuple and len(rect) == 4 and all(type(n) is int for n in rect),
                               "invalid window rectangle", "unavailable")
                         frames.add(rect)
+                    if observe_iconic is not None:
+                        observe_iconic(facts["minimized"], rect if observed else None)
         return pair, facts
     except (TaskError, OSError, C.ArgumentError) as exc:
         _failed_owner(task, hwnd, exc)
