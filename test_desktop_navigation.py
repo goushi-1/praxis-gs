@@ -14,6 +14,10 @@ class Focus(Client):
         self.chords=[]
         self.on_focus=None
 
+    def window_title(self, hwnd):
+        assert hwnd == 9
+        return self.title
+
     def keyboard_focus(self,scope):
         self.focus_samples.append(scope)
         if self.on_focus:
@@ -82,7 +86,7 @@ class ApplicationKeys(unittest.TestCase):
         result=self.press("Ctrl+PageDown")
         self.assertEqual(result["delivery"],"confirmed")
         self.assertEqual((self.b.log,self.b.chords),([("@s2:e1",14,True)],[(b"pagedown",(1,))]))
-        self.assertEqual(self.b.focus_samples,[self.w.scope]*2)
+        self.assertEqual(self.b.focus_samples,[self.w.scope]*3)
         self.assertGreaterEqual(result["receipt"]["samples"],2)
 
     def test_blocked_combinations_including_supersets(self):

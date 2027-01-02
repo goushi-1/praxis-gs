@@ -220,7 +220,7 @@ class Receipt:
         target = self.goal[0]["id"]
         return any(item["id"] == target and item["proof"] != self._field_proof for item in fields)
 
-    def _plain_value(self, view, node, guard):
+    def _plain_value(self, view, node, guard, *, final_read=False):
         """Join an exact, read-only UIA sample to this observation, never to the cached tree."""
         from desktop_task import TaskError, check
         whole = node["value"]
@@ -247,7 +247,8 @@ class Receipt:
 
         checkpoint()
         try:
-            item = _fields(self.window, [row], before_read=checkpoint)[0]
+            item = _fields(self.window, [row], before_read=checkpoint,
+                           dispatch_view=view if final_read else None)[0]
         except TaskError as exc:
             if exc.code == "input_conflict":
                 raise
@@ -275,7 +276,7 @@ class Receipt:
         guard()
         self.remaining(for_dispatch=True)
         if self._field_proof is not None:
-            value = self._plain_value(view, view._values(path), guard)
+            value = self._plain_value(view, view._values(path), guard, final_read=True)
             check(value == expected, "text changed before clear", "window_changed")
             return view, ref
 
