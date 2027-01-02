@@ -192,6 +192,93 @@ class Placement(unittest.TestCase):
     def test_monitor_changes_before_dispatch(self):
         self.late(lambda: self.b.monitors[0].update(scale=1.5), "window_changed")
 
+    def _during_final_enumeration(self, change, action, code):
+        windows = self.b.windows
+        pending = False
+        def prepare(*args):
+            nonlocal pending
+            pending = True
+            return self.prepare(*args)
+        def enumerated(*args, **kwargs):
+            nonlocal pending
+            result = windows(*args, **kwargs)
+            if pending:
+                pending = False
+                change()
+            return result
+        with patch.object(place, "_prepare", prepare), patch.object(self.b, "windows", enumerated):
+            self.refused(code, action)
+        self.assertFalse(pending)
+
+    def test_final_list_loses_destination_display(self):
+        self._during_final_enumeration(lambda: self.b.monitors.pop(0), self.move, "window_changed")
+
+    def test_final_list_changes_target_scale(self):
+        self._during_final_enumeration(lambda: self.b.monitors[0].update(scale=1.5),
+                                       lambda: self.w.window_op("resize", width=400, height=200,
+                                                                 mode="background"), "window_changed")
+
+    def test_final_list_changes_target_dpi(self):
+        with patch.object(self.b, "window_dpi", return_value=(2,120)) as dpi:
+            self._during_final_enumeration(lambda: setattr(dpi, "return_value", (1,96)),
+                                           self.move, "window_changed")
+
+    def _late_owner_fact(self, changes, action, *, after_send=False):
+        # A one-read contradiction must not be hidden by asking again.
+        title, window = self.b.window_title, self.b.window
+        armed = hit = False
+        def get_title(hwnd):
+            nonlocal armed
+            actual = title(hwnd)
+            if preparing and hwnd == 9 and bool(self.sends) == after_send:
+                armed = True
+            return actual
+        def facts(hwnd):
+            nonlocal hit
+            owner, fields = window(hwnd)
+            if armed and hwnd == 9 and not hit:
+                hit = True
+                fields.update(changes)
+            return owner, fields
+        preparing = False
+        def prepare(*args):
+            nonlocal preparing
+            preparing = True
+            return self.prepare(*args)
+        with patch.object(self.b, "window", facts), patch.object(place, "_prepare", prepare), \
+                patch.object(self.b, "window_title", get_title):
+            if after_send:
+                with self.assertRaises(d.TaskError) as error:
+                    action()
+                self.assertEqual((error.exception.code, error.exception.info["delivery"]), ("unavailable", "unknown"))
+                self.assertTrue(self.t.paused and self.t._unconfirmed_dispatch)
+                self.assertEqual(len(self.sends), 1)
+            else:
+                self.refused("unavailable", action)
+        self.assertTrue(hit)
+        self.assertNotIn("w-9", self.t._retired)
+
+    def test_disabled_in_last_identity_read(self):
+        self._late_owner_fact(dict(enabled=False), self.move)
+        self.assertEqual(self.move()["delivery"], "confirmed")
+        self.assertEqual(len(self.sends), 1)
+
+    def test_ownership_change_in_last_identity_read(self):
+        self._late_owner_fact(dict(owner_id="w-101"),
+                              lambda: self.w.window_op("resize", width=400, height=200, mode="background"))
+
+    def test_hidden_in_last_identity_read(self):
+        self._late_owner_fact(dict(visible=False), self.move)
+
+    def test_minimized_in_last_identity_read(self):
+        self._late_owner_fact(dict(minimized=True), self.move)
+
+    def test_cloak_unavailable_in_last_identity_read(self):
+        self._late_owner_fact(dict(cloaked=None), self.move)
+
+    def test_late_unusable_evidence_after_invocation(self):
+        self._late_owner_fact(dict(enabled=False), self.move, after_send=True)
+
     def test_user_or_foreground_change(self):
         self.late(lambda: setattr(self.b,"tick",1), "input_conflict")
         self.t.resume(inspected=True)
@@ -230,6 +317,74 @@ class Placement(unittest.TestCase):
 
     def test_takeover_after_send(self):
         self.uncertain(lambda g:setattr(self.b,"tick",4), "input_conflict")
+
+    def _late_frame(self, rollback=False, timeout_ms=360):
+        # The second OS sample is acquired 25 ms after the first. Its
+        # remaining identity checks take 115 ms. A rollback in that tail
+        # must be observable before GS can finish the operation.
+        now = [2.0]
+        frames = []
+        initial = self.b.position[:]
+        original = place._read_owner
+
+        def advance(seconds):
+            now[0] += seconds
+
+        def capture(hwnd):
+            if self.sends:
+                frames.append(now[0])
+            return self.b.position, self.b.is_normal
+
+        def owner(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if kwargs.get("details") and len(frames) == 2 and now[0] == frames[1]:
+                advance(.115)
+                if rollback:
+                    self.b.set_frame(initial)
+            return result
+
+        with patch.object(place.time, "perf_counter", lambda: now[0]), \
+                patch.object(place.time, "sleep", advance), \
+                patch.object(self.b, "frame", capture), patch.object(place, "_read_owner", owner):
+            if rollback or timeout_ms < 140:
+                with self.assertRaises(d.TaskError) as error:
+                    self.move(timeout_ms=timeout_ms)
+                self.assertEqual(error.exception.code, "timeout" if timeout_ms < 140 else "verification_failed")
+                self.assertEqual(error.exception.info["delivery"], "unknown")
+                self.assertTrue(error.exception.info["recheck_before_retry"])
+                self.t.resume(inspected=True)
+                self.assertTrue(self.t.paused)
+                with self.assertRaises(d.TaskError):
+                    self.move()
+            else:
+                self.assertEqual(self.move(timeout_ms=timeout_ms)["delivery"], "confirmed")
+        self.assertEqual(len(self.sends), 1)
+        self.assertAlmostEqual(frames[1] - frames[0], .025)
+        if timeout_ms >= 140:
+            self.assertGreaterEqual(frames[-1] - frames[0], .130)
+
+    def test_slow_identity_tail_is_not_a_late_frame(self):
+        self._late_frame()
+
+    def test_rollback_during_identity_tail_is_not_verified(self):
+        self._late_frame(rollback=True)
+
+    def test_slow_identity_tail_does_not_extend_deadline(self):
+        self._late_frame(timeout_ms=135)
+
+    def test_display_loss_during_late_confirmation_is_unknown(self):
+        title = self.b.window_title
+        reads = []
+        def slow(hwnd):
+            if self.sends:
+                reads.append(hwnd)
+                if len(reads) == 2:
+                    self.b.monitors.pop(0)
+                    place.time.sleep(.155)
+            return title(hwnd)
+        with patch.object(self.b, "window_title", slow):
+            self.uncertain(self.b.set_frame, "window_changed")
+        self.assertGreaterEqual(len(reads), 2)
 
     def test_rollback(self):
         calls = []
@@ -385,6 +540,69 @@ class LivePlacement(unittest.TestCase):
             replacement, = _windows(task, exe.name)
             self.assertNotEqual(replacement.hwnd,w.hwnd)
             self.assertEqual(replacement.placement()["before"],before)
+
+    def _during_title(self, event):
+        with self.fixture("pair", per_monitor=True, frame_events=True) as (task, exe, folder, proc, wait):
+            main = int((folder/"frame-main").read_text())
+            a, b = sorted(_windows(task, exe.name), key=lambda w: w.hwnd != main)
+            self.assertEqual((a.hwnd, a.scope[2], b.scope[2]), (main, proc.pid, proc.pid))
+            initial, other = (w.placement()["before"] for w in (a,b))
+            source = task.backend.inventory_source
+            original_title, frame = task.backend.window_title, place._frame
+            calls, samples, triggered = [], [], []
+            ready = False
+
+            def prepare(*args):
+                nonlocal ready
+                invoke = _actual_prepare(*args)
+                ready = True
+
+                def send():
+                    calls.append(main)
+                    return invoke()
+
+                return send
+
+            def sample(provider, hwnd):
+                result = frame(provider, hwnd)
+                if hwnd == main and calls:
+                    samples.append(place.time.perf_counter())
+                return result
+
+            def title(hwnd):
+                if hwnd == main and ready and not triggered and (
+                        (event == "disable" and not calls) or (event == "revert" and len(samples) == 1)):
+                    triggered.append(event)
+                    (folder/event).touch()
+                    wait("frame-changed")
+                return original_title(hwnd)
+
+            with patch.object(place, "_prepare", prepare), patch.object(place, "_frame", sample), \
+                    patch.object(task.backend, "window_title", title), self.assertRaises(d.TaskError) as error:
+                a.window_op("move", x=initial[0]+20, y=initial[1]+16, mode="background")
+            self.assertEqual(triggered, [event])
+            expected = event == "revert"
+            self.assertEqual(calls, [main] if expected else [])
+            self.assertEqual(error.exception.info["dispatch_started"], expected)
+            self.assertEqual(error.exception.info["delivery"], "unknown" if expected else "not_sent")
+            self.assertEqual(task._unconfirmed_dispatch, expected)
+            self.assertEqual(task.paused, expected)
+            with place._physical(source):
+                self.assertEqual(frame(source, main)[0], initial)
+                self.assertEqual(frame(source, b.hwnd)[0], other)
+            if expected:
+                self.assertGreaterEqual(len(samples), 2)
+                task.resume(inspected=True)
+                self.assertTrue(task.paused)
+            else:
+                self.assertFalse(source.window(main)[1]["enabled"])
+            print("Child", event, "calls", len(calls), "original frames intact")
+
+    def test_disabled_during_title_is_never_moved(self):
+        self._during_title("disable")
+
+    def test_child_reverts_after_first_frame(self):
+        self._during_title("revert")
 
     def test_move_same_title_pair(self):
         self.exercise("move")

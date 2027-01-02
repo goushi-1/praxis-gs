@@ -34,7 +34,7 @@ def _assert_events(case, folder, phases):
                      "opt-in disposable lifecycle windows")
 class LiveLifecycle(unittest.TestCase):
     @contextmanager
-    def fixture(self, kind, *, running=True, write=True, rebuild=False, per_monitor=False):
+    def fixture(self, kind, *, running=True, write=True, rebuild=False, per_monitor=False, frame_events=False):
         compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
         src = Path(__file__).resolve().parent / "tests/desktop/LifecycleWindows.cs"
         with tempfile.TemporaryDirectory(prefix="GS lifecycle ") as temp:
@@ -46,6 +46,27 @@ class LiveLifecycle(unittest.TestCase):
                 text = src.read_text("utf8")
                 entry = '    static int Main() {'
                 self.assertEqual(text.count(entry), 1)
+                if frame_events:
+                    # Only the disposable child changes itself. No foreground
+                    # switch and no input automation for either test event.
+                    loop = "            Thread.Sleep(5);"
+                    ready = '        File.WriteAllText("ready",pid);'
+                    self.assertEqual((text.count(loop), text.count(ready)), (1, 1))
+                    text = text.replace(entry, '''
+    [DllImport(U)] static extern bool EnableWindow(IntPtr h, bool enable);
+    [DllImport(U)] static extern bool SetWindowPos(IntPtr h, IntPtr order,
+        int x, int y, int cx, int cy, uint flags);
+''' + entry).replace(ready, '''
+        File.WriteAllText("frame-main",main.ToInt64().ToString());
+        bool changed=false;
+''' + ready).replace(loop, '''
+            if (!changed && (File.Exists("disable") || File.Exists("revert"))) {
+                if (File.Exists("disable")) EnableWindow(main,false);
+                else if (!SetWindowPos(main,Z,70,80,0,0,0x15)) return 12;
+                changed=true;
+                File.WriteAllText("frame-changed","ok");
+            }
+''' + loop)
                 src = folder/"PhysicalViews.cs"
                 src.write_text(text.replace(entry,
                     '    [DllImport(U)] static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);\n'

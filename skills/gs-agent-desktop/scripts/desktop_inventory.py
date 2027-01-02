@@ -1,6 +1,7 @@
 """Read-only Windows application inventory. Never use a PID or caption as an attachment."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from contextvars import ContextVar
 import ctypes as C
 from pathlib import Path
@@ -37,6 +38,18 @@ def _function(lib, name, result, *args):
 # A synchronous provider can make several OS calls before returning one row.
 # Bind only this call, never the provider or an adapter shared by other tasks.
 _reader = ContextVar("desktop_inventory_reader", default=None)
+_main_checks = ContextVar("desktop_main_checks", default=())
+
+
+@contextmanager
+def _require_main(task, hwnd):
+    """Check even owner reads made by a nested exact list or identity check."""
+    token = _main_checks.set((*_main_checks.get(), (task, hwnd)))
+    try:
+        yield
+    finally:
+        _main_checks.reset(token)
+
 
 
 def _query(task, read, *args):
@@ -319,6 +332,9 @@ def _read_owner(task, source, hwnd, *, details=False):
         check(not _note_owner(task, hwnd, pair, name), "window identity replaced", "window_changed")
         if details and hwnd in task._inventory_classes:
             check(type(name) is str and name, "window class unavailable", "unavailable")
+        if details and any(task is t and hwnd == h for t, h in _main_checks.get()):
+            # This is a usability veto, not evidence of an instance replacement.
+            check(not _condition(facts), "window no longer a main candidate", "unavailable")
         return pair, facts
     except (TaskError, OSError, C.ArgumentError) as exc:
         _failed_owner(task, hwnd, exc)

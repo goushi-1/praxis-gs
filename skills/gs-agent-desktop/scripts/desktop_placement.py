@@ -4,7 +4,7 @@ import ctypes as C
 import time
 
 import native_controls as nc
-from desktop_inventory import _Win32, _condition, _function, _provider, _read_owner
+from desktop_inventory import _Win32, _condition, _function, _provider, _read_owner, _require_main
 from desktop_lifecycle import _Watch, _state
 from desktop_task import TaskError, _box, _exclusive, _native_error, check
 
@@ -51,24 +51,25 @@ def _rect(raw):
 def _evidence(w, source, watch):
     """Verify DLL identity, OS ownership, usability and independent geometry together."""
     task = w.task
-    watch.remaining()
-    w.verify()
-    wid, app, pid, _, tid = w.scope
-    rows = [r for r in task._exact_rows(app, wid) if r["window_id"] == wid]
-    check(len(rows) == 1, "window unavailable or ambiguous", "window_changed")
-    row, = rows
-    check((row["pid"], row["thread_id"], row["app"], row["title"]) == (pid, tid, app, w.title),
-          "exact document changed", "window_changed")
-    check(row["accessible"], "lost access", "unavailable")
-    area, normal = _frame(source, w.hwnd)
-    area = _rect(area)
-    check(area == _rect(row["bounds"]), "window moved during observation", "window_changed")
-    _, facts = _read_owner(task, source, w.hwnd, details=True)
-    check(not _condition(facts) and normal is True, "require a normal, enabled main window", "unavailable")
-    check(w.backend.window_title(w.hwnd) == w.title, "document changed", "window_changed")
-    w.verify()
-    watch.remaining()
-    return row, area
+    with _require_main(task, w.hwnd):
+        watch.remaining()
+        w.verify()
+        wid, app, pid, _, tid = w.scope
+        rows = [r for r in task._exact_rows(app, wid) if r["window_id"] == wid]
+        check(len(rows) == 1, "window unavailable or ambiguous", "window_changed")
+        row, = rows
+        check((row["pid"], row["thread_id"], row["app"], row["title"]) == (pid, tid, app, w.title),
+              "exact document changed", "window_changed")
+        check(row["accessible"], "lost access", "unavailable")
+        area, normal = _frame(source, w.hwnd)
+        area = _rect(area)
+        check(area == _rect(row["bounds"]), "window moved during observation", "window_changed")
+        _, facts = _read_owner(task, source, w.hwnd, details=True)
+        check(not _condition(facts) and normal is True, "require a normal, enabled main window", "unavailable")
+        check(w.backend.window_title(w.hwnd) == w.title, "document changed", "window_changed")
+        w.verify()
+        watch.remaining()
+        return row, area
 
 
 def _displays(w):
@@ -159,18 +160,26 @@ def _prepare(native, row, op, goal):
 def _confirm(w, source, watch, screens, goal):
     """The DLL allows placement tolerance. Require two exact OS/ABI observations."""
     watch.stage = "placement_verify"
-    first = None
+    due = None
     while True:
+        # Bound the whole second observation from below. A slow owner/title
+        # check after the rectangle was read cannot age that rectangle into
+        # a fresh sample. Still reject every rollback observed in the gap.
+        started = time.perf_counter()
         check(_displays(w) == screens, "display layout changed", "window_changed")
         _, area = _evidence(w, source, watch)
-        if area == goal:
-            if first is None:
-                first = time.perf_counter()
-            elif time.perf_counter() - first >= .130:
+        check(_displays(w) == screens, "display layout changed", "window_changed")
+        watch.remaining()
+        if due is None:
+            if area == goal:
+                due = time.perf_counter() + .130
+        else:
+            check(area == goal, "placement rolled back", "verification_failed")
+            if started >= due:
                 return
-        elif first is not None:
-            raise TaskError("verification_failed", "placement rolled back")
-        watch.wait(.025)
+        delay = .025 if due is None else min(.025, due - time.perf_counter())
+        if delay > 0:
+            watch.wait(delay)
 
 
 def placement(w, op, mode, x, y, width, height, timeout_ms):
@@ -191,6 +200,7 @@ def placement(w, op, mode, x, y, width, height, timeout_ms):
             with _physical(source):
                 screens = _displays(w)
                 row, before = _evidence(w, source, watch)
+                check(_displays(w) == screens, "display layout changed", "window_changed")
                 report = dict(operation=op, window_id=w.scope[0], before=before, status="observed",
                               delivery="not_sent", dispatch_started=False)
                 if op is None:
@@ -213,6 +223,11 @@ def placement(w, op, mode, x, y, width, height, timeout_ms):
                       "target DPI changed before dispatch", "window_changed")
                 _, current = _evidence(w, source, watch)
                 check(current == before, "placement changed before dispatch", "window_changed")
+                # A native list and its owner/title checks can block. Keep the
+                # original request and revalidate its inputs on the far side.
+                check(_displays(w) == screens, "display layout changed", "window_changed")
+                check(_window_dpi(source, w.hwnd) == grid,
+                      "target DPI changed before dispatch", "window_changed")
                 watch.remaining()
                 _state(task)
                 entered = True
