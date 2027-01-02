@@ -102,9 +102,15 @@ def _fixed_frame(w):
                 raise TaskError("window_changed", "window moved during hit verification")
             expected = area
 
-        yield require
-        if expected is not None:
-            require(expected)
+        # All overlapping rounds for this task and HWND must see a
+        # contradiction, including lists obtained by a nested identity check.
+        w.task._pixel_frames.append((w.scope[0], observed))
+        try:
+            yield require
+            if expected is not None:
+                require(expected)
+        finally:
+            w.task._pixel_frames.pop()
 
 
 def _sample(w, source, watch, space, x, y):

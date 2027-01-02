@@ -730,6 +730,7 @@ class DesktopTask:
         self._restore_records = {}
         self._document_tracks = WeakSet()
         self._windows = {}
+        self._pixel_frames = []
         self._observations = {}
         self._observation_contexts = {}
         self._observed_titles = {}
@@ -1058,6 +1059,12 @@ class DesktopTask:
         bound = self.instances.get(wid)
         if not bound:
             return
+        # Keep decoded physical bounds before filters or a later matching
+        # list can hide a transient move. Ordinary projections omit this key.
+        if "bounds" in row:
+            for target, frames in self._pixel_frames:
+                if wid == target:
+                    frames.add(_box(row["bounds"]))
         # The ordinary and exact projections both contain the title.
         # A later return to this title cannot renew a document credential.
         self._note_title(int(wid[2:]), row.get("title"))
