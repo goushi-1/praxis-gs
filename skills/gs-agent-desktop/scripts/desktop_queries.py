@@ -18,9 +18,13 @@ def _flag(node, row, name):
     if not isinstance(states, list) or not all(type(k) is str for k in states):
         return None
     if name == "visible":
-        if row["visible"] and row["bounds"] is None:
-            return None
-        return row["visible"]
+        # Bounds may remain after an element is hidden. A positive
+        # visibility label cannot override offscreen/hidden ancestry.
+        positive = "visible" in states or node.get("visible") is True
+        negative = not row["visible"] or node.get("visible") is False
+        if negative:
+            return None if positive else False
+        return True if row["bounds"] is not None else None
     if name == "checked" and {"mixed", "indeterminate", "partially_checked"}.intersection(states):
         return None
     opposite = {"enabled":"disabled", "checked":"unchecked", "expanded":"collapsed",

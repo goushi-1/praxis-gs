@@ -80,6 +80,36 @@ class Queries(unittest.TestCase):
         self.change(lambda row,_:row.update(states=["offscreen"]))
         self.assertFalse(self.read("is", "visible")["result"])
 
+    def test_contradictory_visibility_is_unknown(self):
+        for facts in (dict(states=["visible","offscreen"]), dict(states=["hidden"],visible=True),
+                      dict(states=["visible"],visible=False), dict(states=["visible"],bounds=None)):
+            with self.subTest(facts=facts):
+                self.change(lambda row,_:row.update(facts))
+                data = self.read("is","visible")
+                self.assertIsNone(data["result"])
+                self.assertFalse(data["applicable"])
+
+    def test_hidden_parent_conflicts_with_explicit_visibility(self):
+        def hide(row, snapshot):
+            row.update(states=["visible"])
+            snapshot["tree"]["children"][0]["states"] = ["hidden"]
+        self.change(hide)
+        self.assertIsNone(self.read("is","visible")["result"])
+
+    def test_explicit_hidden_with_retained_bounds(self):
+        self.change(lambda row,_:row.update(states=[],visible=False))
+        data = self.read("is","visible")
+        self.assertIs(data["result"], False)
+        self.assertTrue(data["applicable"])
+
+    def test_state_membership_is_not_inferred_from_missing_list(self):
+        self.change(lambda row,_:row.update(states=[]))
+        for key in ("focused","selected"):
+            self.assertIs(self.read("is",key)["result"], False)
+        self.change(lambda row,_:row.pop("states"))
+        for key in ("focused","selected"):
+            self.assertIsNone(self.read("is",key)["result"])
+
     def test_indeterminate_and_contradictory_never_report_false(self):
         for states in (["mixed"], ["indeterminate"], ["checked","unchecked"], []):
             self.change(lambda row,_:row.update(states=states))
