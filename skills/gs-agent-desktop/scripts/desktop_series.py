@@ -540,7 +540,8 @@ class _Toggle:
               and "Toggle" in node["actions"] and not view._nodes[path].get("children")
               and not any(BLOCKED.intersection(view._nodes[path[:i]].get("states", ()))
                           for i in range(len(path)+1))
-              and not {"mixed","indeterminate"}.intersection(node["states"]),
+              and not {"mixed", "indeterminate", "partially_checked"}.intersection(node["states"])
+              and not {"checked", "unchecked"}.issubset(node["states"]),
               "binary checkbox evidence required", "unavailable", evidence="toggle_state")
         # Absence of checked alone is never used for a dispatch or an effect.
         return "checked" in node["states"]

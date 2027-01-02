@@ -162,18 +162,21 @@ def _list_viewport(view, path, node):
         flags = current.get("states", [])
         check(type(flags) is list and all(type(v) is str for v in flags)
               and not {"disabled","hidden","collapsed","haspopup"}.intersection(flags)
-              and (index == len(path) or "offscreen" not in flags),
+              and (index == len(path) or
+                   ("offscreen" not in flags and current.get("visible") is not False)),
               "unusable list or item", "unavailable")
     # ABI 7 omits empty state vectors. Absence cannot prove visibility.
     # A successful write also requires the independent UIA read in Receipt.
     viewport = _box(chain[-2].get("bounds"))
-    frame = _box(chain[0].get("bounds"))
-    check(_inside(viewport, frame), "missing or clipped list bounds", "unavailable")
+    # An offscreen row still needs a fully observable *list*. Reject any
+    # unknown or clipping ancestor before planning, sending or confirming.
+    check(all(_inside(viewport, _box(parent.get("bounds"))) for parent in chain[:-2]),
+          "missing or clipped list bounds", "unavailable")
     if "offscreen" in node["states"]:
         check(not _inside(node["bounds"], viewport), "contradictory item geometry", "unavailable")
         return False
-    return (node["visible"] and _inside(node["bounds"], viewport)
-            and all(_inside(node["bounds"], _box(parent.get("bounds"))) for parent in chain[:-2]))
+    return (node["visible"] and chain[-1].get("visible") is not False
+            and _inside(node["bounds"], viewport))
 
 
 def _protected(node):
@@ -2112,19 +2115,26 @@ class Window:
                     if navigation:
                         check(key_proof == self._key_proof(view, path, record, guard),
                               "keyboard focus or ancestor changed", "window_changed")
+                        # Runtime ancestry and GUI focus queries may block.
+                        # Bind the result back to the original document.
+                        record._current()
                 else:
                     self._dispatch_identity()
                 # An identical editor slot can switch records during the new
                 # snapshot, field probe or exact-window enumeration. Keep the
                 # early veto and close the interval on the dispatch side too.
+                if expect is not None and record.clearing:
+                    view, ref = record.confirm_old_text(view, path, ref, where, expected, guard)
                 if field_panel is not None:
                     field_panel._check_record(required=view._limited)
                 guard("dispatch")
+                if expect is not None:
+                    t.ready()
+                    check(not t.counts["save_pending"] and t._pending_recovery is None
+                          and not t._unconfirmed_dispatch and not t._needs_reconciliation(),
+                          "pending operation", "permission")
                 check(view._current() and not t.paused, "preflight changed", "window_changed")
                 check(t.write, "task is no longer writable", "permission")
-                if navigation or revealing:
-                    check(not t.counts["save_pending"] and not t._pending_recovery
-                          and not t._unconfirmed_dispatch, "pending operation", "permission")
                 if headed:
                     self._approved(verb)
                 remaining()
