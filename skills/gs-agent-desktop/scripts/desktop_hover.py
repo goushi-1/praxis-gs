@@ -4,8 +4,8 @@ import os
 import time
 
 from background_controls import _GuiThreadInfo
-from desktop_hit import _arguments, _read_hit
-from desktop_inventory import _Win32, _function, _provider
+from desktop_hit import _arguments, _read_hit, _recheck_point
+from desktop_inventory import _Win32, _function, _provider, _require_main
 from desktop_lifecycle import _state
 from desktop_placement import _physical
 from desktop_points import _Point
@@ -105,7 +105,7 @@ def hover(w, where, point, space, mode, timeout_ms):
     started = False
     stage = "hover_preflight"
     try:
-        with w._guard(True) as guard, _physical(source), task.timed("hover"):
+        with _require_main(task, w.hwnd), w._guard(True) as guard, _physical(source), task.timed("hover"):
             budget = _Budget(end, guard)
             budget.remaining()
             before = _cursor(source, w)
@@ -116,8 +116,8 @@ def hover(w, where, point, space, mode, timeout_ms):
             stage = "hover_dispatch"
             second = _read_hit(w, source, where, point, space, budget)
             check(first == second, "target moved or was replaced", "window_changed")
-            w._dispatch_identity()
             check(before == _cursor(source, w), "pointer moved", "input_conflict", conflict_reason="pointer_changed")
+            _recheck_point(w, source, second, budget)
             guard("dispatch")
             budget.remaining()
             w._approved("hover")
@@ -129,21 +129,25 @@ def hover(w, where, point, space, mode, timeout_ms):
             stage = "hover_verify"
             guard("verify")
             task._invalidate_observations()
-            stable = None
+            due = None
             while True:
+                sampled = time.perf_counter()
                 budget.remaining()
                 check(_cursor(source, w) == screen, "cursor position changed", "verification_failed")
                 check(_read_hit(w, source, where, point, space, budget) == first,
                       "hover target changed", "window_changed")
+                _recheck_point(w, source, first, budget)
                 check(_cursor(source, w) == screen, "cursor moved during readback", "verification_failed")
                 _state(task)
                 w._approved("hover")
                 budget.remaining()
-                if stable is None:
-                    stable = time.perf_counter()
-                elif time.perf_counter()-stable >= .130:
+                if due is None:
+                    due = time.perf_counter() + .130
+                elif sampled >= due:
                     break
-                time.sleep(min(.130, budget.remaining()/1000))
+                delay = min(due - time.perf_counter(), budget.remaining()/1000)
+                if delay > 0:
+                    time.sleep(delay)
         check(time.perf_counter() < end, "hover deadline", "timeout")
         return dict(status="position_verified", delivery="acknowledged", dispatch_started=True,
                     screen=screen, application_effect="unverified")

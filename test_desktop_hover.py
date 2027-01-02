@@ -103,6 +103,53 @@ class Hover(unittest.TestCase):
         self.assertEqual(self.execute(point=(20,35),space="window")["screen"], (-480,55))
         self.b.pointer_move.assert_called_once_with(-480,55)
 
+    def test_overlay_after_second_uia_read_blocks_movement(self):
+        self.allow()
+        def proof(*args):
+            if self.b.element_hit.call_count == 2:
+                self.b.point_hit.return_value = ("obstructed", None)
+            return self.proof
+        self.b.element_hit.side_effect = proof
+        self.reject("window_changed")
+
+    def test_late_display_change_before_hover(self):
+        self.allow()
+        def proof(*args):
+            if self.b.element_hit.call_count == 2:
+                self.b.monitors[0]["scale"] = 1.5
+            return self.proof
+        self.b.element_hit.side_effect = proof
+        self.reject("window_changed")
+
+    def test_target_disabled_in_final_pointer_query(self):
+        self.allow()
+        def cursor(*args):
+            if self.b.pointer_state.call_count == 2:
+                self.b.states[9]["enabled"] = False
+            return self.cursor
+        self.b.pointer_state.side_effect = cursor
+        self.reject("unavailable")
+        self.assertNotIn("w-9", self.task._retired)
+
+    def test_overlay_during_cursor_query(self):
+        self.allow()
+        def cursor(*args):
+            if self.b.pointer_state.call_count == 2:
+                self.b.point_hit.return_value = ("obstructed", None)
+            return self.cursor
+        self.b.pointer_state.side_effect = cursor
+        self.reject("window_changed")
+
+    def test_late_overlay_during_readback_retains_pending(self):
+        self.allow()
+        def evidence(*args):
+            if self.b.element_hit.call_count == 4:
+                self.b.point_hit.return_value = ("obstructed", None)
+            return self.proof
+        self.b.element_hit.side_effect = evidence
+        self.reject("window_changed", True)
+        self.assertTrue(self.task._pointer_pending)
+
     def test_user_intervened_before_dispatch(self):
         self.allow()
         self.b.pointer_state.side_effect = [self.origin, (-457,64)]
