@@ -28,6 +28,9 @@ class Ownership(unittest.TestCase):
             self.b.dll[hwnd] = dict(self.b.dll[9],window_id=f"w-{hwnd}")
         self.labels = [surfaces(9,missing=["menu"]), surfaces(10,"sheet"),surfaces(11,"menu"),
                        surfaces(13,"menu"),surfaces(77,"popover")]
+        # The root really is the attached window. Keep private decoy labels
+        # on the other surfaces; a changed root caption is a different test.
+        self.labels[0]["title"] = self.b.names[9]
         self.b._surfaces = Mock(return_value=self.labels)
         self.b.descendants = Mock(return_value=[])
         self.task = self.enterContext(d.DesktopTask(backend=self.b))
@@ -212,6 +215,91 @@ class Ownership(unittest.TestCase):
             self.assertFalse(self.old._current())
             self.assertFalse(self.task._retired)
             self.assertEqual(len(self.w.owned_surfaces(children=True)["items"]), 5)
+
+    def _cancel_nested(self, *, labels=True, fail=KeyboardInterrupt, during=2):
+        rows = self.task.inventory("demo.exe")["windows"]
+        def attach(index):
+            entry = next(r["exact"] for r in rows if r["window_id"] == f"w-{index}")
+            return self.task.attach_exact(entry, depth=7)
+
+        alias, other = attach(9), attach(12)
+        peer = other.inspect()
+        alias.inspect()
+        old = alias.inspect(subtree={"id":"g0"})
+        cursor = old.page({}, limit=1)["next_cursor"]
+        iterator = old.iter_query({})
+        self.assertTrue(cursor and old._current() and alias._subroots)
+        next(iterator)
+        parent = 20
+        calls = []
+        observed = []
+        cancel = fail("stop")
+        def children(hwnd, pid, *args):
+            if hwnd != 9:
+                return []
+            return [dict(window_id=f"w-{key}", parent_id=f"w-{owner}", pid=pid, thread_id=8,
+                         class_name="Edit", visible=True, enabled=True) for key,owner in [(20,9),(21,parent)]]
+
+        def interrupt():
+            nonlocal parent
+            calls.append(1)
+            if len(calls) != during:
+                return
+            parent = 9
+            try:
+                result = self.w.owned_surfaces(children=True, classify=False)
+                observed.append(next(r["parent_id"] for r in result["items"] if r["window_id"] == "w-21"))
+            finally:
+                parent = 20
+            raise cancel
+
+        def classify(pid):
+            interrupt()
+            return self.labels
+
+        original = desktop_surfaces._children
+        def walk(task, source, hwnd, *args):
+            answer = original(task, source, hwnd, *args)
+            if hwnd == 9:
+                interrupt()
+            return answer
+
+        self.b.descendants.side_effect = children
+        hook = (patch.object(self.b, "_surfaces", side_effect=classify) if labels else
+                patch.object(desktop_surfaces, "_children", side_effect=walk))
+        with hook, self.assertRaises(fail) as caught:
+            self.w.owned_surfaces(children=True, classify=labels)
+        self.assertIs(caught.exception, cancel)
+        self.assertEqual(observed, ["w-9"])
+        self.assertFalse(old._current() or alias._subroots or self.task._retired)
+        self.assertIsNone(alias.latest)
+        self.assertIsNone(old.one({"id":"field0"})["ref_id"])
+        self.assertFalse(desktop_surfaces._walks.get())
+        self.assertTrue(peer._current())
+        with self.assertRaises(d.TaskError):
+            old.page({}, limit=1, cursor=cursor)
+        with self.assertRaises(d.TaskError):
+            next(iterator)
+        with self.assertRaises(d.TaskError):
+            alias.inspect(subtree={"id":"g0"})
+        self.assertTrue(self.w.owned_surfaces(children=True, classify=False)["items"])
+        alias.inspect()
+        self.assertTrue(alias.inspect(subtree={"id":"g0"})._current())
+
+    def test_child_cancel_in_second_classification(self):
+        self._cancel_nested()
+
+    def test_child_cancel_in_second_hierarchy_walk(self):
+        self._cancel_nested(labels=False)
+
+    def test_child_cancel_in_first_hierarchy_walk(self):
+        self._cancel_nested(labels=False, during=1)
+
+    def test_child_exit_in_first_classification(self):
+        self._cancel_nested(fail=SystemExit, during=1)
+
+    def test_child_provider_abort_invalidates_own_alias(self):
+        self._cancel_nested(fail=RuntimeError)
 
     def test_nested_child_parent_changes_only_in_first_classification(self):
         self._nested_walk("reparent", during=1)

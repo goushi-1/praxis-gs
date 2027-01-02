@@ -24,7 +24,7 @@ python -I -B scripts/native_controls.py --app Demo.exe --window-id w-123 --pid 4
 - 只在排查安装问题时运行 `python -I -B scripts/native_controls.py --self-test`。会检查随包文件、ABI 和适配器，不发送输入。安装和导入都不会加载 DLL。该构建未签名，应从可信的 Praxis GS 仓库安装。缺失、摘要不匹配、加载被阻止时停止并报告，检查完整安装和系统策略。不要放宽系统保护。
 - 窗口重名、需要列全控件或判断某项操作是否可用时，先看[只读查询](references/read-only.md)。`planned` 只表示预览。策略拒绝、权限不足、证据不全、超时或送达未知都要停止，不自动切换方式。
 - 初次查询只见空壳、控件数偏少或同名按钮缺少上下文时，按[控件缺失排查](references/read-only.md#控件缺失排查)区分分页、深度、加载状态和界面归属。不要发送输入来探测。
-- 检查浮窗或对话框时，按[子窗和弹窗归属](references/surface-ownership.md)用 `win.owned_surfaces()` 只读核对。归属变化时丢弃整批结果，重新确认主窗。查询子窗口时，同一任务内嵌套读取的父链变化也会使本次结果失效。只凭标题或同一进程不能推断从属关系。
+- 检查浮窗或对话框时，按[子窗和弹窗归属](references/surface-ownership.md)用 `win.owned_surfaces()` 只读核对。归属变化时丢弃整批结果，重新确认主窗。查询子窗口时，同一任务内嵌套读取的父链变化也会使本次结果失效。查询中断后，先重读相关主窗再查子树。只凭标题或同一进程不能推断从属关系。
 
 ## 多步任务与节点编辑
 

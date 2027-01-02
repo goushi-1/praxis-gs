@@ -119,7 +119,7 @@ def _row(raw, pid, relation):
                 class_name=raw["class_name"], visible=raw["visible"], enabled=raw["enabled"])
 
 
-def _family(w, watch, children, limit):
+def _family(w, watch, children, limit, related):
     w._dispatch_identity()
     root, app, pid = w.scope[:3]
     info = w.task.inventory(app, pid=pid, timeout_ms=watch.remaining())
@@ -137,6 +137,7 @@ def _family(w, watch, children, limit):
         watch.remaining()
         if not _belongs(wid, root, top, "owner_id"):
             continue
+        related.add(int(wid[2:]))
         items[wid] = _row(row,pid,"root" if wid == root else "owned")
         check(len(items) <= limit, "too many related windows", "unavailable")
         if children:
@@ -154,15 +155,16 @@ def _family(w, watch, children, limit):
                 watch.remaining()
                 check(key not in items and key not in top and _belongs(key,wid,descendants,"parent_id"),
                       "child parent chain missing or changed", "window_changed")
+                related.add(int(key[2:]))
                 items[key] = _row(node,pid,"child")
                 check(len(items) <= limit, "too many child windows", "unavailable")
 
     return items
 
 
-def _sample(w, watch, children, limit, classify):
+def _sample(w, watch, children, limit, classify, related):
     root, _, pid = w.scope[:3]
-    items = _family(w, watch, children, limit)
+    items = _family(w, watch, children, limit, related)
     labels = defaultdict(set)
     missing = defaultdict(set)
     unattributed = 0
@@ -208,14 +210,12 @@ def owned_surfaces(w, children, limit, timeout_ms, *, classify=True):
     try:
         with (watch, _observe_facts(w.task, remember),
               _track_children(w.task, children) as verify_children):
-            family, first = _sample(w, watch, children, limit, classify)
-            related.update(int(key[2:]) for key in family)
-            current, second = _sample(w, watch, children, limit, classify)
-            related.update(int(key[2:]) for key in current)
+            family, first = _sample(w, watch, children, limit, classify, related)
+            current, second = _sample(w, watch, children, limit, classify, related)
             check(family == current and first == second, "surface membership changed", "window_changed")
             # Classification and child enumeration can outlive the inventory.
             # Rebuild the full graph after both, without a third semantic call.
-            final = _family(w, watch, children, limit)
+            final = _family(w, watch, children, limit, related)
             check(final == family, "surface hierarchy changed", "window_changed")
             w._dispatch_identity()
             for wid, evidence in history.items():
@@ -230,9 +230,11 @@ def owned_surfaces(w, children, limit, timeout_ms, *, classify=True):
             verify_children(family, related)
             watch.remaining()
         return second
-    except (OSError, ValueError, C.ArgumentError) as exc:
+    except BaseException as exc:
+        # Even a caller that catches cancellation must reacquire an anchor.
+        # No further native probes. Preserve the exact original exception.
         for hwnd in related:
             w.task._invalidate_observations(hwnd)
-        if isinstance(exc, TaskError):
+        if isinstance(exc, TaskError) or not isinstance(exc, (OSError, ValueError, C.ArgumentError)):
             raise
         raise TaskError(_native_error(exc), "cannot verify surface ownership") from exc
