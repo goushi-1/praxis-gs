@@ -1,7 +1,10 @@
 """Simulated pointers only. Windows geometry and hover have separate live fixtures."""
+import os
+import sys
 import unittest
 from unittest.mock import Mock, patch
 
+import test_desktop_lifecycle as fixtures
 from test_desktop_placement import Frames, _windows, d
 from test_desktop_hover import hover
 
@@ -186,3 +189,27 @@ class MouseMove(unittest.TestCase):
         self.b.pixel_target.side_effect = probe
         with patch.object(hover.time, "perf_counter", side_effect=lambda: clock[0]):
             self.blocked("timeout", timeout_ms=10)
+
+
+@unittest.skipUnless(sys.platform == "win32" and os.getenv("GS_DESKTOP_LIVE_TEST") == "1",
+                     "only disposable per-monitor windows, with movement forbidden")
+class LiveMovementRead(unittest.TestCase):
+    fixture = fixtures.LiveLifecycle.fixture
+
+    def test_read_only_physical_hit_cannot_move_cursor(self):
+        with self.fixture("pair", write=False, per_monitor=True) as (task,exe,_,proc,_):
+            pair = _windows(task,exe.name)
+            self.assertEqual(len(pair), 2)
+            self.assertTrue(all(w.scope[2] == proc.pid for w in pair))
+            with patch.object(hover, "_prepare", side_effect=AssertionError), \
+                    patch.object(hover, "_cursor", side_effect=AssertionError):
+                results = [w.mouse_move(15,15) for w in pair]
+                self.assertCountEqual([p["hit"] for p in results], ["inside_window","obstructed"])
+                for w, point in zip(pair, results):
+                    self.assertEqual(point["delivery"], "not_sent")
+                    self.assertFalse(point["dispatch_started"])
+                    with self.assertRaises(d.TaskError) as err:
+                        w.mouse_move(15,15, mode="foreground")
+                    self.assertEqual(err.exception.code, "permission")
+                    self.assertEqual(err.exception.info["delivery"], "not_sent")
+                self.assertFalse(task.grants or task.write)
