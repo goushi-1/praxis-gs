@@ -1154,6 +1154,11 @@ class DesktopTask:
                 self._invalidate_observations(hwnd)
             raise
 
+    def virtual_desktop(self, displays, *, authorized=False, timeout_ms=15000):
+        """Capture a sequential mosaic of all explicitly selected monitors."""
+        from desktop_regions import desktop
+        return desktop(self, displays, authorized, timeout_ms)
+
     def screenshot(self, display, *, authorized=False, timeout_ms=5000):
         """Capture an authorized complete display from its current display record."""
         from desktop_capture import screenshot_display

@@ -279,3 +279,5 @@ try {
     [Environment]::SetEnvironmentVariable('GS_DESKTOP_LIVE_TEST', $previous, 'Process')
 }
 ```
+
+图像裁剪和多屏拼接沿用上面的捕获及释放接口。PNG 行恢复与编码使用 Python 标准库和 zlib，未增加原生符号或图像依赖。
