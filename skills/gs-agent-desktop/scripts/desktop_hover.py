@@ -5,10 +5,10 @@ import time
 
 from background_controls import _GuiThreadInfo
 from desktop_hit import _arguments, _read_hit, _recheck_point
-from desktop_inventory import _Win32, _function, _provider, _require_main
+from desktop_inventory import _Win32, _function, _provider
 from desktop_lifecycle import _state
 from desktop_placement import _physical
-from desktop_points import _Point
+from desktop_points import _Point, _fixed_frame
 from desktop_task import TaskError, _native_error, _timeout, check
 
 
@@ -105,11 +105,12 @@ def hover(w, where, point, space, mode, timeout_ms):
     started = False
     stage = "hover_preflight"
     try:
-        with _require_main(task, w.hwnd), w._guard(True) as guard, _physical(source), task.timed("hover"):
+        with _physical(source), _fixed_frame(w) as require, w._guard(True) as guard, task.timed("hover"):
             budget = _Budget(end, guard)
             budget.remaining()
             before = _cursor(source, w)
             first = _read_hit(w, source, where, point, space, budget)
+            require(first[0][3])
             screen = first[0][0]["screen"]
             task._invalidate_observations()
             move = _prepare(source, w)
@@ -122,6 +123,7 @@ def hover(w, where, point, space, mode, timeout_ms):
             budget.remaining()
             w._approved("hover")
             _state(task)
+            require(first[0][3])
             if before == screen:
                 return dict(status="already", delivery="not_sent", dispatch_started=False, screen=screen)
             started = True
@@ -141,6 +143,7 @@ def hover(w, where, point, space, mode, timeout_ms):
                 _state(task)
                 w._approved("hover")
                 budget.remaining()
+                require(first[0][3])
                 if due is None:
                     due = time.perf_counter() + .130
                 elif sampled >= due:

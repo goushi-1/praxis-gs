@@ -150,6 +150,28 @@ class Hover(unittest.TestCase):
         self.reject("window_changed", True)
         self.assertTrue(self.task._pointer_pending)
 
+    def _late_guard_read(self, sent):
+        self.allow()
+        probe = self.b.window
+        seen = []
+        def sample(hwnd):
+            owner, facts = probe(hwnd)
+            if (not seen and self.b.point_hit.call_count >= (5 if sent else 3)
+                    and bool(self.b.pointer_move.call_count) == sent):
+                seen.append(hwnd)
+                facts["frame_rect"] = (-490,20,280,130)
+            return owner, facts
+        with patch.object(self.b, "window", sample):
+            self.reject("window_changed", sent)
+        self.assertEqual(seen, [self.w.hwnd])
+        self.assertNotIn(self.w.scope[0], self.task._retired)
+
+    def test_late_owner_read_never_moves_pointer(self):
+        self._late_guard_read(False)
+
+    def test_late_owner_read_cannot_confirm_hover(self):
+        self._late_guard_read(True)
+
     def test_user_intervened_before_dispatch(self):
         self.allow()
         self.b.pointer_state.side_effect = [self.origin, (-457,64)]
