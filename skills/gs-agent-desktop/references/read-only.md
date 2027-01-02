@@ -153,3 +153,5 @@ def exposed(view, root):
 | `ad_set_clipboard` | 否 | 否 | 未验证 |
 | `ad_find_exact` | 否 | 否 | 未验证 |
 | `ad_execute_action_with_policy` | 否 | 否 | 未验证 |
+
+需要判断物理点是否属于具体控件时，参阅[只读核对具体控件](physical-points.md#只读核对具体控件)。

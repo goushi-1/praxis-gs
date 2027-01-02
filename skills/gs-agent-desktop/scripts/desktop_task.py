@@ -1475,6 +1475,11 @@ class Window:
         context = self._interaction_context()
         return context if context and context[0] != self.hwnd else None
 
+    def hit_test(self, where, *, point=None, space="screen", timeout_ms=3000):
+        """Compare the physical hit and a unique UIA control twice. No input or grant."""
+        from desktop_hit import hit_test
+        return hit_test(self, where, point, space, timeout_ms)
+
     def point(self, x, y, *, space="client", timeout_ms=3000):
         """Convert one physical point and inspect window-level hit evidence, without input."""
         from desktop_points import point

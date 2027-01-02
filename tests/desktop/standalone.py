@@ -213,6 +213,13 @@ def exercise(root, scripts, dll, total):
             cases["point_missing"] = error.code
         else:
             raise AssertionError("unbound point")
+        try:
+            d.Window(task, ("w-1", app, 1, 1, 1), 16, "standalone").hit_test({"id":"absent"})
+        except d.TaskError as error:
+            assert error.code == "unavailable" and error.info["delivery"] == "not_sent"
+            cases["hit_missing"] = error.code
+        else:
+            raise AssertionError("unbound physical target")
         # This unbound object cannot access the host or use an application fallback.
         unbound = d.Window(task, ("w-1", app, 1, 1, 1), 16, "standalone")
         for key, call in (("frame_missing", unbound.placement),

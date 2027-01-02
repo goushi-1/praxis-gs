@@ -279,3 +279,5 @@ try {
 ```
 
 [物理坐标](physical-points.md)复用窗口枚举与现有像素 DPI 核验。通过系统 ClientToScreen 和 ScreenToClient 双向核对，结合 WindowFromPhysicalPoint 和 GA_ROOT 验证物理点的窗口归属。无新增 DLL 导出或第三方依赖。
+
+控件级命中检查复用 [PR #14 的运行时父链读取](https://github.com/goushi-1/praxis-gs/blob/8cd1876eec36f55c0385241640d357f8e91b412f/skills/gs-agent-desktop/scripts/desktop_identity.py)。按 Windows SDK 10.0.26100 的 UIAutomationClient.h 调用 ElementFromPoint，POINT 按值传递。每次调用结束释放 COM 客户端、命中对象和运行时标识数组。没有新增随包 DLL 导出。
