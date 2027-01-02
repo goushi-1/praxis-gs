@@ -250,4 +250,4 @@ with NativeControls() as desktop:
 - 通过软件自身可观察的变化核验。例如在 7-Zip 临时对话框里切换“压缩共享文件”，同时核对目标和相邻复选框。检查前台事件及操作前后的窗口，结束时恢复原选项并取消对话框。
 - 分开报告目标命中和额外副作用。按钮可能在应用内部触发剪贴板变化。本机实测 Windows 字符映射表“选择”后，剪贴板序号发生变化。需要保留剪贴板时避开该操作。可按需只比较 [剪贴板序号](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getclipboardsequencenumber)，发现异常先停止。序号变化本身无法确认最终内容或写入来源。
 
-只有在任务需要核对当前像素与具体 UIA 控件的对应关系时才使用 [hit_test](references/physical-points.md#只读核对具体控件)。命中证据不授予派发权限。只有在用户任务需要实际移动指针，且目标已经在前台时，才使用[受控悬停](references/physical-points.md#受控悬停)。
+只有在任务需要核对当前像素与具体 UIA 控件的对应关系时才使用 [hit_test](references/physical-points.md#只读核对具体控件)。命中证据不授予派发权限。只有在用户任务需要实际移动指针，且目标已经在前台时，才使用[受控悬停](references/physical-points.md#受控悬停)。用户已指定窗口内物理像素时可用[坐标移动](references/physical-points.md#坐标移动)，该权限不能代替控件悬停或点击权限。

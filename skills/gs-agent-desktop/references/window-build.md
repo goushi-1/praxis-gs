@@ -283,3 +283,5 @@ try {
 控件级命中检查复用 [PR #14 的运行时父链读取](https://github.com/goushi-1/praxis-gs/blob/8cd1876eec36f55c0385241640d357f8e91b412f/skills/gs-agent-desktop/scripts/desktop_identity.py)。按 Windows SDK 10.0.26100 的 UIAutomationClient.h 调用 ElementFromPoint，POINT 按值传递。每次调用结束释放 COM 客户端、命中对象和运行时标识数组。没有新增随包 DLL 导出。
 
 窗口悬停仅复用现有窗口和控件核验通路。前台指针按 Windows API 的物理像素读取和定位，调用方与目标的完整性比较参考上游 [Windows 权限判断](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/windows/src/input/elevation.rs)。仅查询当前进程和目标进程的完整性级别。句柄按次关闭，不申请提权。随包 ABI 7 DLL、补丁和许可保持原样。
+
+坐标移动复用上述物理坐标、控件命中和前台悬停实现。上游 [Windows 鼠标输入](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/windows/src/input/mouse/mod.rs) 接受裸坐标且不核对目标窗口。GS 要求绑定具体主窗并重新核对实际命中。没有增加 DLL 导出、补丁或第三方依赖。
