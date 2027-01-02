@@ -220,6 +220,13 @@ def exercise(root, scripts, dll, total):
             cases["hit_missing"] = error.code
         else:
             raise AssertionError("unbound physical target")
+        try:
+            d.Window(task, ("w-1", app, 1, 1, 1), 16, "standalone").hover({"id":"absent"}, mode="foreground")
+        except d.TaskError as error:
+            assert error.code == "permission" and error.info["delivery"] == "not_sent"
+            cases["hover_denied"] = error.code
+        else:
+            raise AssertionError("read-only hover")
         # This unbound object cannot access the host or use an application fallback.
         unbound = d.Window(task, ("w-1", app, 1, 1, 1), 16, "standalone")
         for key, call in (("frame_missing", unbound.placement),

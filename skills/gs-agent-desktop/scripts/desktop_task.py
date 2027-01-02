@@ -738,6 +738,7 @@ class DesktopTask:
         self._pending_steps = None
         self.grants = set()
         self._foreground_limits = {}
+        self._pointer_pending = False
         self._last_launch = None
         self._launch_pending = False
         self._placement_pending = False
@@ -1293,7 +1294,7 @@ class DesktopTask:
         self.ready()
         check(self.write and authorized is True and window.task is self and scope in ("window","app","task")
               and isinstance(actions,(list,tuple,set)) and actions
-              and set(actions)<=FOREGROUND|{"activate", "maximize"}, "explicit foreground grant required", "permission")
+              and set(actions)<=FOREGROUND|{"activate", "maximize", "hover"}, "explicit foreground grant required", "permission")
         window.verify()
         for a in actions:
             grant = (scope, window.grant_key(scope), a)
@@ -1314,6 +1315,8 @@ class DesktopTask:
         return dict(previous_delivery="unknown", request_delivery="not_sent", recheck_before_retry=True)
 
     def _needs_reconciliation(self):
+        if self._pointer_pending:
+            return True
         active = self._interruption
         return (self._launch_pending or self._placement_pending
                 or (active is not None and active.started and active.goal is not None))
@@ -1474,6 +1477,11 @@ class Window:
     def _background_context(self):
         context = self._interaction_context()
         return context if context and context[0] != self.hwnd else None
+
+    def hover(self, where, *, point=None, space="screen", mode="read", timeout_ms=3000):
+        """Observe the hit or explicitly move to the proven foreground target once."""
+        from desktop_hover import hover
+        return hover(self, where, point, space, mode, timeout_ms)
 
     def hit_test(self, where, *, point=None, space="screen", timeout_ms=3000):
         """Compare the physical hit and a unique UIA control twice. No input or grant."""
