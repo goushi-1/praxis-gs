@@ -51,7 +51,7 @@ def _rect(raw):
 def _evidence(w, source, watch):
     """Verify DLL identity, OS ownership, usability and independent geometry together."""
     task = w.task
-    with _require_main(task, w.hwnd):
+    with _require_main(task, w.hwnd) as frames:
         watch.remaining()
         w.verify()
         wid, app, pid, _, tid = w.scope
@@ -69,6 +69,21 @@ def _evidence(w, source, watch):
         check(w.backend.window_title(w.hwnd) == w.title, "document changed", "window_changed")
         w.verify()
         watch.remaining()
+        # GetWindowRect also runs inside owner checks, both before and
+        # after _frame. A later match cannot erase a conflicting sample.
+        if frames and frames != {area}:
+            task._invalidate_observations(w.hwnd)
+            verifying = watch.stage == "placement_verify"
+            reason = "inconsistent_frame"
+            if verifying:
+                # Distinguish an ongoing rollback from transient movement
+                # for diagnostics only. Neither permits success or a retry.
+                current, _ = _frame(source, w.hwnd)
+                watch.remaining()
+                if _rect(current) != area:
+                    reason = "frame_changed"
+            raise TaskError("verification_failed" if verifying else "unavailable",
+                            "frame changed during window verification", evidence=reason)
         return row, area
 
 

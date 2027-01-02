@@ -398,6 +398,113 @@ class Placement(unittest.TestCase):
         with patch.object(self.b,"frame",frame):
             self.uncertain(self.b.set_frame,"verification_failed")
 
+    def _position_change(self, stage, op="move", *, keep=False):
+        # The independent owner query can see a new rectangle even if the
+        # next ABI row, explicit frame and all subsequent reads agree again.
+        old = self.b.position[:]
+        witnessed, sampled = [], []
+        window, frame, title = self.b.window, self.b.frame, self.b.window_title
+        prepared = False
+        in_title = False
+
+        def ready(*args):
+            nonlocal prepared
+            prepared = True
+            return self.prepare(*args)
+
+        def heading(hwnd):
+            nonlocal in_title
+            in_title = True
+            return title(hwnd)
+
+        def read(hwnd):
+            nonlocal in_title
+            in_title = False
+            sampled.append((len(self.sends), place.time.perf_counter()))
+            return frame(hwnd)
+
+        def owner(hwnd):
+            pair, facts = window(hwnd)
+            position = self.b.position[:]
+            sent = [stamp for count, stamp in sampled if count]
+            if not witnessed and prepared and (
+                    (stage == "before" and not self.sends and len(sampled) == 1) or
+                    (stage == "title" and not self.sends and len(sampled) > 1 and in_title) or
+                    (stage == "eligible" and in_title and sent and sent[-1]-sent[0] >= .130)):
+                position = old[:] if sent else [old[0]+6, *old[1:]]
+                witnessed.append(tuple(position))
+                if keep:
+                    self.b.set_frame(position)
+            return pair, dict(facts, frame_rect=tuple(position))
+
+        def request():
+            if op == "resize":
+                return self.w.window_op(op, width=300, height=180, mode="background")
+            return self.move()
+
+        pause = place._Watch.wait
+        def between(watch, delay):
+            if stage == "eligible" and sum(count for count, _ in sampled) == 1:
+                place.time.sleep(.160)
+            pause(watch, delay)
+
+        with patch.object(place._Watch, "wait", between), patch.object(place, "_prepare", ready), \
+                patch.object(self.b, "window", owner), \
+                patch.object(self.b, "window_title", heading), patch.object(self.b, "frame", read):
+            with self.assertRaises(d.TaskError) as err:
+                request()
+        self.assertEqual(len(witnessed), 1)
+        sent = stage == "eligible"
+        self.assertEqual(len(self.sends), int(sent))
+        self.assertEqual(err.exception.info["delivery"], "unknown" if sent else "not_sent")
+        self.assertEqual(err.exception.info["dispatch_started"], sent)
+        self.assertNotIn("w-9", self.t._retired)
+        if sent:
+            self.assertTrue(self.t.paused and self.t._placement_pending and self.t._unconfirmed_dispatch)
+            self.t.resume(inspected=True)
+            with self.assertRaises(d.TaskError):
+                request()
+            self.assertEqual(len(self.sends), 1)
+        else:
+            self.assertEqual(tuple(self.b.position), witnessed[0] if keep else tuple(old))
+            self.assertFalse(self.t._unconfirmed_dispatch)
+            self.w.verify()
+            self.assertEqual(request()["delivery"], "confirmed")
+            self.assertEqual(len(self.sends), 1)
+
+    def test_transient_owner_geometry_before_explicit_frame(self):
+        self._position_change("before")
+
+    def test_transient_owner_geometry_after_explicit_frame(self):
+        self._position_change("title")
+
+    def test_resize_preserves_external_move_before_send(self):
+        self._position_change("title", "resize", keep=True)
+
+    def test_transient_owner_contradiction_on_eligible_round(self):
+        self._position_change("eligible")
+
+    def test_resize_restored_during_final_identity_check(self):
+        self._position_change("eligible", "resize", keep=True)
+
+    def test_geometry_scope_separates_task_and_window(self):
+        from desktop_inventory import _read_owner
+        other = Frames()
+        other.states[9]["frame_rect"] = (-30, 70, 95, 40)
+        task = self.enterContext(d.DesktopTask(backend=other))
+        alias, = _windows(task, "demo.exe")
+        self.b.hosts[12] = (100,8)
+        self.b.states[12] = dict(self.b.states[9], frame_rect=(1, 2, 3, 4))
+        before = self.b.window_title
+        def unrelated(hwnd):
+            alias.verify()
+            _read_owner(self.t, self.b, 12, details=True)
+            return before(hwnd)
+        with patch.object(self.b, "window_title", unrelated):
+            self.assertEqual(self.move()["delivery"], "confirmed")
+        self.assertEqual(len(self.sends), 1)
+        self.assertNotIn("frame_rect", task.inventory("demo.exe")["windows"][0])
+
     def test_pending_save_during_cache_clear(self):
         clear = self.t._invalidate_observations
         def late(*args):
@@ -541,13 +648,17 @@ class LivePlacement(unittest.TestCase):
             self.assertNotEqual(replacement.hwnd,w.hwnd)
             self.assertEqual(replacement.placement()["before"],before)
 
-    def _during_title(self, event):
+    def _during_title(self, event, *, pre=False, eligible=False, resize=False):
         with self.fixture("pair", per_monitor=True, frame_events=True) as (task, exe, folder, proc, wait):
             main = int((folder/"frame-main").read_text())
             a, b = sorted(_windows(task, exe.name), key=lambda w: w.hwnd != main)
             self.assertEqual((a.hwnd, a.scope[2], b.scope[2]), (main, proc.pid, proc.pid))
             initial, other = (w.placement()["before"] for w in (a,b))
             source = task.backend.inventory_source
+            if pre:
+                setup = a.window_op("move", x=initial[0]+32, y=initial[1]+16, mode="background")
+                self.assertEqual(setup["delivery"], "confirmed")
+                self.assertNotEqual(a.placement()["before"], initial)
             original_title, frame = task.backend.window_title, place._frame
             calls, samples, triggered = [], [], []
             ready = False
@@ -570,18 +681,35 @@ class LivePlacement(unittest.TestCase):
                 return result
 
             def title(hwnd):
-                if hwnd == main and ready and not triggered and (
-                        (event == "disable" and not calls) or (event == "revert" and len(samples) == 1)):
+                if pre or event == "disable":
+                    fire = not calls
+                elif eligible:
+                    fire = len(samples) >= 2 and samples[-1]-samples[0] >= .130
+                else:
+                    fire = len(samples) == 1
+                if hwnd == main and ready and not triggered and fire:
                     triggered.append(event)
                     (folder/event).touch()
                     wait("frame-changed")
                 return original_title(hwnd)
 
-            with patch.object(place, "_prepare", prepare), patch.object(place, "_frame", sample), \
+            # A rectangle read after 130 ms may still belong to an earlier
+            # round. Delay the start of the next round, not the title read.
+            pause = place._Watch.wait
+            def between(watch, delay):
+                if eligible and len(samples) == 1:
+                    place.time.sleep(.160)
+                pause(watch, delay)
+
+            with patch.object(place._Watch, "wait", between), patch.object(place, "_prepare", prepare), \
+                    patch.object(place, "_frame", sample), \
                     patch.object(task.backend, "window_title", title), self.assertRaises(d.TaskError) as error:
-                a.window_op("move", x=initial[0]+20, y=initial[1]+16, mode="background")
+                if resize:
+                    a.window_op("resize", width=360, height=155, mode="background")
+                else:
+                    a.window_op("move", x=initial[0]+20, y=initial[1]+16, mode="background")
             self.assertEqual(triggered, [event])
-            expected = event == "revert"
+            expected = event == "revert" and not pre
             self.assertEqual(calls, [main] if expected else [])
             self.assertEqual(error.exception.info["dispatch_started"], expected)
             self.assertEqual(error.exception.info["delivery"], "unknown" if expected else "not_sent")
@@ -594,9 +722,21 @@ class LivePlacement(unittest.TestCase):
                 self.assertGreaterEqual(len(samples), 2)
                 task.resume(inspected=True)
                 self.assertTrue(task.paused)
-            else:
+            elif event == "disable":
                 self.assertFalse(source.window(main)[1]["enabled"])
+            if eligible:
+                self.assertGreaterEqual(samples[-1] - samples[0], .130)
+            self.assertNotIn(a.scope[0], task._retired)
             print("Child", event, "calls", len(calls), "original frames intact")
+
+    def test_revert_in_final_identity_read_before_move(self):
+        self._during_title("revert", pre=True)
+
+    def test_revert_in_final_identity_read_before_resize(self):
+        self._during_title("revert", pre=True, resize=True)
+
+    def test_revert_after_eligible_frame(self):
+        self._during_title("revert", eligible=True)
 
     def test_disabled_during_title_is_never_moved(self):
         self._during_title("disable")

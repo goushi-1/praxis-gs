@@ -44,9 +44,12 @@ _main_checks = ContextVar("desktop_main_checks", default=())
 @contextmanager
 def _require_main(task, hwnd):
     """Check even owner reads made by a nested exact list or identity check."""
-    token = _main_checks.set((*_main_checks.get(), (task, hwnd)))
+    # One journal per evidence round, never per task lifetime. Include
+    # nested reads on this exact window without mixing in other tasks.
+    frames = set()
+    token = _main_checks.set((*_main_checks.get(), (task, hwnd, frames)))
     try:
-        yield
+        yield frames
     finally:
         _main_checks.reset(token)
 
@@ -254,6 +257,8 @@ class _Win32:
                      enabled=bool(self.enabled(hwnd)), cloaked=bool(cloak.value) if known else None,
                      tool=bool(style & 0x80), no_activate=bool(style & 0x08000000),
                      nonempty=rect[2] > rect[0] and rect[3] > rect[1])
+        if _main_checks.get():
+            facts["frame_rect"] = (rect[0], rect[1], rect[2]-rect[0], rect[3]-rect[1])
         check(owner == self.owner_thread(hwnd), "window changed while reading", "window_changed")
         return owner, facts
 
@@ -332,9 +337,20 @@ def _read_owner(task, source, hwnd, *, details=False):
         check(not _note_owner(task, hwnd, pair, name), "window identity replaced", "window_changed")
         if details and hwnd in task._inventory_classes:
             check(type(name) is str and name, "window class unavailable", "unavailable")
-        if details and any(task is t and hwnd == h for t, h in _main_checks.get()):
-            # This is a usability veto, not evidence of an instance replacement.
-            check(not _condition(facts), "window no longer a main candidate", "unavailable")
+        if details:
+            # Internal physical evidence must not expand the public inventory.
+            observed = "frame_rect" in facts
+            if observed:
+                facts = facts.copy()
+                rect = facts.pop("frame_rect")
+            for bound_task, target, frames in _main_checks.get():
+                if bound_task is task and target == hwnd:
+                    # Usability and geometry are not proof of replacement.
+                    check(not _condition(facts), "window no longer a main candidate", "unavailable")
+                    if observed:
+                        check(type(rect) is tuple and len(rect) == 4 and all(type(n) is int for n in rect),
+                              "invalid window rectangle", "unavailable")
+                        frames.add(rect)
         return pair, facts
     except (TaskError, OSError, C.ArgumentError) as exc:
         _failed_owner(task, hwnd, exc)
