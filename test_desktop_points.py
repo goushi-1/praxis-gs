@@ -43,6 +43,21 @@ class Points(unittest.TestCase):
             self.b.monitors[0]["scale"] = scale
             self.assertEqual(self.w.point(10,7)["screen"], (-482,58))
 
+    def test_last_owner_read_cannot_contradict_screen_position(self):
+        read = self.b.window
+        seen = []
+        def sample(hwnd):
+            owner, facts = read(hwnd)
+            if self.b.point_hit.call_count == 2 and not seen:
+                seen.append(hwnd)
+                facts["frame_rect"] = (-490,20,280,130)
+            return owner, facts
+        with patch.object(self.b, "window", sample):
+            self.reject("window_changed", 3, 7)
+        self.assertEqual(seen, [self.w.hwnd])
+        self.assertNotIn(self.w.scope[0], self.task._retired)
+        self.assertEqual(self.w.point(3,7)["hit"], "inside_window")
+
     def test_nonclient(self):
         self.assertIsNone(self.w.point(0,0,space="window")["client"])
 

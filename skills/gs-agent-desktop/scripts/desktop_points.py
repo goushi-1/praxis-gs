@@ -1,4 +1,5 @@
 """Physical point conversions. No mouse input, focus change, or reusable hit grants."""
+from contextlib import contextmanager
 import ctypes as C
 
 import native_controls as nc
@@ -89,14 +90,30 @@ def _hit(source, w, point):
     return ("inside_window", (child, pair))
 
 
+@contextmanager
+def _fixed_frame(w):
+    """Keep every owner check in one physical space through final guard exit."""
+    expected = None
+    with _require_main(w.task, w.hwnd) as observed:
+        def require(area):
+            nonlocal expected
+            if (expected is not None and area != expected) or (observed and observed != {area}):
+                w.task._invalidate_observations(w.hwnd)
+                raise TaskError("window_changed", "window moved during hit verification")
+            expected = area
+
+        yield require
+        if expected is not None:
+            require(expected)
+
+
 def _sample(w, source, watch, space, x, y):
     screens = _displays(w)
     _, area, normal = _evidence(w, source, watch, allow_maximized=True)
     client = _client(source, w.hwnd)
     result = _translate(space, x, y, area, client, screens)
     hit, identity = _hit(source, w, result)
-    with _require_main(w.task, w.hwnd):
-        w._dispatch_identity()
+    w._dispatch_identity()
     check(_displays(w) == screens, "display changed during hit verification", "window_changed")
     watch.remaining()
     result.update(hit=hit, delivery="not_sent")
@@ -114,8 +131,9 @@ def point(w, x, y, space, timeout_ms):
     try:
         with watch, w.task.timed("point"):
             source = _provider(w.task)
-            with _physical(source):
+            with _physical(source), _fixed_frame(w) as require:
                 first = _sample(w, source, watch, space, x, y)
+                require(first[3])
                 second = _sample(w, source, watch, space, x, y)
                 check(first == second, "point or target changed", "window_changed")
                 watch.remaining()
