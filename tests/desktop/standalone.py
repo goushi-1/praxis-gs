@@ -205,11 +205,18 @@ def exercise(root, scripts, dll, total):
             else:
                 raise AssertionError(key)
         assert task.last_launch() is None and not task.counts["launch_calls"]
+        # A guessed ID must fail before a physical lookup.
+        try:
+            d.Window(task, ("w-2", app, 1, 1, 1), 16, "standalone").point(0, 0)
+        except d.TaskError as error:
+            assert error.info["delivery"] == "not_sent" and error.code == "unavailable"
+            cases["point_missing"] = error.code
+        else:
+            raise AssertionError("unbound point")
         # This unbound object cannot access the host or use an application fallback.
         unbound = d.Window(task, ("w-1", app, 1, 1, 1), 16, "standalone")
         for key, call in (("frame_missing", unbound.placement),
-                          ("frame_write", lambda: unbound.window_op("move", x=0, y=0, mode="background")),
-                          ("point_missing", lambda: unbound.point(0, 0))):
+                          ("frame_write", lambda: unbound.window_op("move", x=0, y=0, mode="background"))):
             try:
                 call()
             except d.TaskError as error:
