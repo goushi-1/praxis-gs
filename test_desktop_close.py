@@ -136,6 +136,99 @@ class CleanClose(unittest.TestCase):
         self.assertEqual(self.request()["status"], "exited")
         self.assertEqual(self.calls, [self.w.hwnd])
 
+    def _transient(self, change, mode="background", *, iteration=3):
+        original = self.w._dispatch_identity
+        seen = []
+        def inspect():
+            if check_identity.call_count != iteration:
+                return original()
+            seen.append(change)
+            if change == "disabled":
+                with patch.dict(self.b.states[9], enabled=False):
+                    return original()
+            self.b.add(10, pid=200 if change == "other" else 100)
+            try:
+                if change == "hidden":
+                    self.b.dll.pop(10)
+                    self.b.states[10]["visible"] = False
+                    self.t.inventory("demo.exe")
+                return original()
+            finally:
+                self.b.remove(10)
+        with patch.object(self.w, "_dispatch_identity", side_effect=inspect) as check_identity:
+            if change == "other":
+                self.assertEqual(self.request()["status"], "exited")
+                self.assertEqual(self.calls, [9])
+            else:
+                with self.assertRaises(d.TaskError) as err:
+                    self.request(mode=mode)
+                self.assertIn(err.exception.code, ("unavailable", "ambiguous", "window_changed"))
+                self.assertEqual((err.exception.info["delivery"],err.exception.info["dispatch_started"]),
+                                 ("not_sent", False))
+                self.assertFalse(self.calls or self.finished or self.t._unconfirmed_dispatch)
+                self.assertNotIn("w-9", self.t._retired)
+        self.assertEqual(seen, [change])
+        self.assertEqual(self.released, 1)
+        if change != "other":
+            if self.t.paused:
+                self.t.resume(inspected=True)
+            self.assertEqual(self.request()["status"], "exited")
+            self.assertEqual(self.calls, [9])
+
+    def test_last_dispatch_identity_observes_disabled(self):
+        self._transient("disabled")
+
+    def test_last_dispatch_identity_observes_sibling(self):
+        self._transient("sibling")
+
+    def test_read_preview_observes_disabled(self):
+        self._transient("disabled", "read")
+
+    def test_read_preview_observes_sibling(self):
+        self._transient("sibling", "read")
+
+    def test_first_nested_identity_cannot_hide_sibling(self):
+        self._transient("sibling", iteration=1)
+
+    def test_middle_nested_identity_cannot_hide_disabled(self):
+        self._transient("disabled", iteration=2)
+
+    def test_nested_hidden_same_process_window_blocks(self):
+        self._transient("hidden")
+
+    def test_identically_named_other_process_not_counted(self):
+        self._transient("other")
+
+    def test_previously_held_listing_during_clean_probe(self):
+        listing = self.t.native.windows
+        def clean():
+            self.b.add(10)
+            try:
+                self.assertEqual(len(listing("demo.exe")), 2)
+            finally:
+                self.b.remove(10)
+            return CLEAN
+        self.reject("ambiguous", clean)
+
+    def test_ime_temporarily_visible_in_nested_check(self):
+        helper = self.ime()
+        def probe():
+            with patch.dict(helper, visible=True):
+                close._read_owner(self.t, self.b, 17, details=True)
+            return CLEAN
+        with patch.object(close, "_default_ime", return_value=17):
+            self.reject("ambiguous", probe)
+            self.assertFalse(self.t._window_checks)
+            self.assertEqual(self.request()["status"], "exited")
+            self.assertEqual(self.calls, [9])
+
+    def test_observer_cleanup_on_cancellation(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self.request(Mock(side_effect=KeyboardInterrupt()))
+        self.assertEqual((self.calls, self.released), ([], 1))
+        self.assertFalse(self.t._window_checks)
+        self.assertEqual(self.request()["status"], "exited")
+
     def test_read_only_preview(self):
         self.t.write = False
         row = self.request(mode="read", authorized=False)

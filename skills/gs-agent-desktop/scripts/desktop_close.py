@@ -2,7 +2,8 @@
 from contextlib import contextmanager, nullcontext
 import ctypes as C
 
-from desktop_inventory import _Win32, _function, _handles, _provider, _read_owner, _require_main, _same_token, _win_error, require_candidate
+from desktop_inventory import (_Win32, _condition, _function, _handles, _observe_facts, _provider,
+                               _read_owner, _require_main, _same_token, _win_error, require_candidate)
 from desktop_lifecycle import _Watch, _state
 from desktop_task import TaskError, _exclusive, _native_error, check
 
@@ -114,21 +115,28 @@ def _single(w, watch):
     return helper
 
 
-def close_app(w, mode, authorized, document_state, timeout_ms):
+def _preflight(w, watch, writing, document_state, exited):
+    """Nested lists and owner probes can disprove safety, never authorize closing."""
     task = w.task
-    watch = _Watch(task, timeout_ms)
-    check(type(mode) is str and mode in ("read", "background") and type(authorized) is bool,
-          "expect read or background mode and explicit task authorization")
-    check(w._exact and w.title and w.hwnd in task._inventory_classes,
-          "bind an exact inventory candidate first", "unavailable")
-    check(callable(document_state), "application-wide saved state required", "unavailable")
-    writing = mode == "background"
-    if writing:
-        _state(task)
-        check(authorized, "require authorization for this application's normal exit", "permission")
-    started = rejected = False
+    seen, non_ime = set(), set()
+    unavailable = False
+
+    def listed(wid, pid):
+        if pid == w.scope[2]:
+            seen.add(wid)
+
+    def observed(hwnd, pair, facts):
+        nonlocal unavailable
+        if hwnd == w.hwnd:
+            unavailable |= _condition(facts) is not None
+        elif pair[0] == w.scope[2]:
+            seen.add(f"w-{hwnd}")
+            if not _inert_ime(w, pair, facts):
+                non_ime.add(hwnd)
+
+    task._window_checks.add(listed)
     try:
-        with (_exclusive() if writing else nullcontext()), watch, _pin_process(_provider(task), w.scope) as exited:
+        with _observe_facts(task, observed):
             check(w.hwnd != watch.front, "background close requires an inactive window", "policy_denied")
             helper = _single(w, watch)
             before = _clean(document_state)
@@ -163,6 +171,36 @@ def close_app(w, mode, authorized, document_state, timeout_ms):
             if exited():
                 raise _ProcessGone("window_changed", "original process exited")
             watch.remaining()
+        # Evidence is scoped to this request. A current clean result cannot
+        # cancel an observed disabled main frame or a transient second window.
+        changed = not seen <= {f"w-{hwnd}" for hwnd in expected} or helper in non_ime
+        if unavailable or changed:
+            task._invalidate_observations(w.hwnd)
+            if unavailable:
+                raise TaskError("unavailable", "main window became unavailable")
+            raise TaskError("ambiguous", "additional application window observed")
+        watch.remaining()
+        return invoke
+    finally:
+        task._window_checks.remove(listed)
+
+
+def close_app(w, mode, authorized, document_state, timeout_ms):
+    task = w.task
+    watch = _Watch(task, timeout_ms)
+    check(type(mode) is str and mode in ("read", "background") and type(authorized) is bool,
+          "expect read or background mode and explicit task authorization")
+    check(w._exact and w.title and w.hwnd in task._inventory_classes,
+          "bind an exact inventory candidate first", "unavailable")
+    check(callable(document_state), "application-wide saved state required", "unavailable")
+    writing = mode == "background"
+    if writing:
+        _state(task)
+        check(authorized, "require authorization for this application's normal exit", "permission")
+    started = rejected = False
+    try:
+        with (_exclusive() if writing else nullcontext()), watch, _pin_process(_provider(task), w.scope) as exited:
+            invoke = _preflight(w, watch, writing, document_state, exited)
             if not writing:
                 return dict(status="planned", window_id=w.scope[0], delivery="not_sent", dispatch_started=False)
             _state(task)

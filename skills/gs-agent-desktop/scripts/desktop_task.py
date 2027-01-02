@@ -718,6 +718,7 @@ class DesktopTask:
         self._listed = {}
         self._inventory_classes = {}
         self._document_tracks = WeakSet()
+        self._window_checks = set()
         self._windows = {}
         self._observations = {}
         self._observation_contexts = {}
@@ -896,8 +897,8 @@ class DesktopTask:
             return self._window_rows(app)
 
     def _note_windows(self, pairs):
-        """Give live document tickets coexisting HWNDs before selection narrows a list."""
-        if not self._document_tracks:
+        """Give tickets and active preflights all HWNDs before selection narrows a list."""
+        if not self._document_tracks and not self._window_checks:
             return
         # Keep strong references until every original has either consumed
         # this observation or conservatively excluded its unresolved rows.
@@ -908,6 +909,8 @@ class DesktopTask:
         try:
             for wid, pid in pairs:
                 grouped.setdefault(pid, set()).add(wid)
+                for remember in self._window_checks:
+                    remember(wid, pid)
             # Probing twice for one original could straddle its destruction.
             for scope, track in tuple(pending.items()):
                 if track.pid in grouped:

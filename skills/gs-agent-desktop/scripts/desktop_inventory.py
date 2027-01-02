@@ -217,7 +217,7 @@ class _Win32:
                 if pid in pids or hwnd in ids:
                     check(hwnd not in result, "duplicate HWND", "ambiguous")
                     result[hwnd] = (pid, tid)
-                if task is not None and task._document_tracks:
+                if task is not None and (task._document_tracks or task._window_checks):
                     # Negative evidence belongs to the pending document, not
                     # to the caller's result filter. Keep it even on abort.
                     task._note_windows(((f"w-{hwnd}", pid),))
@@ -326,6 +326,19 @@ def _failed_owner(task, hwnd, exc):
             task._invalidate_observations(hwnd)
 
 
+_fact_readers = ContextVar("desktop_owner_facts", default=())
+
+
+@contextmanager
+def _observe_facts(task, remember):
+    """Include nested probes without publishing callbacks on the adapter or task."""
+    token = _fact_readers.set((*_fact_readers.get(), (task, remember)))
+    try:
+        yield
+    finally:
+        _fact_readers.reset(token)
+
+
 def _read_owner(task, source, hwnd, *, details=False):
     """Compare live evidence to task history, never to a caller's guessed PID or class."""
     try:
@@ -335,6 +348,10 @@ def _read_owner(task, source, hwnd, *, details=False):
             pair, facts = source.owner_thread(hwnd), None
         name = facts.get("class_name") if isinstance(facts, dict) else None
         check(not _note_owner(task, hwnd, pair, name), "window identity replaced", "window_changed")
+        if details:
+            for owner, remember in _fact_readers.get():
+                if owner is task:
+                    remember(hwnd, pair, facts)
         if details and hwnd in task._inventory_classes:
             check(type(name) is str and name, "window class unavailable", "unavailable")
         if details:
