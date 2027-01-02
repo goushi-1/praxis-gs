@@ -90,6 +90,9 @@ class NativeFailure(ValueError):
         code = {-1:"PERM_DENIED", -2:"ELEMENT_NOT_FOUND", -5:"ACTION_NOT_SUPPORTED", -6:"STALE_REF",
                 -7:"WINDOW_NOT_FOUND", -8:"PLATFORM_NOT_SUPPORTED", -9:"TIMEOUT",
                 -14:"POLICY_DENIED", -15:"AMBIGUOUS_TARGET"}.get(rc, "UNAVAILABLE")
+        # The operation name can itself contain error words, for example
+        # check_permissions. Keep the machine evidence separate from display.
+        self.symbol = code
         super().__init__(f"{command} failed: {code} ({rc})")
 
 

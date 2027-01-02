@@ -50,6 +50,7 @@ python -I -B scripts/native_controls.py --app Demo.exe --window-id w-123 --pid 4
 
 ## 随包自检与权限
 
+- 在需要核对安装或排查权限时，运行 `python -I -B scripts/check_desktop.py --status`。也可单独查询 `--version` 或 `--permissions`。在任务内调用 `task.status()` 才能看见该任务自己的暂停、未决和保存状态。详见[本机运行诊断](references/runtime.md)。
 - 在本技能目录运行 `python -I -B scripts/check_desktop.py`。本地校验文件、SHA-256、ABI 7 和适配器，并用枚举显示器验证只读通路。`--list-displays` 展示屏幕信息。`--exact-windows Demo.exe` 只列指定应用的精确窗口。输出包含标题等私有信息，限已授权的应用范围。退出码 2 时检查 `error.stage` 和 `error.code`。
 - 遇到 `permission` 或 `PERM_DENIED`，区分状态目录所有者、目标权限和非交互会话。状态路径来自 `AGENT_DESKTOP_HOME` 或 `~/.agent-desktop`。排查时如需隔离，限测试进程使用全新绝对路径，由库创建目录。保留旧数据和权限。切换状态目录后新建任务、重新观察。
 - 状态能读，操作仍可能被交互锁拒绝。遇到 `lease_directory_untrusted` 或 `lease_integrity_denied` 时，核对本机返回的路径、进程权限和 `ProgramData` 下当前用户专属的锁目录。状态目录和锁目录分开管理。确认无占用、范围明确且获准后才处理旧目录，保留可恢复副本，让程序用日常账户重建。不要绕过锁或放宽访问权限。用独立测试窗口核对一次实际效果和前台焦点。

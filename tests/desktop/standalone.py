@@ -170,6 +170,9 @@ def exercise(root, scripts, dll, total):
         if case=="tamper":
             dll.write_bytes(blob[:-1]+bytes([blob[-1]^1]))
         check = invoke(case,"check_desktop",[],2)
+        for name in ("version","status","permissions"):
+            failed = invoke(case+"_"+name,"check_desktop",["--"+name],2)
+            assert not failed["ready"] and failed["error"]["stage"]=="load" and "data" not in failed
         assert not check["ready"] and check["error"]["stage"]=="load"
         assert "error" in invoke(case+"_native","native_controls",["--self-test"],2)
         assert not invoke(case+"_group","background_controls",group,2)["recheck_before_retry"]
@@ -181,6 +184,17 @@ def exercise(root, scripts, dll, total):
     assert invoke("self_test","native_controls",["--self-test"],0)["sha256"]==result["sha256"]
     summary = invoke("summary","check_desktop",[],0)
     assert summary["ready"] and summary["abi"]==7 and summary["delivery"]=="not_sent"
+    for name in ("version","status","permissions"):
+        runtime = invoke(name,"check_desktop",["--"+name],0)
+        assert runtime["command"] == name and runtime["ready"] and runtime["delivery"] == "not_sent"
+        data = runtime["data"]
+        if name == "version":
+            assert (data["version"],data["protocol"],data["target"]) == ("1.4.1","2.7","x86_64")
+        elif name == "permissions":
+            assert data["accessibility"] in ("granted","denied","unknown") and not data["request_sent"]
+        else:
+            assert data["session_scope"] == "current_task" and not data["task"]["writable"]
+            assert data["action_permitted"] is None and data["runtime"]["sha256"] == result["sha256"]
     assert invoke("displays","check_desktop",["--list-displays"],0)["displays"]
     assert invoke("absent","check_desktop",["--exact-windows",app],0)["windows"]==[]
     assert invoke("apps","check_desktop",["--list-apps","--app",app],0)["apps"] == []
