@@ -215,7 +215,7 @@ def _title(win):
     check(titles == [win.title], "document changed", "window_changed")
 
 
-def _local(win, mode, rows, *, before_read=None):
+def _local(win, mode, rows, *, before_read=None, dispatch_view=None):
     win.verify()
     if win.title is not None:
         _title(win)
@@ -227,13 +227,18 @@ def _local(win, mode, rows, *, before_read=None):
         except (ValueError,OSError) as e:
             raise TaskError(_native_error(e), "local query refused, inspect the full window") from e
     win.verify()
-    if win.title is not None:
+    if dispatch_view is not None:
+        # The full list was checked before reading the final old value.
+        # Close on this HWND only. A fresh bulk scan here could outlive
+        # the evidence it was meant to protect.
+        win._native_gate(dispatch_view)
+    elif win.title is not None:
         _title(win)
     return reply
 
 
-def _fields(win, rows, *, before_read=None):
-    reply = _local(win,3,rows,before_read=before_read)
+def _fields(win, rows, *, before_read=None, dispatch_view=None):
+    reply = _local(win,3,rows,before_read=before_read,dispatch_view=dispatch_view)
     items = reply.get("fields") if type(reply) is dict else None
     check(type(items) is list and len(items)==len(rows) and all(
         type(t) is dict and "id" in t and type(t.get("value")) is str

@@ -149,6 +149,10 @@ class Clock:
 class LocalClient(Client):
     local_fields = True
 
+    def window_title(self, hwnd):
+        assert hwnd == 9
+        return self.title
+
     def __init__(self, clock):
         super().__init__()
         self.clock = clock

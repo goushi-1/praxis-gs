@@ -308,6 +308,7 @@ def clear_authorized_field(win, field, old):
 
 - `win.clear(field, plain=True, expected=old)` 默认只读。执行需要明确的后台写任务。也可用 `win.perform(field, "clear", plain=True, expected=old, mode="background")`。单项和批量入口都核对原值及可编辑性。若所选字段缩小了范围，而另一个角色的控件也使用同一 ID，仍然拒绝。
 - Windows 上游 1.4.1 的 [clear_steps](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/windows/src/actions/value_write.rs) 最终用空字符串调用写值操作。这里复用已有 `set_value` 和原生回执协议，回执中的 `verb` 仍是 `set_value`，不改变 DLL、构建或许可。只发一次，按原预算至少两次独立稳定读回。不会通过剪贴板、模拟按键、切前台或自动重试补救。
+- 绑定局部读值时先完成窗口清单核对，再独立读取原字段和父链证明，按原窗口句柄直接确认文档标题。末次读值到派发之间不再枚举窗口，缺少证据、旧值变化或发生接管就拒绝。应用仍可能在独立读取和写入之间自行更新。
 - 已准确观察到空字符串时返回 `already / not_sent`。旧值缺失时拒绝，不根据缺失推断空串。无法绑定标题、仅见虚拟列表的一部分、含附加对象、受保护或不可编辑时停止。清空不接受替换值、回调和自定义验收。需要局部编辑、业务身份或保存验证时使用相应专用入口。送达未知必须保持暂停，明确交还控制权也不能代替缺失的送达证据。
 - 本次仅交付 Python 普通文本入口。未验收通用富文本、嵌入对象、前台清空、CLI 或 MCP。
 
