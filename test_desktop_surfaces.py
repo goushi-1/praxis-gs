@@ -45,6 +45,82 @@ class Ownership(unittest.TestCase):
         self.assertEqual((e.exception.code,e.exception.info["delivery"]), (code,"not_sent"))
         self.assertNotIn("items", e.exception.info)
 
+    def _late_change(self, mutate, *, children=False):
+        def labels(pid):
+            if self.b._surfaces.call_count == 2:
+                mutate()
+            return self.labels
+        self.b._surfaces.side_effect = labels
+        self.reject("window_changed", children=children)
+        self.assertEqual(self.b._surfaces.call_count, 2)
+        self.assertFalse(self.old._current())
+        self.assertNotIn("w-9", self.task._retired)
+
+    def test_owned_root_moves_to_sibling_in_second_classification(self):
+        self._late_change(lambda: self.b.states[10].update(owner_id="w-12"))
+
+    def test_nested_popup_changes_direct_owner_within_family(self):
+        self._late_change(lambda: self.b.states[11].update(owner_id="w-9"))
+
+    def test_new_member_in_second_classification(self):
+        self._late_change(lambda: self.b.states[13].update(owner_id="w-10"))
+
+    def test_child_parent_changes_in_second_classification(self):
+        chain = [dict(window_id="w-21", parent_id="w-9", pid=100, thread_id=8,
+                      class_name="Edit", enabled=True, visible=True),
+                 dict(window_id="w-22", parent_id="w-21", pid=100, thread_id=8,
+                      class_name="Edit", enabled=True, visible=True)]
+        self.b.descendants.side_effect = lambda h, *_: chain if h == 9 else []
+        self._late_change(lambda: chain[1].update(parent_id="w-9"), children=True)
+
+    def test_root_temporarily_owned_during_second_classification(self):
+        def labels(_):
+            if self.b._surfaces.call_count == 2:
+                with patch.dict(self.b.states[9], owner_id="w-12"):
+                    self.w.verify()
+            return self.labels
+        self.b._surfaces.side_effect = labels
+        self.reject("window_changed")
+        self.assertFalse(self.old._current())
+        self.assertNotIn("w-9", self.task._retired)
+        self.assertEqual(len(self.w.owned_surfaces()["items"]), 3)
+
+    def test_observed_popup_owner_change_then_return(self):
+        def probe():
+            with patch.dict(self.b.states[10], owner_id="w-12"):
+                nested = self.task.inventory("demo.exe")
+                self.assertEqual(next(r for r in nested["windows"]
+                                      if r["window_id"] == "w-10")["owner_id"], "w-12")
+        self._late_change(probe)
+
+    def test_second_walk_reparents_popup_without_labels(self):
+        roots = []
+        def change(hwnd, *_):
+            if hwnd == 9:
+                roots.append(hwnd)
+                if len(roots) == 2:
+                    self.b.states[10]["owner_id"] = "w-12"
+            return []
+        self.b.descendants.side_effect = change
+        self.reject("window_changed", children=True, classify=False)
+        self.b._surfaces.assert_not_called()
+        self.assertFalse(self.old._current())
+
+    def test_sibling_popup_seen_joining_temporarily(self):
+        def probe():
+            with patch.dict(self.b.states[13], owner_id="w-10"):
+                self.task.inventory("demo.exe")
+        self._late_change(probe)
+
+    def test_unrelated_tree_drift_keeps_its_own_scope(self):
+        def labels(_):
+            self.b.states[13]["enabled"] = not self.b.states[13]["enabled"]
+            return self.labels
+        self.b._surfaces.side_effect = labels
+        self.assertEqual(len(self.w.owned_surfaces()["items"]), 3)
+        self.assertEqual(self.b._surfaces.call_count, 2)
+        self.assertTrue(self.old._current())
+
     def test_exact_chains_only(self):
         report = self.w.owned_surfaces()
         rows = {i["window_id"]:i for i in report["items"]}
