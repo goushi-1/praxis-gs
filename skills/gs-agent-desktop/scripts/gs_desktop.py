@@ -44,6 +44,11 @@ def _parse(argv):
 
 def _queries(group):
     group.add_parser("list-displays")
+    surfaces = group.add_parser("list-surfaces", help="process-wide candidates, no window attribution")
+    surfaces.add_argument("--target-stdin", action="store_true", required=True,
+                          help="read a single exact inventory record from stdin")
+    surfaces.add_argument("--titles", action="store_true", help="include titles from this process")
+    surfaces.add_argument("--timeout-ms", type=int, default=3000)
     for key in ("list-apps", "list-windows"):
         part = group.add_parser(key)
         part.add_argument("--app")
@@ -95,6 +100,9 @@ def _read(args):
         with desktop.DesktopTask() as task:
             if command in ("status", "permissions", "version"):
                 return getattr(task, command)()
+            if command == "list-surfaces":
+                from desktop_queries import list_surfaces
+                return list_surfaces(task, target, titles=args.titles, timeout_ms=args.timeout_ms)
             if command == "list-displays":
                 return {"displays":task.displays()}
             if command in ("list-apps","list-windows"):
