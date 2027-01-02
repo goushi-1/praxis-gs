@@ -60,6 +60,7 @@ class Receipt:
         self.goal = None
         self.anchor = None
         self._field_proof = None
+        self._scroll_chain = None
         self.toggle = None
         self.samples = 0
         self._snapshots = set()
@@ -128,7 +129,10 @@ class Receipt:
             check((key in ("selected","focused","expanded","visible") and item is True)
                   or key=="value" and type(item) is str or key=="states" and item==["checked"],
                   "expected a positive state or exact value")
-        if self.verb not in ("key","click"):
+        if self.verb == "scroll_to":
+            check(self.window._revealable(where) and self.mode == "background"
+                  and observe is None and expect == {"visible": True}, "confirm the original list item")
+        elif self.verb not in ("key","click"):
             required = {"expand":("expanded",True), "focus":("focused",True),
                         "check":("states",["checked"]), "set_value":("value",value)}
             check(self.verb in required and target == where, "confirm the original target")
@@ -313,6 +317,16 @@ class Receipt:
         self._require_identity(identity == self.anchor, "effect ownership changed")
         if self.toggle is not None:
             return self.toggle.sample(self, view, path, node, guard)
+        if self.verb == "scroll_to":
+            from desktop_task import _list_viewport
+            visible = _list_viewport(view, path, node)
+            proof = self.window._callback_identity(view, path, self.remaining, list_item=True)
+            if self._scroll_chain is None:
+                self._scroll_chain = proof
+            self._require_identity(proof == self._scroll_chain, "list item or ancestor replaced")
+            guard()
+            self.remaining()
+            return visible
         if not node["visible"]:
             return False
         if self.verb == "set_value":
@@ -337,7 +351,7 @@ class Receipt:
         check(view._values(source)["id_kind"], "missing action ID kind", "unavailable")
         present = self._matches(view, guard)
         if unchanged:
-            check(present, "unchanged text cannot satisfy the remaining conditions", "unavailable")
+            check(present, "unchanged target cannot satisfy the remaining conditions", "unavailable")
             self._current()
             return
         # Secondary conditions must not authorize another toggle or key just
