@@ -35,7 +35,7 @@ def _assert_events(case, folder, phases):
 class LiveLifecycle(unittest.TestCase):
     @contextmanager
     def fixture(self, kind, *, running=True, write=True, rebuild=False, per_monitor=False,
-                frame_events=False, message_wait=False):
+                frame_events=False, message_wait=False, edit_range=False):
         compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
         src = Path(__file__).resolve().parent / "tests/desktop/LifecycleWindows.cs"
         with tempfile.TemporaryDirectory(prefix="GS lifecycle ") as temp:
@@ -85,6 +85,24 @@ class LiveLifecycle(unittest.TestCase):
     [DllImport(U)] static extern uint MsgWaitForMultipleObjectsEx(
         uint count, IntPtr handles, uint ms, uint mask, uint flags);
 ''' + entry).replace(loop,'''            if (MsgWaitForMultipleObjectsEx(0, Z, 5, 0x04FF, 4)==UInt32.MaxValue) return 13;''')
+                if edit_range:
+                    # Initialize and audit the fixture's own EDITs on the owner thread.
+                    ready = '        File.WriteAllText("ready",pid);'
+                    end = '        if (main!=Z) DestroyWindow(main);'
+                    self.assertEqual((text.count(ready), text.count(end)), (1, 1))
+                    text = text.replace(entry, '''
+    [DllImport(U)] static extern IntPtr GetDlgItem(IntPtr hwnd, int id);
+    [DllImport(U)] static extern IntPtr SendMessageW(IntPtr hwnd, uint msg, IntPtr a, IntPtr b);
+''' + entry).replace(ready, '''
+        var first = GetDlgItem(main,171);
+        var second = GetDlgItem(other,171);
+        if (first == Z || second == Z) return 14;
+        SendMessageW(first,0xB1,new IntPtr(1),new IntPtr(4));
+        SendMessageW(second,0xB1,new IntPtr(2),new IntPtr(6));
+''' + ready).replace(end, '''
+        if (SendMessageW(first,0xB0,Z,Z).ToInt64()!=0x40001 ||
+            SendMessageW(second,0xB0,Z,Z).ToInt64()!=0x60002) return 15;
+''' + end)
                 src = folder/"MessagePair.cs"
                 src.write_text(text, "utf8")
             if kind == "cancel":

@@ -21,6 +21,26 @@ assert same == sample
 
 同窗物理像素可能属于另一个无独立 HWND 的 UIA 元素。`inside_window` 无法证明引用目标就是该像素处可操作的控件。继续遵循[动作核验和用户接管规则](task-flow.md)，禁止根据该报告自动派发。
 
+## 读取普通文本框的选区
+
+在已获准读取原文的任务中，先从窗口清单精确附加主窗，指定普通 Unicode EDIT 的十进制控件编号。以下示例中 `original` 是已独立确认的完整文本。不要把原文写入操作日志。
+
+```python
+span = win.selection(
+    {"id": "171", "role": "textfield"},
+    expected=original, plain=True, timeout_ms=3000,
+)
+if span["collapsed"]:
+    insertion_index = span["start"]
+else:
+    selected_range = (span["start"], span["end"])
+```
+
+- `start` 和 `end` 用 Python 字符索引表示左闭右开的区间。原生偏移见 `start_utf16` 和 `end_utf16`。两个位置相等表示选区折叠，无法据此判断键盘焦点或选区方向。
+- 两次核对整窗唯一性、局部原文、实际命中、运行时身份和选区。窗口被挡、控件被替换、选区切开 UTF-16 代理对或回车换行组合、证据不完整或输入环境变化时拒绝交付。仅读取控件中心可命中且长度不超过 65534 个 UTF-16 单元的未受保护普通文本。虚拟行、只读、密码、富文本及包含内嵌对象的字段不适用。
+- 结果不含原文、选中文本或可供写入的引用。不会改变选区、切换焦点或读写剪贴板。另行编辑时必须重新确认目标和原始状态。
+- 沿用随包 ABI 7 的整窗和局部读取。选区通过带时限的 [SendMessageTimeoutW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendmessagetimeoutw) 查询 [EM_GETSEL](https://learn.microsoft.com/en-us/windows/win32/controls/em-getsel)，不传递进程间指针。DLL、构建方式及许可不变。
+
 ## 只读核对具体控件
 
 UI Automation 的同步读取依赖目标程序及时处理窗口消息。界面响应慢时，两次核验可能耗尽预算。此时本轮不提供命中结论，也不触发任何输入。测试使用能及时处理消息的临时窗口验证真实命中，另用延迟响应的窗口验证超时拒绝。

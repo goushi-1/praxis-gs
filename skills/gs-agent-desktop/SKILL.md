@@ -41,6 +41,7 @@ python -I -B scripts/native_controls.py --app Demo.exe --window-id w-123 --pid 4
 - Electron 普通字段里有多处要改时，用 `win.patch_text` 按原文精确合并。若任务要求实际保存，使用 [SavedFile 或 SavedRevision](scripts/desktop_save.py) 和[独立保存确认](references/task-flow.md)。区分界面已验证、应用报告新版本、本地文件已回读。保存不确定就暂停，不补发。
 - 画布提供可访问标签时，用 [semantic_index](scripts/desktop_graph.py) 从已核实的图源和完整观察自动寻找唯一画布，核对标签并建立索引。没有图源时指定画布根，只读可见内容和层级。连线来自图源。标签边界只供检查。嵌套素材标记归属最近的节点。无语义像素、同名无法消歧或文档未核实时，不推断节点关系。
 - 多窗口任务用 [task.queue()](scripts/desktop_queue.py) 交替检查等待条件，同窗按顺序执行。写入串行，前台互斥。每次调用必须在适配器所属线程发起，不并发操作同一个适配器。
+- 已知普通文本框的完整原文时，使用 [selection](references/physical-points.md#读取普通文本框的选区) 核对当前选区。
 - 首次读取已确认的后台普通文本框，优先用 `win.read_plain(q)`，也可用 `FieldPanel(win,[q]).initial` 获取第一次读数。需要控件层级、候选或写入引用时使用完整观察。具备稳定 ID、精确名称和 `textfield` 角色的单项后台替换默认局部复核。无 ID 必须先确认整窗名称唯一，直接替换再显式选择 `local=True`。符合条件的 Chromium 普通文本框仍在交互锁内重新定位。首次写入缺少当前有效整窗观察时会自动补查。已知只暴露局部行时，须独立核实业务记录身份，不能只凭控件 ID 写入。其他目标按[任务流程](references/task-flow.md)核验。文本值吻合不能证明应用已保存。
 - 重复查找优先复用同一份 `View` 的索引。需要实际最新状态时用 `win.refresh`、`FieldPanel` 或 `CheckboxPanel`。局部读数不能作为已核实的写入引用。
 - 同一窗口用 [win.capabilities](references/read-only.md#同一观察批量预检) 一次预检 1–256 项。遍历时显式传入 `view`。默认只读任务也核对观察时的前台窗口和最后输入时间。输入冲突时旧观察失效，重新核实后再取新观察。整批超时不返回结果。单项预检仍取新观察，写入时仍须重新核实。
