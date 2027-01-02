@@ -215,6 +215,31 @@ class ControlHit(unittest.TestCase):
 class LiveOverlap(unittest.TestCase):
     fixture = fixtures.LiveLifecycle.fixture
 
+    def test_per_monitor_control_proof_has_one_positive_and_one_refusal(self):
+        # The default-DPI fixture may have no safe positive hit at 125%.
+        # Never let two refusals stand in for ElementFromPoint success.
+        with self.fixture("pair", write=False, per_monitor=True) as (task, exe, _, proc, _):
+            windows = _windows(task, exe.name)
+            self.assertEqual(len(windows), 2)
+            self.assertTrue(all(w.scope[2] == proc.pid for w in windows))
+            points = [w.point(15,15) for w in windows]
+            self.assertEqual(points[0]["screen"], points[1]["screen"])
+            self.assertCountEqual([p["hit"] for p in points], ["obstructed","inside_window"])
+            where = {"id":"171", "role":"textfield"}
+            for w, point in zip(windows, points):
+                if point["hit"] == "obstructed":
+                    with self.assertRaises(d.TaskError) as rejected:
+                        w.hit_test(where, point=(15,15), space="client")
+                    self.assertEqual(rejected.exception.info["delivery"], "not_sent")
+                    continue
+                result = w.hit_test(where, point=(15,15), space="client")
+                self.assertEqual(result["screen"], point["screen"])
+                self.assertEqual((result["hit"],result["samples"],result["delivery"]),
+                                 ("same_control",2,"not_sent"))
+                self.assertTrue({"name","value","ref_id","runtime_id"}.isdisjoint(result))
+            self.assertFalse(task.grants or task.write)
+            print("Per-monitor element proof", "same_control", "obstructed")
+
     def test_blocked_sibling_cannot_claim_the_same_pixel(self):
         with self.fixture("pair", write=False) as (task, exe, _, proc, _):
             windows = _windows(task, exe.name)
