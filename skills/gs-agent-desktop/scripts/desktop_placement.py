@@ -158,11 +158,7 @@ def _prepare(native, row, op, goal):
           == [0,8,16,24,32], "unsupported placement ABI", "unsupported")
     call = nc._bind(native._lib, "window_op_exact", C.c_int32, C.c_void_p,
                     C.POINTER(nc._ExactWindow), _WindowOp)
-    # Owned ctypes copies. No borrowed pointers survive the native list free.
-    record = nc._Window(row["window_id"].encode(), row["title"].encode(), row["app"].encode(),
-                        row["pid"], (C.c_double * 4)(*row["bounds"]), True, row["focused"])
-    exact = nc._ExactWindow(2, C.sizeof(nc._ExactWindow), record,
-                            row["process_instance"].encode(), True)
+    exact = nc._exact_input(row)
     if op == "move":
         request = _WindowOp(1, x=goal[0], y=goal[1])
     elif op == "resize":
