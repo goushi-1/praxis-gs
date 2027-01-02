@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 
 REQUESTED = set("""ad_mouse_event ad_mouse_event_with_modifiers ad_mouse_wheel ad_drag ad_screenshot
-    ad_screenshot_window_exact ad_list_displays ad_list_surfaces_exact ad_launch_app_exact
+    ad_window_op_exact ad_screenshot_window_exact ad_list_displays ad_list_surfaces_exact ad_launch_app_exact
     ad_close_app ad_list_apps ad_get_clipboard ad_set_clipboard ad_find_exact
     ad_execute_action_with_policy""".split())
 
@@ -98,7 +98,7 @@ def analyze(skill):
                     bindings.add("ad_" + ast.literal_eval(node.args[1]))
     assert bindings <= exports, bindings - exports
     assert bindings & REQUESTED == {"ad_list_displays", "ad_list_surfaces_exact", "ad_list_apps",
-                                    "ad_launch_app_exact"}
+                                    "ad_launch_app_exact", "ad_window_op_exact"}
     assert "ad_release_exact_window_fields" in bindings
     assert {"ad_app_list_count", "ad_app_list_get", "ad_app_list_free"} <= bindings
     return dict(sha256=hashlib.sha256(data).hexdigest(), bytes=len(data), exports=len(exports),
@@ -205,6 +205,17 @@ def exercise(root, scripts, dll, total):
             else:
                 raise AssertionError(key)
         assert task.last_launch() is None and not task.counts["launch_calls"]
+        # This unbound object cannot access the host or use an application fallback.
+        unbound = d.Window(task, ("w-1", app, 1, 1, 1), 16, "standalone")
+        for key, call in (("frame_missing", unbound.placement),
+                          ("frame_write", lambda: unbound.window_op("move", x=0, y=0, mode="background"))):
+            try:
+                call()
+            except d.TaskError as error:
+                assert error.info["delivery"] == "not_sent" and error.code == "unavailable"
+                cases[key] = error.code
+            else:
+                raise AssertionError(key)
     assert not events and total() == 1, (events, total())
     print(json.dumps(dict(result, python=sys.version.split()[0], cli_found=False, child_processes=total()-1,
                           subprocess_or_network_events=events, cases=cases)))

@@ -131,7 +131,7 @@ def exposed(view, root):
 
 复用[随包 DLL 与构建记录](window-build.md)，ABI 7。[上游 C 头文件](https://github.com/vercel-labs/agent-desktop/blob/e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29/crates/ffi/include/agent_desktop.h)定义结构。加载前核对 SHA-256，校验动作大小及所读结构的大小、对齐、字段偏移与版本。仅在创建线程操作和销毁适配器。显示器 v1 为 64 字节，精确窗口 v2 为 96 字节，精确界面 v2 为 48 字节。借用的指针只在列表存活期间读取。复制字段后在 `finally` 里调用匹配的释放函数，含出错路径。原生 JSON 独立释放，进程句柄用 `CloseHandle` 关闭。
 
-已核对的 15 项均有 PE 导出。此处的调用只统计 Python 直接绑定对应符号的路径，不将同类操作计入。另有原有的 `ad_list_windows_exact` 已在同名窗口实测，新增 `ad_last_error_delivery_semantics` 在释放前读取当前线程的送达信息，错误分类和释放次序用模拟后端覆盖。
+已核对的 16 项均有 PE 导出。此处的调用只统计 Python 直接绑定对应符号的路径，不将同类操作计入。另有原有的 `ad_list_windows_exact` 已在同名窗口实测，新增 `ad_last_error_delivery_semantics` 在释放前读取当前线程的送达信息，错误分类和释放次序用模拟后端覆盖。
 
 | 符号 | 直接绑定 | 调用 | 此阶段 Windows 实测 |
 | --- | --- | --- | --- |
@@ -143,6 +143,7 @@ def exposed(view, root):
 | `ad_drag` | 否 | 否 | 未验证 |
 | `ad_screenshot` | 否 | 否 | 未验证 |
 | `ad_screenshot_window_exact` | 否 | 否 | 未验证 |
+| `ad_window_op_exact` | 是 | 是 | [窗口外框](window-placement.md)的后台移动及调整大小。其他状态操作另行验收。 |
 | `ad_launch_app_exact` | 是 | 是 | [独立授权启动](application-lifecycle.md)，自建新进程、单实例转交和无窗超时。只读查询不会启动应用 |
 | `ad_close_app` | 否 | 否 | 未验证 |
 | `ad_list_apps` | 是 | 是 | 自建同名多进程、隐藏窗口、托盘与无窗对照。搭配 Win32 进程表，不单独判断是否运行。 |
