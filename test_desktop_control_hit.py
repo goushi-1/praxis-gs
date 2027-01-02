@@ -3,6 +3,7 @@ import ctypes as C
 import os
 from pathlib import Path
 import sys
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -218,7 +219,7 @@ class LiveOverlap(unittest.TestCase):
     def test_per_monitor_control_proof_has_one_positive_and_one_refusal(self):
         # The default-DPI fixture may have no safe positive hit at 125%.
         # Never let two refusals stand in for ElementFromPoint success.
-        with self.fixture("pair", write=False, per_monitor=True) as (task, exe, _, proc, _):
+        with self.fixture("pair", write=False, per_monitor=True, message_wait=True) as (task, exe, _, proc, _):
             windows = _windows(task, exe.name)
             self.assertEqual(len(windows), 2)
             self.assertTrue(all(w.scope[2] == proc.pid for w in windows))
@@ -241,7 +242,7 @@ class LiveOverlap(unittest.TestCase):
             print("Per-monitor element proof", "same_control", "obstructed")
 
     def test_blocked_sibling_cannot_claim_the_same_pixel(self):
-        with self.fixture("pair", write=False) as (task, exe, _, proc, _):
+        with self.fixture("pair", write=False, message_wait=True) as (task, exe, _, proc, _):
             windows = _windows(task, exe.name)
             self.assertEqual(len(windows),2)
             for w in windows:
@@ -260,3 +261,31 @@ class LiveOverlap(unittest.TestCase):
                     self.assertEqual((result["hit"], result["samples"]), ("same_control",2))
             self.assertFalse(task.grants)
             print("Overlapping controls", [x["hit"] for x in states])
+
+    def test_slow_original_loop_must_not_return_a_late_hit(self):
+        # Keep the sleeping message pump as a separate negative control.
+        # Hold one real read past the default deadline, regardless of timer
+        # granularity. Do not change the returned data or the clock.
+        with self.fixture("pair", write=False, per_monitor=True) as (task, exe, _, proc, _):
+            windows = _windows(task, exe.name)
+            self.assertEqual(len(windows), 2)
+            target, = [w for w in windows if w.point(15,15)["hit"] == "inside_window"]
+            self.assertEqual(target.scope[2], proc.pid)
+            original = task.backend.snapshot
+            finished = []
+
+            def late(*args):
+                result = original(*args)
+                finished.append(True)
+                time.sleep(max(0, started + 3.05 - time.perf_counter()))
+                return result
+
+            with patch.object(task.backend, "snapshot", side_effect=late) as reads:
+                started = time.perf_counter()
+                with self.assertRaises(d.TaskError) as error:
+                    target.hit_test({"id":"171", "role":"textfield"}, point=(15,15), space="client")
+            self.assertEqual(error.exception.code, "timeout")
+            self.assertEqual(error.exception.info["delivery"], "not_sent")
+            self.assertEqual(finished, [True])
+            self.assertEqual(reads.call_count, 1)
+            self.assertFalse(task.write or task.grants)

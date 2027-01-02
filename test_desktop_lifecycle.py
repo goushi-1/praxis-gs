@@ -34,7 +34,8 @@ def _assert_events(case, folder, phases):
                      "opt-in disposable lifecycle windows")
 class LiveLifecycle(unittest.TestCase):
     @contextmanager
-    def fixture(self, kind, *, running=True, write=True, rebuild=False, per_monitor=False, frame_events=False):
+    def fixture(self, kind, *, running=True, write=True, rebuild=False, per_monitor=False,
+                frame_events=False, message_wait=False):
         compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
         src = Path(__file__).resolve().parent / "tests/desktop/LifecycleWindows.cs"
         with tempfile.TemporaryDirectory(prefix="GS lifecycle ") as temp:
@@ -71,6 +72,21 @@ class LiveLifecycle(unittest.TestCase):
                 src.write_text(text.replace(entry,
                     '    [DllImport(U)] static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);\n'
                     + entry + '\n        if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) return 11;'),"utf8")
+            if message_wait:
+                # Wake on synchronous UIA queries. Retain the 5 ms idle file
+                # check and leave every other lifecycle fixture unchanged.
+                self.assertEqual(kind, "pair")
+                self.assertFalse(frame_events or rebuild or write)
+                text = src.read_text("utf8")
+                entry = "    static int Main() {"
+                loop = "            Thread.Sleep(5);"
+                self.assertEqual((text.count(entry), text.count(loop)), (1, 1))
+                text = text.replace(entry, '''
+    [DllImport(U)] static extern uint MsgWaitForMultipleObjectsEx(
+        uint count, IntPtr handles, uint ms, uint mask, uint flags);
+''' + entry).replace(loop,'''            if (MsgWaitForMultipleObjectsEx(0, Z, 5, 0x04FF, 4)==UInt32.MaxValue) return 13;''')
+                src = folder/"MessagePair.cs"
+                src.write_text(text, "utf8")
             if kind == "cancel":
                 # Add a third view only to this disposable copy. All three
                 # share the PID, class, caption and document marker.
