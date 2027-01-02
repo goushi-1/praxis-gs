@@ -85,6 +85,25 @@ class Points(unittest.TestCase):
         self.b.client_bounds.side_effect = [(-492,51,264,91),(-492,51,263,91)]
         self.reject("window_changed",2,2)
 
+    def test_second_hit_changes_scale_before_return(self):
+        def hit(*args):
+            if self.b.point_hit.call_count == 2:
+                self.b.monitors[0]["scale"] = 1.5
+            return "inside_window", (421,(100,8))
+        self.b.point_hit.side_effect = hit
+        self.reject("window_changed", 1, 1)
+        self.assertEqual(self.b.point_hit.call_count, 2)
+
+    def test_second_hit_opens_modal_before_return(self):
+        def hit(*args):
+            if self.b.point_hit.call_count == 2:
+                self.b.states[9]["enabled"] = False
+            return "inside_window", (421,(100,8))
+        self.b.point_hit.side_effect = hit
+        self.reject("unavailable", 1, 1)
+        self.assertEqual(self.b.point_hit.call_count, 2)
+        self.assertNotIn("w-9", self.task._retired)
+
     def test_changed_monitor(self):
         self.b.point_hit.side_effect = lambda *_: (self.b.monitors[1].update(scale=1.25) or ("obstructed",None))
         self.reject("window_changed",1,1)

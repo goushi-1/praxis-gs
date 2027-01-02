@@ -2,7 +2,7 @@
 import ctypes as C
 
 import native_controls as nc
-from desktop_inventory import _Win32, _function, _provider, _read_owner
+from desktop_inventory import _Win32, _function, _provider, _read_owner, _require_main
 from desktop_lifecycle import _Watch
 from desktop_placement import _displays, _evidence, _physical, _rect
 from desktop_task import TaskError, _native_error, check
@@ -95,7 +95,9 @@ def _sample(w, source, watch, space, x, y):
     client = _client(source, w.hwnd)
     result = _translate(space, x, y, area, client, screens)
     hit, identity = _hit(source, w, result)
-    w._dispatch_identity()
+    with _require_main(w.task, w.hwnd):
+        w._dispatch_identity()
+    check(_displays(w) == screens, "display changed during hit verification", "window_changed")
     watch.remaining()
     result.update(hit=hit, delivery="not_sent")
     # All evidence, even what will not be returned, participates in comparison.
