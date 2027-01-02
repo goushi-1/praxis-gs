@@ -1154,6 +1154,11 @@ class DesktopTask:
                 self._invalidate_observations(hwnd)
             raise
 
+    def screenshot(self, display, *, authorized=False, timeout_ms=5000):
+        """Capture an authorized complete display from its current display record."""
+        from desktop_capture import screenshot_display
+        return screenshot_display(self, display, authorized, timeout_ms)
+
     def displays(self):
         """One fresh DLL list, no screenshot and no raw adapter access."""
         self.ready()

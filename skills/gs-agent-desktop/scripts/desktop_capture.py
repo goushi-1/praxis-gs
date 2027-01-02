@@ -1,4 +1,4 @@
-"""Read an exact window into an owned PNG. A capture never authorizes input."""
+"""Read a single explicit target into an owned PNG. A capture never authorizes input."""
 import ctypes as C
 from dataclasses import dataclass, field
 import math
@@ -22,6 +22,19 @@ class Capture:
     bounds: tuple[int, int, int, int]
     scale: float
     png: bytes = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class DisplayCapture:
+    display_id: str
+    bounds: tuple[int, int, int, int]
+    scale: float
+    png: bytes = field(repr=False)
+
+
+class _Screen(C.Structure):
+    # ABI 7 AdScreenshotTarget. FullScreen selects display 0, not the virtual desktop.
+    _fields_ = [("kind", C.c_int32), ("screen_index", C.c_uint64)]
 
 
 def _valid(ok):
@@ -65,7 +78,7 @@ def _validate_png(png, width, height, remaining):
     _valid(False)
 
 
-def _copy_image(native, window, remaining):
+def _copy_image(native, target, remaining):
     """Bind release before capture. No borrowed memory escapes even on invalid metadata."""
     check(isinstance(native, nc.NativeControls) and native.path == nc.BUNDLED_DLL,
           "require the bundled Windows adapter", "unsupported")
@@ -79,14 +92,21 @@ def _copy_image(native, window, remaining):
     height = nc._bind(lib, "image_buffer_height", C.c_uint32, ptr)
     fmt = nc._bind(lib, "image_buffer_format", C.c_int32, ptr)
     scale = nc._bind(lib, "image_buffer_scale_factor", C.c_double, ptr)
-    capture = nc._bind(lib, "screenshot_window_exact", C.c_int32, ptr,
-                       C.POINTER(nc._ExactWindow), C.POINTER(ptr))
+    if type(target) is nc._ExactWindow:
+        name = "screenshot_window_exact"
+        capture = nc._bind(lib, "screenshot_window_exact", C.c_int32, ptr,
+                           C.POINTER(nc._ExactWindow), C.POINTER(ptr))
+    else:
+        check(type(target) is _Screen and target.kind == 0 and C.sizeof(_Screen) == 16
+              and _Screen.screen_index.offset == 8, "invalid display capture ABI", "unsupported")
+        name = "screenshot"
+        capture = nc._bind(lib, "screenshot", C.c_int32, ptr, C.POINTER(_Screen), C.POINTER(ptr))
     result = ptr()
     remaining()
     try:
-        code = capture(native.handle, C.byref(window), C.byref(result))
+        code = capture(native.handle, C.byref(target), C.byref(result))
         if code:
-            raise nc.NativeFailure("screenshot_window_exact", code, lib)
+            raise nc.NativeFailure(name, code, lib)
         remaining()
         _valid(result.value and fmt(result) == 0)
         w, h, size, factor = width(result), height(result), length(result), scale(result)
@@ -141,3 +161,47 @@ def screenshot(w, authorized, timeout_ms):
         if isinstance(exc, TaskError):
             raise
         raise TaskError(_native_error(exc), "exact window capture failed") from None
+
+
+def _display(record):
+    check(type(record) is dict and type(record.get("id")) is str and record["id"]
+          and type(record.get("scale")) in (float, int) and math.isfinite(record["scale"])
+          and record["scale"] > 0 and type(record.get("primary")) is bool,
+          "use an intact display record", "unavailable")
+    return (record["id"], _rect(record.get("bounds")), record["scale"], record["primary"])
+
+
+def _ordered(task):
+    # The native index follows the original enumeration, never the spatial or ID sort.
+    rows = tuple(_display(item) for item in task.displays())
+    check(rows and len(set(r[0] for r in rows)) == len(rows),
+          "ambiguous display inventory", "unavailable")
+    return rows
+
+
+def screenshot_display(task, display, authorized, timeout_ms):
+    watch = _Watch(task, timeout_ms)
+    check(authorized is True, "full display capture requires authorization", "permission")
+    expected = _display(display)
+    try:
+        with watch, task.timed("display_capture"):
+            with _physical(_provider(task)):
+                rows = _ordered(task)
+                check(expected in rows, "recheck the selected display", "window_changed")
+                target = _Screen(0, rows.index(expected))
+                watch.remaining()
+                watch.stage = "display_capture"
+                png, width, height, scale = _copy_image(task.backend.native, target, watch.remaining)
+                watch.stage = "display_verify"
+                watch.remaining()
+                _validate_png(png, width, height, watch.remaining)
+                check(rows == _ordered(task) and expected == _display(display)
+                      and (width, height) == expected[1][2:] and scale == expected[2],
+                      "display geometry, scale or order changed", "window_changed")
+                watch.remaining()
+        return DisplayCapture(expected[0], expected[1], scale, png)
+    except (OSError, ValueError, C.ArgumentError, zlib.error, struct.error, OverflowError) as exc:
+        task._invalidate_observations()
+        if isinstance(exc, TaskError):
+            raise
+        raise TaskError(_native_error(exc), "display capture failed") from None
