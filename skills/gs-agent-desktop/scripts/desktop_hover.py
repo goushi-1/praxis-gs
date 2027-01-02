@@ -85,7 +85,7 @@ class _Budget:
     def remaining(self):
         self.guard()
         left = self.end - time.perf_counter()
-        check(left > 0, "hover deadline", "timeout")
+        check(left > 0, "pointer movement deadline", "timeout")
         return max(1, int(left*1000))
 
 
@@ -98,14 +98,27 @@ def hover(w, where, point, space, mode, timeout_ms):
     if mode == "read":
         return dict(w.hit_test(where, point=point, space=space, timeout_ms=timeout_ms),
                     status="observed", dispatch_started=False)
+    operation = "hover"
     _state(task)
-    w._approved("hover")
+    w._approved(operation)
     _arguments(w, where, point, space)
     source = _provider(task)
     started = False
-    stage = "hover_preflight"
+    stage = operation + "_preflight"
+
+    def confirm_position():
+        # The monitor has joined and its last owner query can block. A
+        # programmatic move or a new capture need not change the input tick.
+        check(_cursor(source, w) == screen, "pointer changed at handoff",
+              "input_conflict", conflict_reason="pointer_changed")
+        _state(task)
+        w._approved(operation)
+        require(first[0][3])
+        check(time.perf_counter() < end, "pointer movement deadline", "timeout")
+
     try:
-        with _physical(source), _fixed_frame(w) as require, w._guard(True) as guard, task.timed("hover"):
+        with (_physical(source), _fixed_frame(w) as require,
+              w._guard(True, exit_probe=confirm_position) as guard, task.timed(operation)):
             budget = _Budget(end, guard)
             budget.remaining()
             before = _cursor(source, w)
@@ -127,8 +140,8 @@ def hover(w, where, point, space, mode, timeout_ms):
 
             budget.remaining()
             guard("dispatch", final_probe=final_pointer)
-            check(time.perf_counter() < end, "hover deadline", "timeout")
-            w._approved("hover")
+            check(time.perf_counter() < end, "pointer movement deadline", "timeout")
+            w._approved(operation)
             _state(task)
             require(first[0][3])
             if before == screen:
@@ -148,7 +161,7 @@ def hover(w, where, point, space, mode, timeout_ms):
                 _recheck_point(w, source, first, budget)
                 check(_cursor(source, w) == screen, "cursor moved during readback", "verification_failed")
                 _state(task)
-                w._approved("hover")
+                w._approved(operation)
                 budget.remaining()
                 require(first[0][3])
                 if due is None:
@@ -158,7 +171,7 @@ def hover(w, where, point, space, mode, timeout_ms):
                 delay = min(due - time.perf_counter(), budget.remaining()/1000)
                 if delay > 0:
                     time.sleep(delay)
-        check(time.perf_counter() < end, "hover deadline", "timeout")
+        check(time.perf_counter() < end, "pointer movement deadline", "timeout")
         return dict(status="position_verified", delivery="acknowledged", dispatch_started=True,
                     screen=screen, application_effect="unverified")
     except BaseException as exc:

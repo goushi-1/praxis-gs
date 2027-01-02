@@ -1804,12 +1804,12 @@ class Window:
             raise error from exc
 
     @contextmanager
-    def _guard(self, headed, receipt=None, *, reviewing=False):
+    def _guard(self, headed, receipt=None, *, reviewing=False, exit_probe=None):
         try:
             with _exclusive():
                 self.task._guarded = receipt
                 try:
-                    with self._watch(headed, receipt, reviewing=reviewing) as check_now:
+                    with self._watch(headed, receipt, reviewing=reviewing, exit_probe=exit_probe) as check_now:
                         yield check_now
                 finally:
                     self.task._guarded = None
@@ -1819,7 +1819,7 @@ class Window:
             raise
 
     @contextmanager
-    def _watch(self, headed, receipt=None, *, reviewing=False):
+    def _watch(self, headed, receipt=None, *, reviewing=False, exit_probe=None):
         self.verify()
         monitor_input = headed or reviewing or (receipt is not None and receipt.clearing)
         try:
@@ -1923,7 +1923,9 @@ class Window:
             watcher.join()
             if conflict.is_set():
                 pause()
-        check_now()
+        # Only a normal exit may confirm a result. The interaction lock
+        # and the original foreground/thread/input baseline are still live.
+        check_now(final_probe=exit_probe)
 
     def capabilities(self, requests, *, view=None, timeout_ms=3000):
         """Read-only, one complete observation or no results. Never accepts callbacks."""
