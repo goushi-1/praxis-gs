@@ -693,6 +693,12 @@ class _ObservedAdapter:
     def __getattr__(self, name):
         return getattr(self._native, name)
 
+    def _surfaces(self, pid):
+        self._task.ready()
+        items = self._native._surfaces(pid)
+        self._task._note_surfaces(pid, items)
+        return items
+
     def windows(self, *args, **kwargs):
         self._task.ready()
         rows = self._native.windows(*args, **kwargs)
@@ -987,6 +993,21 @@ class DesktopTask:
         for row in rows:
             self._listed_owner(row)
         return rows
+
+    def _note_surfaces(self, pid, rows):
+        """An HWND-backed process surface can contradict a document, never attach it."""
+        # Match the process that produced the list and the actual window ID,
+        # not the window object that requested it. Menu labels are not captions.
+        if type(pid) is not int or pid <= 0:
+            return
+        for row in rows:
+            if (type(row) is not dict or type(row.get("pid")) is not int or row["pid"] != pid
+                    or row.get("kind") not in ("window", "focused", "sheet", "popover")):
+                continue
+            wid = row.get("surface_id")
+            bound = self.instances.get(wid) if type(wid) is str else None
+            if bound and bound[2] == pid and type(row.get("title")) is str:
+                self._note_title(int(wid[2:]), row["title"])
 
     def _read_title(self, hwnd):
         title = self.backend.window_title(hwnd)
@@ -1420,7 +1441,7 @@ class Window:
         self.verify()
         try:
             with self.task.timed("surfaces"):
-                items = self.backend.native._surfaces(self.scope[2])
+                items = self.task._adapter._surfaces(self.scope[2])
         except (ValueError, OSError) as exc:
             raise TaskError(_native_error(exc), "surface enumeration failed") from exc
         self.verify()

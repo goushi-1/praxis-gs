@@ -109,6 +109,88 @@ class StateChanges(unittest.TestCase):
         self.assertEqual(self.t.restore_minimized(fresh, mode="background")["after"], "normal")
         self.assertEqual(self.calls, ["restore"])
 
+    def _surface_issue(self, *, prebound=False, preview=False, peer=False):
+        original = self.b.dll[9]
+        lookup = self.t.native._surfaces if prebound else None
+        ticket = self.key()
+        item = dict(pid=100, surface_id="w-9", kind="window", title="transient")
+        with patch.object(self.b, "_surfaces", return_value=[item], create=True):
+            if prebound:
+                report = lookup(100)
+            else:
+                source = self.w
+                if peer:
+                    self.b.states[10] = dict(self.b.states[9], minimized=False)
+                    self.b.hosts[10] = (100,8)
+                    self.b.names[10] = "fixture"
+                    source = self.t.window("w-10", "demo.exe", 100, title="fixture")
+                report = source.process_surfaces()["items"]
+            self.assertEqual(report, [item])
+            item["title"] = ticket["title"]
+            self.w.process_surfaces()
+        self.b.dll[9] = original
+        self.reject("window_changed", self.t.restore_minimized, record=ticket,
+                    mode="read" if preview else "background")
+        self.assertNotIn("w-9", self.t._retired)
+        self.assertTrue(self.b.states[9]["minimized"])
+        self.b.states.pop(10, None)
+        self.b.hosts.pop(10, None)
+        self.b.names.pop(10, None)
+        fresh = self.key()
+        self.b.dll[9] = original
+        self.assertEqual(self.t.restore_minimized(fresh, mode="background")["delivery"], "confirmed")
+        self.assertEqual(self.calls, ["restore"])
+
+    def test_process_window_title_invalidates_restore_preview(self):
+        self._surface_issue(preview=True)
+
+    def test_process_window_title_invalidates_restore_write(self):
+        self._surface_issue()
+
+    def test_same_process_peer_also_witnesses_original_title(self):
+        self._surface_issue(peer=True)
+
+    def test_surface_method_saved_before_issue(self):
+        item = dict(pid=100, surface_id="w-9", kind="window", title="transient")
+        with patch.object(self.b, "_surfaces", return_value=[item], create=True):
+            self._surface_issue(prebound=True)
+
+    def test_unrelated_surfaces_do_not_invalidate_current_issue(self):
+        ticket = self.key()
+        rows = [dict(pid=100, surface_id="w-9", kind="window", title=ticket["title"]),
+                dict(pid=100, surface_id="w-10", kind="window", title="another"),
+                dict(pid=100, surface_id="w-9", kind="menu", title="commands"),
+                dict(pid=100, surface_id="m-9", kind="menu", title="commands")]
+        with patch.object(self.b, "_surfaces", return_value=rows, create=True):
+            self.assertEqual(self.w.process_surfaces()["items"], rows)
+        self.assertEqual(self.t.restore_minimized(ticket)["status"], "planned")
+        self.assertFalse(self.calls)
+
+    def test_late_error_does_not_erase_seen_caption(self):
+        ticket = self.key()
+        prior = self.w.verify
+        calls = []
+
+        def verify():
+            calls.append(1)
+            if len(calls) == 2:
+                raise PermissionError()
+            prior()
+
+        item = dict(pid=100, surface_id="w-9", kind="window", title="transient")
+        with patch.object(self.b, "_surfaces", return_value=[item], create=True), \
+                patch.object(self.w, "verify", side_effect=verify), self.assertRaises(PermissionError):
+            self.w.process_surfaces()
+        self.reject("window_changed", self.t.restore_minimized, record=ticket)
+
+    def test_same_title_later_in_one_surface_list_cannot_renew_issue(self):
+        ticket = self.key()
+        rows = [dict(pid=100, surface_id="w-9", kind=kind, title=title)
+                for kind,title in (("sheet","temporary"),("window",ticket["title"]))]
+        with patch.object(self.b, "_surfaces", return_value=rows, create=True):
+            self.w.process_surfaces()
+        self.reject("window_changed", self.t.restore_minimized, record=ticket)
+
     def test_ordinary_adapter_title_before_returning_to_original_document(self):
         self._other_title_on_saved_adapter(False, issue_first=True)
 

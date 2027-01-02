@@ -439,6 +439,60 @@ class AdapterEvidence(unittest.TestCase):
         self.b.dll.clear()
         return self.t.inventory("demo.exe")["windows"][0]["restore"]
 
+    def _surface_list(self, query, *, pid=100, invalid=False, kind=b"window"):
+        def fetch(handle, scope, result):
+            C.cast(result, C.POINTER(C.c_void_p))[0] = 123
+            return 0
+
+        item = nc._ExactSurface(version=2, size=C.sizeof(nc._ExactSurface), id=b"w-9",
+                                surface=nc._Surface(kind=kind, title=b"transient", item_count=-1))
+        free = Mock()
+        functions = dict(list_surfaces_exact=fetch, exact_surface_list_count=lambda *_:2 if invalid else 1,
+                         exact_surface_list_get=lambda _,i: C.pointer(item) if not i else None,
+                         exact_surface_list_free=free)
+        actions = []
+        note = self.t._note_title
+
+        def observed(*args):
+            free.assert_called_once()
+            actions.append(args)
+            return note(*args)
+
+        with patch.object(self.t, "_note_title", side_effect=observed), \
+                patch.object(nc, "_bind", side_effect=lambda lib, name, *_: functions[name]), \
+                patch.object(self.api, "_lib", create=True):
+            if invalid:
+                with self.assertRaises((ValueError, OSError)):
+                    query(pid)
+            else:
+                rows = query(pid)
+                self.assertEqual(rows[0]["title"], "transient")
+        free.assert_called_once()
+        return actions
+
+    def test_prebound_surface_query_delivers_only_after_release(self):
+        query = self.t.native._surfaces
+        ticket = self._issued_restore()
+        self.assertEqual(self._surface_list(query), [(9, "transient")])
+        self.assertNotIn(ticket["window_id"], self.t._restore_records)
+        self.assertIn(self.grant, self.t.grants)
+        self.assertFalse(self.t._retired)
+
+    def test_menu_title_is_not_a_caption_even_for_matching_handle(self):
+        ticket = self._issued_restore()
+        self.assertFalse(self._surface_list(self.api._surfaces, kind=b"menu"))
+        self.assertEqual(self.t._restore_records["w-9"], ticket)
+
+    def test_partial_surface_list_is_discarded(self):
+        ticket = self._issued_restore()
+        self.assertFalse(self._surface_list(self.api._surfaces, invalid=True))
+        self.assertEqual(self.t._restore_records["w-9"], ticket)
+
+    def test_other_process_cannot_expire_restore_from_surface_title(self):
+        ticket = self._issued_restore()
+        self.assertFalse(self._surface_list(self.api._surfaces, pid=200))
+        self.assertEqual(self.t._restore_records["w-9"], ticket)
+
     def test_restore_observes_ordinary_title_before_public_projection(self):
         ticket = self._issued_restore()
         self.window_listing(exact=False, title=b"temporary")

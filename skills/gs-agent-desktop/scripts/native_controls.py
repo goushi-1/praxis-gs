@@ -467,11 +467,16 @@ class NativeControls:
                         item_count=s.item_count if s.item_count >= 0 else None,
                         unclassified=item.unclassified.decode().split(",") if item.unclassified else [])
 
-        return self._list("surfaces",
-                          _bind(self._lib, "list_surfaces_exact", C.c_int32, p, n, C.POINTER(p)), (pid,),
-                          _bind(self._lib, "exact_surface_list_count", n, p),
-                          _bind(self._lib, "exact_surface_list_get", C.POINTER(_ExactSurface), p, n),
-                          _bind(self._lib, "exact_surface_list_free", None, p), decode)
+        items = self._list("surfaces",
+                           _bind(self._lib, "list_surfaces_exact", C.c_int32, p, n, C.POINTER(p)), (pid,),
+                           _bind(self._lib, "exact_surface_list_count", n, p),
+                           _bind(self._lib, "exact_surface_list_get", C.POINTER(_ExactSurface), p, n),
+                           _bind(self._lib, "exact_surface_list_free", None, p), decode)
+        # Decode the entire list and release it before publishing any evidence.
+        # A method captured before the ticket was issued still sees the live task.
+        if self._task_owner is not None:
+            self._task_owner._note_surfaces(pid, items)
+        return items
 
     def apps(self):
         """ABI 7 lists owners of agent-facing windows, not all running processes."""
