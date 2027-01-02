@@ -23,6 +23,8 @@ assert same == sample
 
 ## 只读核对具体控件
 
+控件取证可能阻塞。返回肯定结论前复验目标主窗可用性、显示布局、外框、客户区与原像素的实际命中。发现遮挡、弹窗或窗口移动时停止，不投影新位置。
+
 ```python
 preview = win.hit_test({"id": control_id})
 at_point = win.hit_test({"id": control_id}, point=(x, y), space="client")

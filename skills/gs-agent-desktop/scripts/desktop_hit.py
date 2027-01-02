@@ -4,10 +4,10 @@ import ctypes as C
 from uuid import UUID
 
 from desktop_identity import _function, _INT, _PTR, _read, _release, _runtime, runtime_chain
-from desktop_inventory import _Win32, _provider
+from desktop_inventory import _Win32, _provider, _require_main
 from desktop_lifecycle import _Watch
-from desktop_placement import _physical, _rect
-from desktop_points import _Point, _contains, _sample
+from desktop_placement import _displays, _frame, _physical, _rect
+from desktop_points import _Point, _client, _contains, _hit, _sample
 from desktop_task import BLOCKED, TaskError, _native_error, check
 
 
@@ -46,6 +46,23 @@ def _proof(source, w, item, screen, remaining):
         return source.element_hit(w.scope, item, screen, remaining)
     chain = runtime_chain(w.hwnd, w.scope[2], item["automation_id"], item["name"], remaining)
     return chain, _element_at(w.scope[2], screen, remaining)
+
+
+def _recheck_point(w, source, result, watch):
+    """UIA can block. Keep the original point and veto a changed projection or hit."""
+    watch.remaining()
+    position, owner, screens, area, client, normal = result[0]
+    with _require_main(w.task, w.hwnd):
+        w._dispatch_identity()
+        check(_displays(w) == screens, "display changed during element lookup", "window_changed")
+        frame, restored = _frame(source, w.hwnd)
+        check(_rect(frame) == area and restored == normal and _client(source, w.hwnd) == client,
+              "frame changed during element lookup", "window_changed")
+        check(_hit(source, w, position) == (position["hit"], owner),
+              "point no longer reaches the same window", "window_changed")
+        w.verify()
+        check(_displays(w) == screens, "display changed during point recheck", "window_changed")
+    watch.remaining()
 
 
 def _read_hit(w, source, where, point, space, watch):
@@ -99,8 +116,7 @@ def hit_test(w, where, point, space, timeout_ms):
             first = _read_hit(w, source, where, point, space, watch)
             second = _read_hit(w, source, where, point, space, watch)
             check(first == second, "control or hit changed between samples", "window_changed")
-            w._dispatch_identity()
-            watch.remaining()
+            _recheck_point(w, source, second, watch)
         return dict(second[0][0], hit="same_control", samples=2)
     except (OSError, ValueError, C.ArgumentError) as exc:
         w.task._invalidate_observations(w.hwnd)

@@ -47,6 +47,37 @@ class ControlHit(unittest.TestCase):
         self.assertNotIn("private marker", str(error.exception.info))
         self.assertIsNone(self.w.latest)
 
+    def _change_during_final_hit(self, change, code):
+        def proof(*args):
+            if self.b.element_hit.call_count == 2:
+                change()
+            return self.chain, self.chain[-1]
+        self.b.element_hit.side_effect = proof
+        self.reject(code)
+        self.assertEqual(self.b.element_hit.call_count, 2)
+
+    def test_hit_invalid_when_uia_request_alters_layout(self):
+        self._change_during_final_hit(lambda: self.b.monitors[0].update(scale=1.5), "window_changed")
+
+    def test_hit_invalid_when_modal_opens_while_reading_uia(self):
+        self._change_during_final_hit(lambda: self.b.states[9].update(enabled=False), "unavailable")
+
+    def test_hit_invalid_when_frame_moves_during_uia(self):
+        self._change_during_final_hit(lambda: self.b.set_frame([-410,20,280,130]), "window_changed")
+
+    def test_hit_invalid_when_overlay_obscures_control_during_uia(self):
+        self._change_during_final_hit(lambda: setattr(self.b.point_hit, "return_value",
+                                                      ("obstructed", None)), "window_changed")
+
+    def test_last_hwnd_query_changes_scale(self):
+        def query(*args):
+            if self.b.point_hit.call_count == 3:
+                self.b.monitors[0].update(scale=1.5)
+            return ("inside_window", (421,(100,8)))
+        self.b.point_hit.side_effect = query
+        self.reject("window_changed")
+        self.assertEqual(self.b.point_hit.call_count, 3)
+
     def test_center(self):
         result = self.w.hit_test(self.selector)
         self.assertEqual((result["hit"], result["screen"], result["samples"], result["delivery"]),
