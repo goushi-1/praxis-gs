@@ -48,7 +48,7 @@ python -I -B scripts/native_controls.py --app Demo.exe --window-id w-123 --pid 4
 - 用户接管时，本任务各窗口的旧观察、引用和编辑器预热样本立即失效。先只读核对原文档、记录和送达情况，再按[恢复规则](references/task-flow.md)处理。普通暂停恢复后无需手工预查，写入入口会自动补齐整窗证据。局部旧值相同不能证明仍是原记录。
 - 以下后台入口不使用前台授权。不要用其绕过任务暂停或交互锁。
 
-在只读命令行中，可把 `list-windows` 取得的精确记录交给 [snapshot、find、get 和 is](references/queries.md)。每次都获取新观察，不接受上次进程的引用或游标。
+在只读命令行中，可把 `list-windows` 取得的精确记录交给 [list-surfaces、snapshot、find、get 和 is](references/queries.md)。每次都获取新观察，不接受上次进程的引用或游标。
 
 ## 随包自检与权限
 
