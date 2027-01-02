@@ -7,7 +7,7 @@ from desktop_identity import _function, _INT, _PTR, _read, _release, _runtime, r
 from desktop_inventory import _Win32, _provider, _require_main
 from desktop_lifecycle import _Watch
 from desktop_placement import _displays, _frame, _physical, _rect
-from desktop_points import _Point, _client, _contains, _hit, _sample
+from desktop_points import _Point, _client, _contains, _fixed_frame, _hit, _sample
 from desktop_task import BLOCKED, TaskError, _native_error, check
 
 
@@ -112,8 +112,9 @@ def hit_test(w, where, point, space, timeout_ms):
           "provide a physical point or use the screen-space center")
     source = _provider(w.task)
     try:
-        with watch, w.task.timed("control_hit"), _physical(source):
+        with watch, w.task.timed("control_hit"), _physical(source), _fixed_frame(w) as require:
             first = _read_hit(w, source, where, point, space, watch)
+            require(first[0][3])
             second = _read_hit(w, source, where, point, space, watch)
             check(first == second, "control or hit changed between samples", "window_changed")
             _recheck_point(w, source, second, watch)

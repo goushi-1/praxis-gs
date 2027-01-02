@@ -78,6 +78,20 @@ class ControlHit(unittest.TestCase):
         self.reject("window_changed")
         self.assertEqual(self.b.point_hit.call_count, 3)
 
+    def test_position_contradiction_in_post_uia_identity(self):
+        read = self.b.window
+        seen = []
+        def sample(hwnd):
+            owner, facts = read(hwnd)
+            if self.b.element_hit.call_count == 2 and not seen:
+                seen.append(hwnd)
+                facts["frame_rect"] = (-500,20,260,130)
+            return owner, facts
+        with patch.object(self.b, "window", sample):
+            self.reject("window_changed")
+        self.assertEqual(seen, [self.w.hwnd])
+        self.assertNotIn(self.w.scope[0], self.task._retired)
+
     def test_center(self):
         result = self.w.hit_test(self.selector)
         self.assertEqual((result["hit"], result["screen"], result["samples"], result["delivery"]),
