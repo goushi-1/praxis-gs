@@ -1,10 +1,61 @@
 """Read-only attribution. A process, title, or a UIA kind alone does not prove ownership."""
 import ctypes as C
 from collections import defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from desktop_inventory import _Win32, _function, _note_owner, _observe_facts, _provider, _read_owner
 from desktop_lifecycle import _Watch
 from desktop_task import TaskError, _native_error, check
+
+
+_walks = ContextVar("desktop_surface_walks", default=())
+
+
+@contextmanager
+def _track_children(task, enabled):
+    """Keep child evidence private to the active request and its nested readers."""
+    first, changed, origins = {}, set(), {}
+
+    def observe(root, rows):
+        if rows is None:
+            # A nested caller may handle an interrupted walk. Its incomplete
+            # parent evidence still cannot validate the outer hierarchy.
+            changed.add(root)
+            return
+        signature = frozenset((r["window_id"], r["parent_id"], r["pid"], r["thread_id"],
+                               r["class_name"], r["visible"], r["enabled"]) for r in rows)
+        if first.setdefault(root, signature) != signature:
+            changed.add(root)
+        for child, *_ in signature:
+            previous = origins.setdefault(child, root)
+            if previous != root:
+                changed.update((root, previous))
+
+    def verify(family, related):
+        if changed.intersection(family):
+            related.update(int(key[2:]) for key, root in origins.items() if root in family)
+            raise TaskError("window_changed", "child membership or parent chain changed")
+
+    token = _walks.set((*_walks.get(), (task, observe))) if enabled else None
+    try:
+        yield verify
+    finally:
+        if token is not None:
+            _walks.reset(token)
+
+
+def _walk(task, source, root, pid, remaining, limit):
+    rows = None
+    try:
+        rows = _children(task, source, int(root[2:]), pid, remaining, limit)
+        return rows
+    finally:
+        # Report before the caller filters, hits a limit or releases this walk.
+        # Never retain mutable dictionaries from a subsequent provider call.
+        for owner, observe in _walks.get():
+            if owner is task:
+                observe(root, rows)
 
 
 def _children(task, source, root, pid, remaining, limit):
@@ -89,7 +140,7 @@ def _family(w, watch, children, limit):
         items[wid] = _row(row,pid,"root" if wid == root else "owned")
         check(len(items) <= limit, "too many related windows", "unavailable")
         if children:
-            rows = _children(w.task, source, int(wid[2:]), pid, watch.remaining, limit-len(items))
+            rows = _walk(w.task, source, wid, pid, watch.remaining, limit-len(items))
             # Even a failed walk must retain positive replacement evidence for
             # a former top-level window. Never infer identity from parentage.
             for r in rows:
@@ -155,7 +206,8 @@ def owned_surfaces(w, children, limit, timeout_ms, *, classify=True):
             history.setdefault(f"w-{hwnd}", set()).add(fact)
 
     try:
-        with watch, _observe_facts(w.task, remember):
+        with (watch, _observe_facts(w.task, remember),
+              _track_children(w.task, children) as verify_children):
             family, first = _sample(w, watch, children, limit, classify)
             related.update(int(key[2:]) for key in family)
             current, second = _sample(w, watch, children, limit, classify)
@@ -175,6 +227,7 @@ def owned_surfaces(w, children, limit, timeout_ms, *, classify=True):
                     expected = (row["thread_id"], row["owner_id"], row["class_name"],
                                 row["visible"], row["enabled"])
                     check(history.get(wid) == {expected}, "ownership changed", "window_changed")
+            verify_children(family, related)
             watch.remaining()
         return second
     except (OSError, ValueError, C.ArgumentError) as exc:

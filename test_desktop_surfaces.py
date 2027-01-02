@@ -163,6 +163,123 @@ class Ownership(unittest.TestCase):
         self.b._surfaces.side_effect=TimeoutError()
         self.reject("timeout")
 
+    def _nested_walk(self, change, *, during=2, other_root=False, aborted=False):
+        records = self.task.inventory("demo.exe")["windows"]
+        wid = "w-12" if other_root else "w-9"
+        alias = self.task.attach_exact(next(r for r in records if r["window_id"] == wid)["exact"], depth=8)
+        nested = False
+        def children(hwnd, pid, *unused):
+            if hwnd != (12 if other_root else 9):
+                return []
+            parent = 9 if not other_root else 12
+            edges = [(20, parent), (21, 20)]
+            if nested and change == "reparent":
+                edges[-1] = (21, parent)
+            if nested and change == "missing":
+                edges.pop()
+            if nested and change == "added":
+                edges.append((22, 21))
+            return [dict(window_id=f"w-{child}", parent_id=f"w-{direct}", pid=pid,
+                         class_name="Edit", thread_id=8, visible=True,
+                         enabled=not (change == "disabled" and nested and child == 21))
+                    for child, direct in edges]
+
+        def classify(pid):
+            nonlocal nested
+            if self.b._surfaces.call_count == during:
+                nested = True
+                try:
+                    if aborted:
+                        with self.assertRaises(d.TaskError):
+                            alias.owned_surfaces(children=True, limit=2, classify=False)
+                    else:
+                        view = alias.owned_surfaces(children=True, classify=False)
+                        actual = {r["window_id"]:r["parent_id"] for r in view["items"]}
+                        if change == "reparent":
+                            self.assertEqual(actual["w-21"], wid)
+                finally:
+                    nested = False
+            return self.labels
+
+        self.b.descendants.side_effect = children
+        self.b._surfaces.side_effect = classify
+        if other_root or change == "stable":
+            result = self.w.owned_surfaces(children=True)
+            self.assertEqual(len(result["items"]), 3 if other_root else 5)
+            self.assertTrue(self.old._current())
+        else:
+            self.reject("window_changed", children=True)
+            self.assertFalse(self.old._current())
+            self.assertFalse(self.task._retired)
+            self.assertEqual(len(self.w.owned_surfaces(children=True)["items"]), 5)
+
+    def test_nested_child_parent_changes_only_in_first_classification(self):
+        self._nested_walk("reparent", during=1)
+
+    def test_nested_child_parent_changes_only_in_last_classification(self):
+        self._nested_walk("reparent")
+
+    def test_nested_child_seen_in_aborted_walk(self):
+        self._nested_walk("reparent", aborted=True)
+
+    def test_nested_child_temporarily_missing(self):
+        self._nested_walk("missing")
+
+    def test_nested_child_temporarily_present(self):
+        self._nested_walk("added")
+
+    def test_nested_child_becomes_disabled(self):
+        self._nested_walk("disabled")
+
+    def test_nested_other_root_child_changes(self):
+        self._nested_walk("reparent", other_root=True)
+
+    def test_nested_child_unchanged(self):
+        self._nested_walk("stable")
+
+    def test_reparent_in_nested_topology_only_walk(self):
+        parent = [9]
+        def children(hwnd, *unused):
+            if hwnd != 9:
+                return []
+            return [dict(window_id=f"w-{n}", parent_id=f"w-{p}", pid=100, thread_id=8,
+                         class_name="Edit", enabled=True, visible=True)
+                    for n, p in ((20, 9), (21, parent[0]))]
+        self.b.descendants.side_effect = children
+        original = desktop_surfaces._children
+        probes = []
+        def nested(task, source, hwnd, *args):
+            rows = original(task, source, hwnd, *args)
+            if hwnd == 9:
+                probes.append(parent[0])
+                if len(probes) == 2:
+                    parent[0] = 20
+                    try:
+                        report = self.w.owned_surfaces(children=True, classify=False)
+                        observed = {r["window_id"]:r["parent_id"] for r in report["items"]}
+                        self.assertEqual(observed["w-21"], "w-20")
+                    finally:
+                        parent[0] = 9
+            return rows
+        with patch.object(desktop_surfaces, "_children", side_effect=nested):
+            self.reject("window_changed", children=True, classify=False)
+        self.assertFalse(self.old._current())
+        self.b._surfaces.assert_not_called()
+
+    def test_other_task_with_same_hwnd_has_no_child_lease(self):
+        backend = Catalog()
+        backend.descendants = Mock(return_value=[
+            dict(window_id="w-20", parent_id="w-9", pid=100, thread_id=8,
+                 class_name="Button", enabled=True, visible=True)])
+        with d.DesktopTask(backend=backend) as task:
+            other = task.attach_exact(task.inventory("demo.exe")["windows"][0]["exact"])
+            def labels(pid):
+                self.assertEqual(len(other.owned_surfaces(children=True, classify=False)["items"]), 2)
+                return self.labels
+            self.b._surfaces.side_effect = labels
+            self.assertEqual(len(self.w.owned_surfaces(children=True)["items"]), 3)
+        self.assertTrue(self.old._current())
+
     def test_children_have_independent_parent_edges(self):
         def child(hwnd,pid,*args):
             if hwnd!=10:
