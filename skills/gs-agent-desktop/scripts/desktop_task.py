@@ -693,9 +693,19 @@ class _ObservedAdapter:
     def __getattr__(self, name):
         return getattr(self._native, name)
 
+    def _surfaces(self, pid):
+        self._task.ready()
+        items = self._native._surfaces(pid)
+        self._task._note_surfaces(pid, items)
+        return items
+
     def windows(self, *args, **kwargs):
         self._task.ready()
         rows = self._native.windows(*args, **kwargs)
+        # Match NativeControls._list: consume the complete response before
+        # callers narrow their view, including a previously bound method.
+        for row in rows:
+            self._task._listed_owner(row)
         self._task._note_windows((row["window_id"], row["pid"]) for row in rows)
         return rows
 
@@ -717,6 +727,7 @@ class DesktopTask:
         self._retired = set()
         self._listed = {}
         self._inventory_classes = {}
+        self._restore_records = {}
         self._document_tracks = WeakSet()
         self._windows = {}
         self._observations = {}
@@ -822,6 +833,7 @@ class DesktopTask:
         self.grants.clear()
         self._foreground_limits.clear()
         self._document_tracks.clear()
+        self._restore_records.clear()
         if isinstance(self._adapter, nc.NativeControls):
             self._adapter._window_observers.discard(self._note_windows)
         self._adapter = None
@@ -872,6 +884,11 @@ class DesktopTask:
                         if context is None or context != self._observation_contexts.get(win.hwnd):
                             self._invalidate_observations()
                             break
+
+    def restore_minimized(self, record, *, mode="read", timeout_ms=3000):
+        """Only re-open a verified iconic inventory item, without activating it."""
+        from desktop_placement import restore_minimized
+        return restore_minimized(self, record, mode, timeout_ms)
 
     def attach_running(self, executable, *, title, pid=None, process_instance=None,
                        window_id=None, timeout_ms=5000):
@@ -928,9 +945,37 @@ class DesktopTask:
         if error is not None:
             raise error
 
+    def _omitted_window(self, wid):
+        """An iconic frame can still belong to the bound instance without a DLL row."""
+        hwnd = int(wid[2:])
+        bound = self.instances.get(wid)
+        if not bound or hwnd not in self._inventory_classes or wid in self._retired:
+            self._retire_window(hwnd)
+            return
+        from desktop_inventory import _exists, _provider, _read_owner
+        self._invalidate_observations(hwnd)
+        try:
+            source = _provider(self)
+            if not _exists(source, hwnd):
+                self._retire_window(hwnd)
+                return
+            # Do not synthesize an accessible record. Recheck PID/TID, image,
+            # creation, class and title even if a restore was already issued.
+            with self._identity_check(hwnd):
+                self._verified_scope(*bound[:3])
+                self._read_title(hwnd)
+                _, facts = _read_owner(self, source, hwnd, details=True)
+            if facts["minimized"] is not True:
+                self._retire_window(hwnd)
+        except (OSError, TaskError, C.ArgumentError) as exc:
+            self._restore_records.pop(wid, None)
+            # Scope/class checks retire positive contradictions themselves.
+            # A missing read cannot validate a restore or poison other rows.
+            if _native_error(exc) not in ("window_changed", "permission", "unavailable"):
+                raise
+
     def _window_rows(self, app, *, exact=False):
-        # Only a successful list is evidence of disappearance. Include direct
-        # bindings that have never been through exact_windows().
+        # Include direct bindings that have never been through exact_windows().
         watched = set(self._listed.get(app.casefold(), ()))
         for receipt in (self._interruption, self._guarded):
             if receipt and receipt.identity[0][1].casefold() == app.casefold():
@@ -944,15 +989,35 @@ class DesktopTask:
                 self._invalidate_observations(int(wid[2:]))
             raise
         for wid in watched - listed:
-            self._retire_window(int(wid[2:]))
+            self._omitted_window(wid)
         for row in rows:
-            wid = row["window_id"]
-            hwnd = int(wid[2:])
-            self._note_title(hwnd, row.get("title"))
             self._listed_owner(row)
         return rows
 
+    def _note_surfaces(self, pid, rows):
+        """An HWND-backed process surface can contradict a document, never attach it."""
+        # Match the process that produced the list and the actual window ID,
+        # not the window object that requested it. Menu labels are not captions.
+        if type(pid) is not int or pid <= 0:
+            return
+        for row in rows:
+            if (type(row) is not dict or type(row.get("pid")) is not int or row["pid"] != pid
+                    or row.get("kind") not in ("window", "focused", "sheet", "popover")):
+                continue
+            wid = row.get("surface_id")
+            bound = self.instances.get(wid) if type(wid) is str else None
+            if bound and bound[2] == pid and type(row.get("title")) is str:
+                self._note_title(int(wid[2:]), row["title"])
+
+    def _read_title(self, hwnd):
+        title = self.backend.window_title(hwnd)
+        self._note_title(hwnd, title)
+        return title
+
     def _note_title(self, hwnd, observed):
+        wid = f"w-{hwnd}"
+        if wid in self._restore_records and observed != self._restore_records[wid]["title"]:
+            self._restore_records.pop(wid)
         for receipt in (self._interruption, self._guarded):
             if (receipt and receipt.identity[0][0] == f"w-{hwnd}" and receipt.identity[1] is not None
                     and observed is not None and receipt.identity[1] != observed):
@@ -981,17 +1046,21 @@ class DesktopTask:
         """Invalidate the handle, not the grants for other windows in this app."""
         wid = f"w-{hwnd}"
         self._retired.add(wid)
+        self._restore_records.pop(wid, None)
         self.grants.difference_update(
             grant for grant in tuple(self.grants)
             if grant[0] == "window" and grant[1][0][0] == wid)
         self._retire_action(hwnd)
 
     def _listed_owner(self, row):
-        """Record positive evidence, without rejecting an unrelated list entry."""
+        """Consume a decoded row, before PID filters or any return to the caller."""
         wid = row["window_id"]
         bound = self.instances.get(wid)
         if not bound:
             return
+        # The ordinary and exact projections both contain the title.
+        # A later return to this title cannot renew a document credential.
+        self._note_title(int(wid[2:]), row.get("title"))
         pid = row.get("pid")
         if type(pid) is not int or not 0 < pid <= 0xffffffff:
             self._invalidate_observations(int(wid[2:]))
@@ -1009,6 +1078,8 @@ class DesktopTask:
         if bound is None or type(owner) is not dict or owner.get("id") != wid:
             return
         hwnd = int(wid[2:])
+        if type(owner.get("title")) is str:
+            self._note_title(hwnd, owner["title"])
         complete = True
         for key, expected in (("pid", bound[2]), ("thread_id", bound[4])):
             if key not in owner:
@@ -1154,10 +1225,10 @@ class DesktopTask:
                         check(stamp == scope[3], "stale window or process", "window_changed")
                     row["thread_id"] = scope[-1]
                     seen[wid] = scope
-                if selected is None:
-                    self._listed[app.casefold()] = set(seen)
-                else:
-                    self._listed.setdefault(app.casefold(), set()).update(seen)
+                # Keep watching omitted iconic HWNDs for real disappearance.
+                tracked = self._listed.setdefault(app.casefold(), set())
+                tracked.difference_update(self._retired)
+                tracked.update(seen)
                 self.instances.update(seen)
                 return rows
         except (ValueError, OSError) as exc:
@@ -1169,11 +1240,13 @@ class DesktopTask:
         """Re-enumerate the chosen instance. Metadata is evidence, never a writable handle."""
         self.ready()
         check(type(record) is dict and type(record.get("app")) is str, "expected an exact window record")
+        check("restore_id" not in record, "restore-only record", "window_changed")
         rows = self._exact_rows(record["app"], record.get("window_id"))
         return self._bind_exact(record, rows, depth)
 
     def _bind_exact(self, record, rows, depth):
         """Compare a fresh exact list or inventory selection with the original instance."""
+        check("restore_id" not in record, "restore-only record", "window_changed")
         keys = ("window_id", "app", "pid", "thread_id", "process_instance", "title")
         matches = [r for r in rows if all(r[k] == record.get(k) for k in keys)]
         check(len(matches)==1, "exact window changed", "window_changed")
@@ -1220,7 +1293,7 @@ class DesktopTask:
         self.ready()
         check(self.write and authorized is True and window.task is self and scope in ("window","app","task")
               and isinstance(actions,(list,tuple,set)) and actions
-              and set(actions)<=FOREGROUND|{"activate"}, "explicit foreground grant required", "permission")
+              and set(actions)<=FOREGROUND|{"activate", "maximize"}, "explicit foreground grant required", "permission")
         window.verify()
         for a in actions:
             grant = (scope, window.grant_key(scope), a)
@@ -1312,7 +1385,7 @@ class Window:
         return placement(self, None, "read", None, None, None, None, timeout_ms)
 
     def window_op(self, operation, *, mode="read", x=None, y=None, width=None, height=None, timeout_ms=3000):
-        """Preview a move/resize, or request one verified background placement."""
+        """Preview or apply a guarded frame or window state change."""
         from desktop_placement import placement
         check(operation is not None, "missing window operation")
         return placement(self, operation, mode, x, y, width, height, timeout_ms)
@@ -1361,14 +1434,14 @@ class Window:
             self.verify()
         if self.title is not None:
             with self.task._identity_check(self.hwnd):
-                check(self.backend.window_title(self.hwnd) == self.title, "document changed", "window_changed")
+                check(self.task._read_title(self.hwnd) == self.title, "document changed", "window_changed")
 
     def process_surfaces(self):
         """Read PID-scoped candidates. This is not proof that a surface belongs to this window."""
         self.verify()
         try:
             with self.task.timed("surfaces"):
-                items = self.backend.native._surfaces(self.scope[2])
+                items = self.task._adapter._surfaces(self.scope[2])
         except (ValueError, OSError) as exc:
             raise TaskError(_native_error(exc), "surface enumeration failed") from exc
         self.verify()
@@ -1445,8 +1518,6 @@ class Window:
                   "malformed observation", "unavailable")
             owner = data["window"]
             title = owner.get("title")
-            if type(title) is str:
-                self.task._note_title(self.hwnd, title)
             # A positive mismatch is terminal even if the rest of the snapshot
             # is incomplete. Missing evidence by itself only blocks this read.
             complete = not data.get("identity_unproven")

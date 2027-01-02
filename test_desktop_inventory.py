@@ -22,7 +22,7 @@ with patch.object(sys, "path", [str(Path(d.__file__).parent), *sys.path]):
                      "opt-in disposable Windows inventory")
 class LiveInventory(unittest.TestCase):
     @contextmanager
-    def programs(self, *kinds):
+    def programs(self, *kinds, write=False):
         source = Path(__file__).parent / "tests/desktop/InventoryWindows.cs"
         compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
         with tempfile.TemporaryDirectory() as root:
@@ -39,7 +39,7 @@ class LiveInventory(unittest.TestCase):
                     self.assertLess(time.perf_counter(), until, name)
                     time.sleep(.01)
 
-            with patch.dict(os.environ, AGENT_DESKTOP_HOME=str(root/"state")), d.DesktopTask() as task:
+            with patch.dict(os.environ, AGENT_DESKTOP_HOME=str(root/"state")), d.DesktopTask(write=write) as task:
                 try:
                     for i, kind in enumerate(kinds):
                         folder = root/str(i)

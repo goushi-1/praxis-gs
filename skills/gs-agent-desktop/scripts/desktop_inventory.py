@@ -7,6 +7,7 @@ import ctypes as C
 from pathlib import Path
 import os
 import re
+import secrets
 import time
 
 from desktop_task import TaskError, Windows, _creation_stamp, _native_error, _process_exited, _timeout, check
@@ -42,12 +43,12 @@ _main_checks = ContextVar("desktop_main_checks", default=())
 
 
 @contextmanager
-def _require_main(task, hwnd):
+def _require_main(task, hwnd, *, allowed=(None,), observe_iconic=None):
     """Check even owner reads made by a nested exact list or identity check."""
     # One journal per evidence round, never per task lifetime. Include
     # nested reads on this exact window without mixing in other tasks.
     frames = set()
-    token = _main_checks.set((*_main_checks.get(), (task, hwnd, frames)))
+    token = _main_checks.set((*_main_checks.get(), (task, hwnd, allowed, frames, observe_iconic)))
     try:
         yield frames
     finally:
@@ -343,14 +344,19 @@ def _read_owner(task, source, hwnd, *, details=False):
             if observed:
                 facts = facts.copy()
                 rect = facts.pop("frame_rect")
-            for bound_task, target, frames in _main_checks.get():
+            if not facts["minimized"]:
+                task._restore_records.pop(f"w-{hwnd}", None)
+            for bound_task, target, allowed, frames, observe_iconic in _main_checks.get():
                 if bound_task is task and target == hwnd:
                     # Usability and geometry are not proof of replacement.
-                    check(not _condition(facts), "window no longer a main candidate", "unavailable")
+                    check(facts["enabled"] and _condition(facts) in allowed,
+                          "window no longer a main candidate", "unavailable")
                     if observed:
                         check(type(rect) is tuple and len(rect) == 4 and all(type(n) is int for n in rect),
                               "invalid window rectangle", "unavailable")
                         frames.add(rect)
+                    if observe_iconic is not None:
+                        observe_iconic(facts["minimized"], rect if observed else None)
         return pair, facts
     except (TaskError, OSError, C.ArgumentError) as exc:
         _failed_owner(task, hwnd, exc)
@@ -392,7 +398,7 @@ def require_candidate(task, row, class_name):
         check((pid, thread) == (row["pid"], row["thread_id"]) and facts["class_name"] == class_name,
               "candidate instance changed", "window_changed")
         check(not _condition(facts), "window no longer a main candidate", "unavailable")
-        check(row["title"] and task.backend.window_title(hwnd) == row["title"],
+        check(row["title"] and task._read_title(hwnd) == row["title"],
               "candidate title changed", "window_changed")
         task._inventory_classes[hwnd] = facts["class_name"]
 
@@ -461,9 +467,20 @@ def _inspect(task, source, hwnd, pair, exact, stamp, show_titles):
     if wid in task._retired:
         return dict(row, status="window_changed")
     reason = _condition(facts)
+    # The ABI omits iconic windows. Bind their independent OS evidence
+    # separately; they must not become general-purpose action candidates.
+    if (reason == "minimized" and stamp and show_titles and facts["enabled"]
+            and (not exact or (exact["pid"] == pid and _same_token(exact["process_instance"], stamp)))):
+        title = task._read_title(hwnd)
+        after, live = _read_owner(task, source, hwnd, details=True)
+        check(after == pair and live == facts, "iconic window changed", "window_changed")
+        if title and (not exact or exact["title"] == title):
+            row["restore"] = dict(window_id=wid, pid=pid, thread_id=thread, title=title,
+                                  process_instance=_token(stamp), inventory_class=facts["class_name"])
+        return dict(row, status=reason)
     if not exact:
         if bound and stamp and task._observed_titles.get(hwnd) is not None:
-            task._note_title(hwnd, task.backend.window_title(hwnd))
+            task._read_title(hwnd)
         return dict(row, status=reason or "unverified")
     if exact["pid"] != pid:
         # A hosted app can legitimately differ from the Win32 frame owner.
@@ -480,10 +497,9 @@ def _inspect(task, source, hwnd, pair, exact, stamp, show_titles):
         return dict(row, status="unverified")
     if not exact["title"]:
         return dict(row, status="untitled")
-    title = task.backend.window_title(hwnd)
+    title = task._read_title(hwnd)
     after, _ = _read_owner(task, source, hwnd)
     check(after == pair, "window changed after title", "window_changed")
-    task._note_title(hwnd, title)
     check(title == exact["title"], "title changed", "window_changed")
     if show_titles:
         row["exact"] = dict(exact, thread_id=thread, inventory_class=facts["class_name"])
@@ -509,6 +525,8 @@ def inventory(task, app, pid, tray, titles, timeout_ms):
         return (pid is None or owner == pid) and (app is None or name.casefold() == app.casefold())
 
     watched = {int(w[2:]): scope for w, scope in task.instances.items() if selected(scope[1], scope[2])}
+    for scope in watched.values():
+        task._restore_records.pop(scope[0], None)
     try:
         source = _provider(task)
         budget()
@@ -590,6 +608,7 @@ def inventory(task, app, pid, tray, titles, timeout_ms):
                 icon = "unknown"
                 for r in rows:
                     r.pop("exact", None)
+                    r.pop("restore", None)
                     r.pop("title", None)
                     r["status"] = failed[owner]
                 for hwnd, scope in watched.items():
@@ -607,7 +626,10 @@ def inventory(task, app, pid, tray, titles, timeout_ms):
                              process_instance=_token(stamp) if stamp and owner not in failed else None,
                              window_count=len(rows), candidate_ids=ids))
             candidates.extend(ids)
-            windows.extend(dict(r, app=name) for r in rows)
+            for row in rows:
+                if "restore" in row:
+                    row["restore"]["app"] = name
+                windows.append(dict(row, app=name))
 
         uncertain = {"permission", "unavailable", "unverified", "window_changed", "hosted_frame"}
         complete = not skipped and not failed and not any(r["status"] in uncertain for r in windows + apps)
@@ -619,12 +641,17 @@ def inventory(task, app, pid, tray, titles, timeout_ms):
         # This is not attachment. A subsequent census witnessing handle loss
         # must invalidate old candidates even before their first attachment.
         for row in windows:
-            if "exact" in row:
-                r = row["exact"]
+            if "restore" in row or "exact" in row:
+                r = row.get("exact") or row["restore"]
                 scope = (r["window_id"], r["app"], r["pid"], stamps[r["pid"]], r["thread_id"])
                 task.instances.setdefault(r["window_id"], scope)
                 task._inventory_classes[int(r["window_id"][2:])] = r["inventory_class"]
                 task._listed.setdefault(r["app"].casefold(), set()).add(r["window_id"])
+                if "restore" in row:
+                    # A copy can preview this issue. Neither a later census
+                    # nor the same document in another task can reissue it.
+                    r["restore_id"] = secrets.token_hex(16)
+                    task._restore_records[r["window_id"]] = dict(r)
         budget()
         return dict(status=status, next_check=_NEXT.get(status, "inspect_window_evidence"),
                     apps=apps, windows=windows, candidate_ids=candidates, skipped=skipped,

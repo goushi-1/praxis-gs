@@ -415,10 +415,11 @@ class AdapterEvidence(unittest.TestCase):
         self.assertTrue(all(call.args[-2] == 5 for call in self.api._read.call_args_list))
         self.assertFalse(self.b.log)
 
-    def window_listing(self, *, exact=True, pid=100, token=b"windows-proc-v1:0:200", wid=b"w-9"):
+    def window_listing(self, *, exact=True, pid=100, token=b"windows-proc-v1:0:200", wid=b"w-9",
+                       title=b"fixture"):
         """Feed the bound adapter one well-formed result through its actual list decoder."""
         row = nc._ExactWindow(version=2, size=C.sizeof(nc._ExactWindow), instance=token, accessible=True)
-        row.window = nc._Window(id=wid, pid=pid, app=b"demo.exe", title=b"fixture")
+        row.window = nc._Window(id=wid, pid=pid, app=b"demo.exe", title=title)
         def fetch(handle, app, unused, result):
             C.cast(result, C.POINTER(C.c_void_p))[0] = 123
             return 0
@@ -432,6 +433,93 @@ class AdapterEvidence(unittest.TestCase):
         free.assert_called_once()
         self.assertEqual([(r["window_id"],r["pid"]) for r in rows], [(wid.decode(),pid)])
         return rows
+
+    def _issued_restore(self):
+        self.b.states[9]["minimized"] = True
+        self.b.dll.clear()
+        return self.t.inventory("demo.exe")["windows"][0]["restore"]
+
+    def _surface_list(self, query, *, pid=100, invalid=False, kind=b"window"):
+        def fetch(handle, scope, result):
+            C.cast(result, C.POINTER(C.c_void_p))[0] = 123
+            return 0
+
+        item = nc._ExactSurface(version=2, size=C.sizeof(nc._ExactSurface), id=b"w-9",
+                                surface=nc._Surface(kind=kind, title=b"transient", item_count=-1))
+        free = Mock()
+        functions = dict(list_surfaces_exact=fetch, exact_surface_list_count=lambda *_:2 if invalid else 1,
+                         exact_surface_list_get=lambda _,i: C.pointer(item) if not i else None,
+                         exact_surface_list_free=free)
+        actions = []
+        note = self.t._note_title
+
+        def observed(*args):
+            free.assert_called_once()
+            actions.append(args)
+            return note(*args)
+
+        with patch.object(self.t, "_note_title", side_effect=observed), \
+                patch.object(nc, "_bind", side_effect=lambda lib, name, *_: functions[name]), \
+                patch.object(self.api, "_lib", create=True):
+            if invalid:
+                with self.assertRaises((ValueError, OSError)):
+                    query(pid)
+            else:
+                rows = query(pid)
+                self.assertEqual(rows[0]["title"], "transient")
+        free.assert_called_once()
+        return actions
+
+    def test_prebound_surface_query_delivers_only_after_release(self):
+        query = self.t.native._surfaces
+        ticket = self._issued_restore()
+        self.assertEqual(self._surface_list(query), [(9, "transient")])
+        self.assertNotIn(ticket["window_id"], self.t._restore_records)
+        self.assertIn(self.grant, self.t.grants)
+        self.assertFalse(self.t._retired)
+
+    def test_menu_title_is_not_a_caption_even_for_matching_handle(self):
+        ticket = self._issued_restore()
+        self.assertFalse(self._surface_list(self.api._surfaces, kind=b"menu"))
+        self.assertEqual(self.t._restore_records["w-9"], ticket)
+
+    def test_partial_surface_list_is_discarded(self):
+        ticket = self._issued_restore()
+        self.assertFalse(self._surface_list(self.api._surfaces, invalid=True))
+        self.assertEqual(self.t._restore_records["w-9"], ticket)
+
+    def test_other_process_cannot_expire_restore_from_surface_title(self):
+        ticket = self._issued_restore()
+        self.assertFalse(self._surface_list(self.api._surfaces, pid=200))
+        self.assertEqual(self.t._restore_records["w-9"], ticket)
+
+    def test_restore_observes_ordinary_title_before_public_projection(self):
+        ticket = self._issued_restore()
+        self.window_listing(exact=False, title=b"temporary")
+        self.window_listing(exact=False)
+        with self.assertRaises(d.TaskError) as blocked:
+            self.t.restore_minimized(ticket)
+        self.assertEqual(blocked.exception.code, "window_changed")
+        self.assertFalse(self.t._retired)
+        self.assertIn(self.grant, self.t.grants)
+
+    def test_restore_observes_exact_title_before_public_projection(self):
+        ticket = self._issued_restore()
+        self.window_listing(title=b"temporary")
+        self.window_listing()
+        self.assertNotIn(ticket["window_id"], self.t._restore_records)
+        self.assertFalse(self.t._retired)
+
+    def test_native_control_snapshot_title_invalidates_only_own_record(self):
+        ticket = self._issued_restore()
+        snapshot = self.api._control_snapshot
+        self.api._read.return_value = dict(window=dict(id="w-10", title="other"))
+        snapshot("w-10", 10)
+        self.assertEqual(self.t._restore_records["w-9"], ticket)
+        self.api._read.return_value = dict(window=dict(id="w-9", title="other"))
+        snapshot("w-9", 9)
+        self.assertNotIn("w-9", self.t._restore_records)
+        self.assertNotIn("w-9", self.t._retired)
 
     def test_ordinary_list_retires_on_transient_creation_change(self):
         notify = self.t._listed_owner

@@ -7,7 +7,7 @@ description: "Windows 桌面自动化、运行应用和窗口枚举、隐藏与�
 
 ## 安装后直接使用
 
-调整已核实主窗口的位置或大小时，先按[窗口外框](references/window-placement.md)读取物理位置。用 `win.window_op` 预览，任务授权后才指定后台写入。未知结果不重发。
+调整已核实主窗口的位置、大小或显示状态时，先查看[窗口操作](references/window-placement.md)。仅将本任务最新签发的最小化记录用于 `task.restore_minimized`。即使通过同进程另一窗口的 `process_surfaces()` 看到目标改名，也须重新取证，恢复原标题不能恢复旧记录。执行后重新读取清单。最大化须已在前台且已获对应授权。用 `win.window_op` 预览，任务授权后才指定后台写入。未知结果不重发。
 
 应用已经运行但找不到主窗口时，先用 `python -I -B scripts/check_desktop.py --diagnose-app Demo.exe`，将示例替换为已知 EXE 名。名称不明时使用 `--list-apps`，需要跨应用检查顶层窗口时使用 `--list-windows`。按[应用与主窗口诊断](references/window-inventory.md)核对进程、可见性和归属。空列表不能作为重启、点托盘或抢焦点的理由。
 
