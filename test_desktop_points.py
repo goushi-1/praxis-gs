@@ -203,6 +203,22 @@ class Points(unittest.TestCase):
 class LivePoint(unittest.TestCase):
     fixture = fixtures.LiveLifecycle.fixture
 
+    def test_per_monitor_pair_has_one_actual_pixel_owner(self):
+        with self.fixture("pair", write=False, per_monitor=True) as (task,exe,_,proc,_):
+            windows = _windows(task, exe.name)
+            self.assertEqual(len(windows), 2)
+            self.assertTrue(all(w.scope[2] == proc.pid for w in windows))
+            points = [w.point(15, 15) for w in windows]
+            self.assertEqual(points[0]["screen"], points[1]["screen"])
+            print("Per-monitor overlap", [p["hit"] for p in points])
+            self.assertCountEqual([p["hit"] for p in points], ["inside_window", "obstructed"])
+            for w, result in zip(windows, points):
+                self.assertEqual(result["client"], (15, 15))
+                for space in ("screen", "window"):
+                    self.assertEqual(result, w.point(*result[space], space=space))
+                self.assertEqual(result["delivery"], "not_sent")
+            self.assertFalse(task.grants or task.write)
+
     def test_overlap_of_self_created_windows(self):
         with self.fixture("pair", write=False) as (task,exe,folder,proc,wait):
             windows = _windows(task,exe.name)
